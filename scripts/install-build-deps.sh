@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-PREFIX="${PREFIX:-/opt/unity-legacy}"
+PREFIX="${PREFIX:-/opt/unity-7.8}"
 TARGET_USER="${SUDO_USER:-$USER}"
 
 apt-get update
@@ -34,7 +34,7 @@ apt-get install -y \
   liblightdm-gobject-dev libmessaging-menu-dev libproperties-cpp-dev \
   libunity-api-dev libwhoopsie-dev lightdm-vala \
   qtbase5-dev qtbase5-dev-tools qtdeclarative5-dev qtdeclarative5-dev-tools \
-  libsqlite3-dev libaccounts-glib-dev accountsservice-ubuntu-schemas \
+  libsqlite3-dev libaccounts-glib-dev accountsservice-ubuntu-schemas libcrypt-dev \
   python3-bs4 python3-requests python3-gi gir1.2-nm-1.0 gir1.2-appindicator3-0.1 \
   gir1.2-gstreamer-1.0 gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly
 

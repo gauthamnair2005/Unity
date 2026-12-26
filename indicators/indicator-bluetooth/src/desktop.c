@@ -1223,10 +1223,10 @@ desktop_show_settings (Desktop* self,
 {
 	g_return_if_fail (self != NULL);
 	g_return_if_fail (panel != NULL);
-	if (g_file_test ("/opt/unity-legacy/bin/unity-control-center", G_FILE_TEST_IS_EXECUTABLE)) {
+	if (g_file_test ("/opt/unity-7.8/bin/unity-control-center", G_FILE_TEST_IS_EXECUTABLE)) {
 		gchar* _tmp0_;
 		gchar* _tmp1_;
-		_tmp0_ = g_strconcat ("/opt/unity-legacy/bin/unity-control-center ", panel, NULL);
+		_tmp0_ = g_strconcat ("/opt/unity-7.8/bin/unity-control-center ", panel, NULL);
 		_tmp1_ = _tmp0_;
 		profile_spawn_command_line_async ((Profile*) self, _tmp1_);
 		_g_free0 (_tmp1_);

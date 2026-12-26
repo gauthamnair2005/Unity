@@ -1,8 +1,8 @@
 [Scope]
-DBusName=com.canonical.Unity.Scope.Legacy.Video
-DBusPath=/com/canonical/unity/scope/legacy/video
+DBusName=com.canonical.Unity.Scope.Unity78.Video
+DBusPath=/com/canonical/unity/scope/unity78/video
 Timeout=-1
-Icon=/opt/unity-legacy/share/unity/icons/lens-nav-video.svg
+Icon=/opt/unity-7.8/share/unity/icons/lens-nav-video.svg
 Name=Movies, TV & Videos Store
 Description=Rent/buy movies & TV shows (Apple TV, TVMaze, Amazon DVD/Blu-ray, YouTube) plus local ~/Videos.
 Type=video

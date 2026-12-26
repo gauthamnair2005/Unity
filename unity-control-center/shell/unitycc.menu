@@ -6,7 +6,7 @@
   <Directory>unitycc.directory</Directory>
 
   <!-- Read standard .directory and .desktop file locations -->
-  <AppDir>/opt/unity-legacy/share/applications/</AppDir>
+  <AppDir>/opt/unity-7.8/share/applications/</AppDir>
   <DefaultDirectoryDirs/>
 
   <!-- Read in overrides and child menus from unitycc-merged/ -->

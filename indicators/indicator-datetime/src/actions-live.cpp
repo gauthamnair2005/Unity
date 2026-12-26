@@ -117,7 +117,7 @@ void LiveActions::open_settings_app()
 {
     switch(get_desktop()) {
     case LiveActions::UNITY7:
-        execute_command("/opt/unity-legacy/bin/unity-control-center datetime");
+        execute_command("/opt/unity-7.8/bin/unity-control-center datetime");
         break;
     case LiveActions::MATE:
         execute_command("mate-time-admin");

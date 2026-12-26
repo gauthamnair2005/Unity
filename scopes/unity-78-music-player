@@ -1,0 +1,551 @@
+#!/usr/bin/env python3
+"""
+Unity 7.8 In-Dash Full-Song Music Player Daemon
+- Implements com.canonical.Unity.Lens.Music.PreviewPlayer
+  (/com/canonical/Unity/Lens/Music/PreviewPlayer) natively for Unity 7's
+  Dash MusicPreview (Play, Pause, Resume, PauseResume, Stop, Close,
+  VideoProperties, Progress signal)
+- Also supports PlayBackground(...) & StopAll() for persistent full-song
+  playback after closing the Dash
+- Exposes MPRIS2 (org.mpris.MediaPlayer2.unitydashmusic) so the Unity 7
+  Top Panel Sound Indicator displays album art, song title, artist, and
+  Play/Pause/Stop controls
+- Plays local files (file://), direct HTTP(S) MP3/M4A/OGG/FLAC streams
+  (Audius, Archive.org, iTunes), and lazy-resolved JioSaavn full-song
+  streams (unitymusic://saavn/<url-encoded-encrypted_media_url>) via
+  GStreamer 1.0 playbin
+"""
+
+import json
+import signal
+import sys
+import threading
+import urllib.parse
+import urllib.request
+
+import gi
+gi.require_version("Gst", "1.0")
+from gi.repository import Gio, GLib, Gst
+
+BUS_NAME = "com.canonical.Unity.Lens.Music.PreviewPlayer"
+OBJ_PATH = "/com/canonical/Unity/Lens/Music/PreviewPlayer"
+IFACE_NAME = "com.canonical.Unity.Lens.Music.PreviewPlayer"
+
+MPRIS_BUS = "org.mpris.MediaPlayer2.unitydashmusic"
+MPRIS_PATH = "/org/mpris/MediaPlayer2"
+
+STATE_STOPPED = 0
+STATE_PLAYING = 1
+STATE_PAUSED = 2
+
+PREVIEW_PLAYER_XML = f"""
+<node>
+  <interface name='{IFACE_NAME}'>
+    <method name='Play'>
+      <arg type='s' name='uri' direction='in'/>
+    </method>
+    <method name='PlayBackground'>
+      <arg type='s' name='uri' direction='in'/>
+      <arg type='s' name='title' direction='in'/>
+      <arg type='s' name='artist' direction='in'/>
+      <arg type='s' name='album' direction='in'/>
+      <arg type='s' name='art_url' direction='in'/>
+      <arg type='u' name='duration' direction='in'/>
+    </method>
+    <method name='SetTrackMeta'>
+      <arg type='s' name='uri' direction='in'/>
+      <arg type='s' name='title' direction='in'/>
+      <arg type='s' name='artist' direction='in'/>
+      <arg type='s' name='album' direction='in'/>
+      <arg type='s' name='art_url' direction='in'/>
+      <arg type='u' name='duration' direction='in'/>
+    </method>
+    <method name='Pause'/>
+    <method name='Resume'/>
+    <method name='PauseResume'/>
+    <method name='Stop'/>
+    <method name='StopAll'/>
+    <method name='Close'/>
+    <method name='IsBackgroundPlaying'>
+      <arg type='b' name='playing' direction='out'/>
+    </method>
+    <method name='VideoProperties'>
+      <arg type='s' name='uri' direction='in'/>
+      <arg type='a{{sv}}' name='result' direction='out'/>
+    </method>
+    <signal name='Progress'>
+      <arg type='s' name='uri'/>
+      <arg type='u' name='state'/>
+      <arg type='d' name='progress'/>
+    </signal>
+  </interface>
+</node>
+"""
+
+MPRIS_XML = """
+<node>
+  <interface name='org.mpris.MediaPlayer2'>
+    <method name='Raise'/>
+    <method name='Quit'/>
+    <property name='CanQuit' type='b' access='read'/>
+    <property name='CanRaise' type='b' access='read'/>
+    <property name='HasTrackList' type='b' access='read'/>
+    <property name='Identity' type='s' access='read'/>
+    <property name='DesktopEntry' type='s' access='read'/>
+    <property name='SupportedUriSchemes' type='as' access='read'/>
+    <property name='SupportedMimeTypes' type='as' access='read'/>
+  </interface>
+  <interface name='org.mpris.MediaPlayer2.Player'>
+    <method name='Next'/>
+    <method name='Previous'/>
+    <method name='Pause'/>
+    <method name='PlayPause'/>
+    <method name='Stop'/>
+    <method name='Play'/>
+    <property name='PlaybackStatus' type='s' access='read'/>
+    <property name='Metadata' type='a{sv}' access='read'/>
+    <property name='Volume' type='d' access='readwrite'/>
+    <property name='Position' type='x' access='read'/>
+    <property name='CanGoNext' type='b' access='read'/>
+    <property name='CanGoPrevious' type='b' access='read'/>
+    <property name='CanPlay' type='b' access='read'/>
+    <property name='CanPause' type='b' access='read'/>
+    <property name='CanSeek' type='b' access='read'/>
+    <property name='CanControl' type='b' access='read'/>
+  </interface>
+</node>
+"""
+
+
+def resolve_stream_url(uri):
+    """Resolve custom unitymusic:// URIs to real playable HTTPS full-song streams."""
+    if not uri:
+        return ""
+    if uri.startswith("unitymusic://saavn/"):
+        raw = urllib.parse.unquote(uri[len("unitymusic://saavn/"):])
+        # Try 320kbps then 160kbps via JioSaavn public auth token -> aac.saavncdn.com
+        for br in ("320", "160", "96"):
+            try:
+                tok_url = "https://www.jiosaavn.com/api.php?" + urllib.parse.urlencode({
+                    "__call": "song.generateAuthToken",
+                    "url": raw,
+                    "bitrate": br,
+                    "api_version": "4",
+                    "_format": "json",
+                    "ctx": "web6dot0",
+                    "_marker": "0",
+                })
+                req = urllib.request.Request(tok_url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=6.0) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                auth_url = data.get("auth_url") or ""
+                if auth_url:
+                    path = urllib.parse.urlparse(auth_url).path
+                    if path:
+                        cand = "https://aac.saavncdn.com" + path
+                        # Quick Range probe to verify this bitrate exists
+                        probe = urllib.request.Request(
+                            cand,
+                            headers={"User-Agent": "Mozilla/5.0", "Range": "bytes=0-63"},
+                        )
+                        with urllib.request.urlopen(probe, timeout=5.0) as pr:
+                            if pr.status in (200, 206):
+                                return cand
+            except Exception:
+                continue
+        return ""
+    return uri
+
+
+class UnityDashMusicPlayer:
+    def __init__(self):
+        Gst.init(None)
+        self.playbin = Gst.ElementFactory.make("playbin", "unity-dash-player")
+        if not self.playbin:
+            raise RuntimeError("Failed to create GStreamer playbin")
+
+        # Set clean HTTP user-agent on souphttpsrc when created
+        self.playbin.connect("source-setup", self._on_source_setup)
+
+        gst_bus = self.playbin.get_bus()
+        gst_bus.add_signal_watch()
+        gst_bus.connect("message::eos", self._on_eos)
+        gst_bus.connect("message::error", self._on_error)
+        gst_bus.connect("message::state-changed", self._on_state_changed)
+
+        self.current_uri = ""
+        self.resolved_uri = ""
+        self.state = STATE_STOPPED
+        self.persistent = False
+        self.play_gen = 0
+        self.meta_cache = {}
+        self.meta = {
+            "title": "Unity Dash Music",
+            "artist": "",
+            "album": "",
+            "art_url": "",
+            "duration": 0,
+        }
+        self.progress_timer_id = 0
+
+        self.dbus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self._register_dbus()
+
+    def _on_source_setup(self, _playbin, source):
+        try:
+            if source.find_property("user-agent"):
+                source.set_property("user-agent", "Mozilla/5.0 (X11; Linux x86_64) UnityDashMusic/1.0")
+        except Exception:
+            pass
+
+    def _register_dbus(self):
+        node = Gio.DBusNodeInfo.new_for_xml(PREVIEW_PLAYER_XML)
+        self.dbus.register_object(OBJ_PATH, node.interfaces[0], self._on_player_call, None, None)
+        Gio.bus_own_name_on_connection(
+            self.dbus, BUS_NAME,
+            Gio.BusNameOwnerFlags.REPLACE | Gio.BusNameOwnerFlags.ALLOW_REPLACEMENT,
+            None, None,
+        )
+
+        mnode = Gio.DBusNodeInfo.new_for_xml(MPRIS_XML)
+        self.dbus.register_object(
+            MPRIS_PATH, mnode.interfaces[0],
+            self._on_mpris_root_call, self._on_mpris_root_get, None,
+        )
+        self.dbus.register_object(
+            MPRIS_PATH, mnode.interfaces[1],
+            self._on_mpris_player_call, self._on_mpris_player_get, self._on_mpris_player_set,
+        )
+        Gio.bus_own_name_on_connection(
+            self.dbus, MPRIS_BUS,
+            Gio.BusNameOwnerFlags.REPLACE | Gio.BusNameOwnerFlags.ALLOW_REPLACEMENT,
+            None, None,
+        )
+
+    def _emit_progress(self, uri=None, state=None, progress=0.0):
+        u = self.current_uri if uri is None else uri
+        st = self.state if state is None else state
+        if not u:
+            return
+        try:
+            self.dbus.emit_signal(
+                None, OBJ_PATH, IFACE_NAME, "Progress",
+                GLib.Variant("(sud)", (u, int(st), float(max(0.0, min(1.0, progress))))),
+            )
+        except Exception:
+            pass
+
+    def _emit_mpris_changed(self):
+        try:
+            changed = {
+                "PlaybackStatus": GLib.Variant("s", self._mpris_status()),
+                "Metadata": self._mpris_metadata_variant(),
+            }
+            self.dbus.emit_signal(
+                None, MPRIS_PATH, "org.freedesktop.DBus.Properties", "PropertiesChanged",
+                GLib.Variant("(sa{sv}as)", ("org.mpris.MediaPlayer2.Player", changed, [])),
+            )
+        except Exception:
+            pass
+
+    def _mpris_status(self):
+        if self.state == STATE_PLAYING:
+            return "Playing"
+        if self.state == STATE_PAUSED:
+            return "Paused"
+        return "Stopped"
+
+    def _mpris_metadata_variant(self):
+        d = {
+            "mpris:trackid": GLib.Variant("o", "/com/canonical/Unity/Lens/Music/Track/1"),
+            "xesam:title": GLib.Variant("s", self.meta.get("title") or "Unity Dash Music"),
+        }
+        if self.meta.get("artist"):
+            d["xesam:artist"] = GLib.Variant("as", [self.meta["artist"]])
+        if self.meta.get("album"):
+            d["xesam:album"] = GLib.Variant("s", self.meta["album"])
+        if self.meta.get("art_url"):
+            d["mpris:artUrl"] = GLib.Variant("s", self.meta["art_url"])
+        dur = self.meta.get("duration") or 0
+        if dur > 0:
+            d["mpris:length"] = GLib.Variant("x", int(dur) * 1_000_000)
+        return GLib.Variant("a{sv}", d)
+
+    def _start_progress_timer(self):
+        if self.progress_timer_id:
+            return
+        self.progress_timer_id = GLib.timeout_add(250, self._tick_progress)
+
+    def _stop_progress_timer(self):
+        if self.progress_timer_id:
+            GLib.source_remove(self.progress_timer_id)
+            self.progress_timer_id = 0
+
+    def _get_progress(self):
+        ok_pos, pos = self.playbin.query_position(Gst.Format.TIME)
+        ok_dur, dur = self.playbin.query_duration(Gst.Format.TIME)
+        if ok_pos and ok_dur and dur > 0:
+            return max(0.0, min(1.0, float(pos) / float(dur)))
+        return 0.0
+
+    def _tick_progress(self):
+        if self.state != STATE_PLAYING:
+            self.progress_timer_id = 0
+            return False
+        self._emit_progress(self.current_uri, STATE_PLAYING, self._get_progress())
+        return True
+
+    def _on_eos(self, _bus, _msg):
+        old_uri = self.current_uri
+        self.playbin.set_state(Gst.State.NULL)
+        self.state = STATE_STOPPED
+        self.persistent = False
+        self._stop_progress_timer()
+        self._emit_progress(old_uri, STATE_STOPPED, 0.0)
+        self._emit_mpris_changed()
+
+    def _on_error(self, _bus, msg):
+        err, dbg = msg.parse_error()
+        print(f"unity-78-music-player: Gst error: {err} ({dbg})", file=sys.stderr)
+        old_uri = self.current_uri
+        self.playbin.set_state(Gst.State.NULL)
+        self.state = STATE_STOPPED
+        self.persistent = False
+        self._stop_progress_timer()
+        self._emit_progress(old_uri, STATE_STOPPED, 0.0)
+        self._emit_mpris_changed()
+
+    def _on_state_changed(self, _bus, msg):
+        if msg.src != self.playbin:
+            return
+        _old, new, _pending = msg.parse_state_changed()
+        if new == Gst.State.PLAYING and self.state != STATE_PLAYING:
+            self.state = STATE_PLAYING
+            self._start_progress_timer()
+            self._emit_progress(self.current_uri, STATE_PLAYING, self._get_progress())
+            self._emit_mpris_changed()
+
+    def play_uri(self, uri, persistent=False, meta=None):
+        if not uri:
+            return
+        old_uri = self.current_uri
+        if old_uri and old_uri != uri and self.state != STATE_STOPPED:
+            self._emit_progress(old_uri, STATE_STOPPED, 0.0)
+
+        self.playbin.set_state(Gst.State.NULL)
+        self._stop_progress_timer()
+
+        self.play_gen += 1
+        gen = self.play_gen
+        self.current_uri = uri
+        self.persistent = persistent
+        if meta:
+            self.meta = meta
+            self.meta_cache[uri] = meta
+        elif uri in self.meta_cache:
+            self.meta = self.meta_cache[uri]
+        else:
+            # Keep sensible metadata for Sound Indicator even when launched from Track click
+            if self.meta.get("uri") != uri:
+                self.meta = {
+                    "uri": uri,
+                    "title": urllib.parse.unquote(uri.split("/")[-1])[:60] or "Unity Dash Music",
+                    "artist": "Unity Dash Music",
+                    "album": "",
+                    "art_url": "",
+                    "duration": 0,
+                }
+
+        # Immediately mark PLAYING so Dash UI responds snappily while resolving stream
+        self.state = STATE_PLAYING
+        self._emit_progress(uri, STATE_PLAYING, 0.01)
+        self._emit_mpris_changed()
+
+        def worker():
+            real_url = resolve_stream_url(uri)
+            GLib.idle_add(self._begin_gst, gen, uri, real_url)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _begin_gst(self, gen, orig_uri, real_url):
+        if gen != self.play_gen:
+            return False
+        if not real_url:
+            self.state = STATE_STOPPED
+            self.persistent = False
+            self._emit_progress(orig_uri, STATE_STOPPED, 0.0)
+            self._emit_mpris_changed()
+            return False
+        self.resolved_uri = real_url
+        self.playbin.set_state(Gst.State.NULL)
+        self.playbin.set_property("uri", real_url)
+        self.playbin.set_state(Gst.State.PLAYING)
+        self.state = STATE_PLAYING
+        self._start_progress_timer()
+        self._emit_progress(orig_uri, STATE_PLAYING, 0.01)
+        self._emit_mpris_changed()
+        return False
+
+    def pause(self):
+        if self.state == STATE_PLAYING:
+            self.playbin.set_state(Gst.State.PAUSED)
+            self.state = STATE_PAUSED
+            self._stop_progress_timer()
+            self._emit_progress(self.current_uri, STATE_PAUSED, self._get_progress())
+            self._emit_mpris_changed()
+
+    def resume(self):
+        if self.state == STATE_PAUSED:
+            self.playbin.set_state(Gst.State.PLAYING)
+            self.state = STATE_PLAYING
+            self._start_progress_timer()
+            self._emit_progress(self.current_uri, STATE_PLAYING, self._get_progress())
+            self._emit_mpris_changed()
+
+    def pause_resume(self):
+        if self.state == STATE_PLAYING:
+            self.pause()
+        elif self.state == STATE_PAUSED:
+            self.resume()
+        elif self.state == STATE_STOPPED and self.current_uri:
+            self.play_uri(self.current_uri, persistent=True, meta=self.meta)
+
+    def stop(self, force=False):
+        # When Dash closes a MusicPreview, Unity calls Stop(). If the user chose
+        # Play Full Song (persistent background mode), keep playing unless force=True.
+        if self.persistent and not force:
+            return
+        old_uri = self.current_uri
+        self.play_gen += 1
+        self.playbin.set_state(Gst.State.NULL)
+        self.state = STATE_STOPPED
+        self.persistent = False
+        self._stop_progress_timer()
+        if old_uri:
+            self._emit_progress(old_uri, STATE_STOPPED, 0.0)
+        self._emit_mpris_changed()
+
+    def _on_player_call(self, _conn, _sender, _path, _iface, method, params, inv):
+        if method == "Play":
+            uri = params.unpack()[0]
+            self.play_uri(uri, persistent=False)
+            inv.return_value(None)
+        elif method == "PlayBackground":
+            uri, title, artist, album, art_url, dur = params.unpack()
+            meta = {
+                "uri": uri,
+                "title": title,
+                "artist": artist,
+                "album": album,
+                "art_url": art_url,
+                "duration": dur,
+            }
+            self.play_uri(uri, persistent=True, meta=meta)
+            inv.return_value(None)
+        elif method == "SetTrackMeta":
+            uri, title, artist, album, art_url, dur = params.unpack()
+            self.meta_cache[uri] = {
+                "uri": uri,
+                "title": title,
+                "artist": artist,
+                "album": album,
+                "art_url": art_url,
+                "duration": dur,
+            }
+            inv.return_value(None)
+        elif method == "Pause":
+            self.pause()
+            inv.return_value(None)
+        elif method == "Resume":
+            self.resume()
+            inv.return_value(None)
+        elif method == "PauseResume":
+            self.pause_resume()
+            inv.return_value(None)
+        elif method == "Stop":
+            self.stop(force=False)
+            inv.return_value(None)
+        elif method == "StopAll":
+            self.stop(force=True)
+            inv.return_value(None)
+        elif method == "Close":
+            self.stop(force=False)
+            inv.return_value(None)
+        elif method == "IsBackgroundPlaying":
+            bg_active = bool(self.persistent and self.state in (STATE_PLAYING, STATE_PAUSED))
+            inv.return_value(GLib.Variant("(b)", (bg_active,)))
+        elif method == "VideoProperties":
+            inv.return_value(GLib.Variant("(a{sv})", ({},)))
+        else:
+            inv.return_value(None)
+
+    # ---- MPRIS2 Handlers (for Unity Top Panel Sound Indicator) ----
+
+    def _on_mpris_root_call(self, _c, _s, _p, _i, method, _params, inv):
+        if method == "Quit":
+            self.stop(force=True)
+        elif method == "Raise":
+            self.pause_resume()
+        inv.return_value(None)
+
+    def _on_mpris_root_get(self, _c, _s, _p, _i, prop):
+        vals = {
+            "CanQuit": GLib.Variant("b", True),
+            "CanRaise": GLib.Variant("b", True),
+            "HasTrackList": GLib.Variant("b", False),
+            "Identity": GLib.Variant("s", "Unity Dash Music"),
+            "DesktopEntry": GLib.Variant("s", "unity-dash-music"),
+            "SupportedUriSchemes": GLib.Variant("as", ["file", "http", "https"]),
+            "SupportedMimeTypes": GLib.Variant("as", ["audio/mpeg", "audio/mp4", "audio/ogg", "audio/flac"]),
+        }
+        return vals.get(prop)
+
+    def _on_mpris_player_call(self, _c, _s, _p, _i, method, _params, inv):
+        if method == "Play":
+            if self.state == STATE_PAUSED:
+                self.resume()
+            elif self.current_uri:
+                self.play_uri(self.current_uri, persistent=True, meta=self.meta)
+        elif method == "Pause":
+            self.pause()
+        elif method == "PlayPause":
+            self.pause_resume()
+        elif method == "Stop" or method == "Next":
+            self.stop(force=True)
+        elif method == "Previous":
+            if self.state in (STATE_PLAYING, STATE_PAUSED):
+                self.playbin.seek_simple(Gst.Format.TIME, Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT, 0)
+        inv.return_value(None)
+
+    def _on_mpris_player_get(self, _c, _s, _p, _i, prop):
+        if prop == "PlaybackStatus":
+            return GLib.Variant("s", self._mpris_status())
+        if prop == "Metadata":
+            return self._mpris_metadata_variant()
+        if prop == "Volume":
+            return GLib.Variant("d", float(self.playbin.get_property("volume")))
+        if prop == "Position":
+            ok, pos = self.playbin.query_position(Gst.Format.TIME)
+            return GLib.Variant("x", int(pos // 1000) if ok and pos >= 0 else 0)
+        if prop in ("CanPlay", "CanPause", "CanControl", "CanGoPrevious", "CanGoNext", "CanSeek"):
+            return GLib.Variant("b", True)
+        return None
+
+    def _on_mpris_player_set(self, _c, _s, _p, _i, prop, val):
+        if prop == "Volume":
+            v = max(0.0, min(1.5, float(val.unpack())))
+            self.playbin.set_property("volume", v)
+            return True
+        return False
+
+
+def main():
+    player = UnityDashMusicPlayer()
+    loop = GLib.MainLoop()
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, lambda: (player.stop(force=True), loop.quit(), False)[2])
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda: (player.stop(force=True), loop.quit(), False)[2])
+    loop.run()
+
+
+if __name__ == "__main__":
+    main()

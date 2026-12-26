@@ -1,6 +1,6 @@
 [Scope]
-DBusName=com.canonical.Unity.Scope.Legacy.News
-DBusPath=/com/canonical/unity/scope/legacy/news
+DBusName=com.canonical.Unity.Scope.Unity78.News
+DBusPath=/com/canonical/unity/scope/unity78/news
 Timeout=-1
 Icon=/usr/share/icons/unity-icon-theme/places/svg/group-news.svg
 Name=Live News & Tech Headlines

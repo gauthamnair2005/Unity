@@ -1,0 +1,19 @@
+[Unit]
+Description=Unity 7.8 Shell (Compiz + Unity 7.8.0)
+PartOf=graphical-session.target
+Wants=unity-settings-daemon.service unity-78-panel-service.service bamfdaemon.service
+After=unity-settings-daemon.service
+
+[Service]
+Environment=PATH=/opt/unity-7.8/bin:/usr/local/bin:/usr/bin:/bin
+Environment=LD_LIBRARY_PATH=/opt/unity-7.8/lib
+Environment=XDG_DATA_DIRS=/opt/unity-7.8/share:/usr/share/ubuntu:/usr/local/share:/usr/share
+Environment=COMPIZ_CONFIG_PROFILE=unity-7.8
+Environment=COMPIZ_PLUGIN_DIR=/opt/unity-7.8/lib/compiz
+Environment=COMPIZ_METADATA_PATH=/opt/unity-7.8/share/compiz
+ExecStart=/opt/unity-7.8/libexec/unity-7.8-compiz-launcher
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=unity-78-session.target

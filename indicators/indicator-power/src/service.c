@@ -853,11 +853,11 @@ on_settings_activated (GSimpleAction * a      G_GNUC_UNUSED,
         {
           gchar *path;
 
-          path = g_file_test ("/opt/unity-legacy/bin/unity-control-center", G_FILE_TEST_IS_EXECUTABLE)
-            ? g_strdup ("/opt/unity-legacy/bin/unity-control-center")
+          path = g_file_test ("/opt/unity-7.8/bin/unity-control-center", G_FILE_TEST_IS_EXECUTABLE)
+            ? g_strdup ("/opt/unity-7.8/bin/unity-control-center")
             : g_find_program_in_path ("unity-control-center");
           if (path != NULL)
-            control_center_cmd = "/opt/unity-legacy/bin/unity-control-center power";
+            control_center_cmd = "/opt/unity-7.8/bin/unity-control-center power";
           else
             control_center_cmd = "gnome-control-center power";
 

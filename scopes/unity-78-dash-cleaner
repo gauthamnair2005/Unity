@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""
+Unity 7.8 Dash-Close Cache Cleaner Watcher (zero-polling event daemon)
+- Watches session D-Bus com.canonical.Unity.Scope.SetViewType calls per scope path:
+    * Tracks active_views[object_path] = view_type so switching lenses (which sends
+      SetViewType(1) on the new lens and SetViewType(0) on the old lens) NEVER
+      falsely wipes in-memory caches while the Dash is still open!
+    * Only schedules cleanup when ALL tracked scopes have ViewType == 0 (Dash closed).
+- Also watches org.mpris.MediaPlayer2.unitydashmusic PropertiesChanged:
+    * When a background Dash song finishes or is stopped while Dash is closed,
+      runs /opt/unity-7.8/bin/unity-78-dash-clean to sweep remaining music cache.
+"""
+
+import re
+import signal
+import subprocess
+import threading
+
+import gi
+from gi.repository import Gio, GLib
+
+CLEANER_BIN = "/opt/unity-7.8/bin/unity-78-dash-clean"
+PATH_RE = re.compile(r"path=([^;\s]+)")
+
+
+class DashCleanerDaemon:
+    def __init__(self):
+        self.dash_open = False
+        self.active_views = {}  # dbus_path -> int view_type
+        self.clean_timer_id = 0
+        self.mon_proc = None
+        self.stopping = False
+
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.bus.signal_subscribe(
+            "org.mpris.MediaPlayer2.unitydashmusic",
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+            "/org/mpris/MediaPlayer2",
+            None,
+            Gio.DBusSignalFlags.NONE,
+            self._on_mpris_props,
+        )
+
+    def _run_cleaner(self):
+        self.clean_timer_id = 0
+        if self.dash_open:
+            return False
+        try:
+            subprocess.Popen(
+                [CLEANER_BIN],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
+        return False
+
+    def _schedule_clean(self, delay_ms=800):
+        if self.clean_timer_id:
+            GLib.source_remove(self.clean_timer_id)
+            self.clean_timer_id = 0
+        self.clean_timer_id = GLib.timeout_add(delay_ms, self._run_cleaner)
+
+    def _cancel_clean(self):
+        if self.clean_timer_id:
+            GLib.source_remove(self.clean_timer_id)
+            self.clean_timer_id = 0
+
+    def _on_view_type(self, path, vt):
+        self.active_views[path or "/default"] = vt
+        any_open = any(v in (1, 2) for v in self.active_views.values())
+        if any_open:
+            self.dash_open = True
+            self._cancel_clean()
+        else:
+            self.dash_open = False
+            self._schedule_clean(800)
+        return False
+
+    def _on_mpris_props(self, _conn, _sender, _path, _iface, _sig, params):
+        try:
+            iface_name, changed, _inv = params.unpack()
+            if iface_name == "org.mpris.MediaPlayer2.Player":
+                st = changed.get("PlaybackStatus")
+                if st == "Stopped" and not self.dash_open:
+                    self._schedule_clean(400)
+        except Exception:
+            pass
+
+    def _monitor_dbus(self):
+        cmd = [
+            "dbus-monitor", "--session",
+            "type='method_call',interface='com.canonical.Unity.Scope',member='SetViewType'",
+        ]
+        while not self.stopping:
+            cur_path = "/default"
+            try:
+                self.mon_proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    bufsize=1,
+                )
+                for line in self.mon_proc.stdout:
+                    if self.stopping:
+                        break
+                    s = line.strip()
+                    if s.startswith("method call ") and "SetViewType" in s:
+                        m = PATH_RE.search(s)
+                        cur_path = m.group(1) if m else "/default"
+                    elif s.startswith("uint32 "):
+                        try:
+                            vt = int(s.split()[1])
+                            GLib.idle_add(self._on_view_type, cur_path, vt)
+                        except Exception:
+                            pass
+                self.mon_proc.wait()
+            except Exception:
+                pass
+            if not self.stopping:
+                import time
+                time.sleep(2)
+
+    def start(self):
+        t = threading.Thread(target=self._monitor_dbus, daemon=True)
+        t.start()
+
+    def stop(self):
+        self.stopping = True
+        self._cancel_clean()
+        if self.mon_proc and self.mon_proc.poll() is None:
+            try:
+                self.mon_proc.terminate()
+            except Exception:
+                pass
+
+
+def main():
+    daemon = DashCleanerDaemon()
+    daemon.start()
+    loop = GLib.MainLoop()
+
+    def on_sig(*_args):
+        daemon.stop()
+        loop.quit()
+        return False
+
+    try:
+        from gi.repository import GLibUnix
+        GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, on_sig)
+        GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, on_sig)
+    except Exception:
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, on_sig)
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, on_sig)
+    loop.run()
+
+
+if __name__ == "__main__":
+    main()

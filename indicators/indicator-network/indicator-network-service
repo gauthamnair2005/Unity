@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Unity 7 Legacy Native Network Indicator (AppIndicator3 + libnm + GTK3)
-- Isolated strictly inside /opt/unity-legacy (zero host Unity 7.7 components)
+- Isolated strictly inside /opt/unity-7.8 (zero host Unity 7.7 components)
 - Classic Ubuntu Unity 7 ubuntu-mono-dark panel icons (nm-signal-*, nm-device-wired, nm-no-connection, nm-vpn-active-lock)
 - Real-time Wi-Fi network scanning, 1-click connect, GTK3 password dialog for new secured networks,
   Ethernet status, VPN submenu, Enable Networking / Enable Wi-Fi toggles,
@@ -338,7 +338,7 @@ class UnityLegacyNetworkIndicator:
             menu.append(edit_mi)
 
         settings_mi = Gtk.MenuItem(label="Network Settings…")
-        settings_mi.connect("activate", lambda *_: subprocess.Popen(["/opt/unity-legacy/bin/unity-control-center", "network"]))
+        settings_mi.connect("activate", lambda *_: subprocess.Popen(["/opt/unity-7.8/bin/unity-control-center", "network"]))
         menu.append(settings_mi)
 
         menu.show_all()

@@ -5918,7 +5918,7 @@ indicator_keyboard_service_handle_activate_settings (IndicatorKeyboardService* s
 	g_return_if_fail (self != NULL);
 	{
 		if (indicator_keyboard_service_desktop_is_unity (self)) {
-			g_spawn_command_line_async ("/opt/unity-legacy/bin/unity-control-center region layouts", &_inner_error0_);
+			g_spawn_command_line_async ("/opt/unity-7.8/bin/unity-control-center region layouts", &_inner_error0_);
 			if (G_UNLIKELY (_inner_error0_ != NULL)) {
 				if (_inner_error0_->domain == G_SPAWN_ERROR) {
 					goto __catch0_g_spawn_error;

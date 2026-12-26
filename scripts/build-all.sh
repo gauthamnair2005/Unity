@@ -1,93 +1,170 @@
 #!/usr/bin/env bash
-# Unified Unity 7.8 Builder
-# Compiles Unity 7.8 shell, Control Center, Indicators, Scopes, and Shims into PREFIX.
+# Unified Self-Contained Unity 7.8 Builder (Out-of-Tree + DESTDIR-safe)
+# Compiles Unity 7.8 shell (with Host OS Logo), own Control Center, all Indicators & HUD,
+# Scopes, Home Order Shim, and daemons for PREFIX=/opt/unity-7.8 without dirtying git sources.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PREFIX="${PREFIX:-/opt/unity-legacy}"
-BUILD_DIR="${BUILD_DIR:-$ROOT/build}"
+PREFIX="${PREFIX:-/opt/unity-7.8}"
+DESTDIR="${DESTDIR:-}"
+STAGE="${DESTDIR}${PREFIX}"
+BUILD_DIR="${BUILD_DIR:-/tmp/unity-7.8-build}"
 JOBS="${JOBS:-$(nproc)}"
 
-export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig:$PREFIX/share/pkgconfig:${PKG_CONFIG_PATH:-}"
-export PATH="$PREFIX/bin:$PATH"
+RESUME="${RESUME:-0}"
+CFLAGS_SAFE="-O2 -Wno-error -Wno-incompatible-pointer-types -Wno-implicit-function-declaration -Wno-int-conversion"
+CXXFLAGS_SAFE="-O2 -Wno-error -std=c++14"
 
-mkdir -p "$BUILD_DIR" "$PREFIX"/{bin,lib,libexec,share/unity/icons,share/unity/scopes,share/applications}
+export PKG_CONFIG_PATH="$STAGE/lib/pkgconfig:$STAGE/share/pkgconfig:$PREFIX/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+export PATH="$STAGE/bin:$PREFIX/bin:$PATH"
 
-echo "=== [1/5] Building Unity 7.8 Shell (Compiz + Nux + Dash + HUD) ==="
-cmake -S "$ROOT/unity" -B "$BUILD_DIR/unity" -G Ninja \
-  -DCMAKE_INSTALL_PREFIX="$PREFIX" \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DENABLE_UNIT_TESTS=OFF \
-  -DCOMPIZ_PLUGIN_INSTALL_TYPE=package \
-  -DCMAKE_POLICY_VERSION_MINIMUM=3.5
-ninja -C "$BUILD_DIR/unity" -j"$JOBS"
-ninja -C "$BUILD_DIR/unity" install
+mkdir -p "$BUILD_DIR/lib" "$STAGE"/{bin,lib,libexec,lib/indicators3/7,lib/systemd/user,share/unity/icons,share/unity/scopes,share/unity/indicators,share/applications}
 
-echo "=== [2/5] Building Legacy Unity Control Center ==="
-mkdir -p "$BUILD_DIR/unity-control-center"
+# Fallback libcrypt.so symlink when only runtime libcrypt.so.1 is present
+LDFLAGS_SAFE="${LDFLAGS:-}"
+if ! ldconfig -p 2>/dev/null | grep -q 'libcrypt\.so ' && [ -e /usr/lib/x86_64-linux-gnu/libcrypt.so.1 ]; then
+  ln -sf /usr/lib/x86_64-linux-gnu/libcrypt.so.1 "$BUILD_DIR/lib/libcrypt.so"
+  LDFLAGS_SAFE="-L$BUILD_DIR/lib ${LDFLAGS_SAFE}"
+fi
+
+echo "=== [1/5] Building Unity 7.8 Shell (Compiz + Nux + Dash + HUD + Host OS Logo) ==="
+if [ "$RESUME" = "1" ] && [ -f "$STAGE/lib/compiz/libunityshell.so" ] && [ -f "$STAGE/lib/unity/unity-panel-service" ]; then
+  echo "--- Skipping Stage 1 (already staged in $STAGE) ---"
+else
+  COMPIZ_MOD_DIR="$(dirname "$(dpkg -L compiz-dev 2>/dev/null | grep 'Modules/FindCompiz\.cmake$' | head -n1)" 2>/dev/null || true)"
+  [ -n "$COMPIZ_MOD_DIR" ] && [ "$COMPIZ_MOD_DIR" != "." ] || COMPIZ_MOD_DIR="/usr/share/cmake-4.2/Modules"
+  cmake -S "$ROOT/unity" -B "$BUILD_DIR/unity" \
+    -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+    -DCMAKE_MODULE_PATH="${COMPIZ_MOD_DIR};/usr/share/compiz/cmake" \
+    -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+    -DCMAKE_INSTALL_LIBDIR=lib \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DENABLE_UNIT_TESTS=OFF \
+    -DUSE_PCH=OFF \
+    -DCOMPIZ_PLUGIN_INSTALL_TYPE=package \
+    -DCOMPIZ_DESTDIR="$PREFIX" \
+    -DCOMPIZ_RUN_LDCONFIG=OFF \
+    -DCOMPIZ_WERROR=OFF \
+    -DGSETTINGS_LOCALINSTALL=ON
+  make -C "$BUILD_DIR/unity" -j"$JOBS"
+  make -C "$BUILD_DIR/unity" install DESTDIR="$DESTDIR"
+fi
+
+echo "=== [2/5] Building Own Unity 7.8 Control Center (out-of-tree copy) ==="
+mkdir -p "$BUILD_DIR/src/unity-control-center"
+rsync -a --delete "$ROOT/unity-control-center/" "$BUILD_DIR/src/unity-control-center/"
 (
-  cd "$ROOT/unity-control-center"
+  cd "$BUILD_DIR/src/unity-control-center"
   if [ ! -x ./configure ]; then
-    NOCONFIGURE=1 ./autogen.sh
+    NOCONFIGURE=1 ./autogen.sh || autoreconf -fi
   fi
-  ./configure --prefix="$PREFIX" --libexecdir="$PREFIX/libexec" --disable-static --disable-update-mimedb
+  CFLAGS="$CFLAGS_SAFE" CXXFLAGS="$CXXFLAGS_SAFE" LDFLAGS="$LDFLAGS_SAFE" \
+    ./configure \
+      --prefix="$PREFIX" \
+      --libexecdir="$PREFIX/libexec" \
+      --libdir="$PREFIX/lib" \
+      --sysconfdir="$PREFIX/etc" \
+      --disable-static \
+      --disable-update-mimedb \
+      --with-cheese=no \
+      --disable-onlineaccounts \
+      --disable-bluetooth
   make -j"$JOBS"
-  make install
+  make install DESTDIR="$DESTDIR"
 )
 
-echo "=== [3/5] Building Panel Indicators & HUD ==="
-for cind in hud indicator-datetime indicator-power indicator-session indicator-sound; do
-  if [ -f "$ROOT/indicators/$cind/CMakeLists.txt" ]; then
-    echo "--- CMake indicator: $cind ---"
-    cmake -S "$ROOT/indicators/$cind" -B "$BUILD_DIR/$cind" -G Ninja \
-      -DCMAKE_INSTALL_PREFIX="$PREFIX" \
-      -DCMAKE_INSTALL_LIBEXECDIR="$PREFIX/libexec" \
-      -DENABLE_TESTS=OFF \
-      -DCMAKE_POLICY_VERSION_MINIMUM=3.5
-    ninja -C "$BUILD_DIR/$cind" -j"$JOBS"
-    ninja -C "$BUILD_DIR/$cind" install
-  fi
+# Rewrite Unity 7.8 Control Center desktop entries to explicitly run Unity 7.8's own Control Center
+for df in "$STAGE/share/applications"/unity-*.desktop; do
+  [ -f "$df" ] || continue
+  sed -i -E "s|^Exec=unity-control-center|Exec=$PREFIX/bin/unity-control-center|g" "$df"
 done
 
-for aind in indicator-application indicator-appmenu indicator-bluetooth indicator-keyboard indicator-notifications indicator-printers; do
-  if [ -d "$ROOT/indicators/$aind" ]; then
-    echo "--- Autotools indicator: $aind ---"
-    (
-      cd "$ROOT/indicators/$aind"
-      if [ ! -x ./configure ]; then
-        NOCONFIGURE=1 ./autogen.sh || autoreconf -fi
-      fi
-      ./configure --prefix="$PREFIX" --libexecdir="$PREFIX/libexec" --disable-static
-      make -j"$JOBS"
-      make install
-    )
-  fi
-done
+echo "=== [3/5] Building Own Panel Indicators & HUD ==="
+build_cmake_ind() {
+  local name="$1"; shift
+  echo "--- CMake indicator: $name ---"
+  cmake -S "$ROOT/indicators/$name" -B "$BUILD_DIR/ind-$name" \
+    -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+    -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+    -DCMAKE_INSTALL_LIBDIR=lib \
+    -DCMAKE_INSTALL_LIBEXECDIR=libexec \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_C_FLAGS="$CFLAGS_SAFE" \
+    -DCMAKE_CXX_FLAGS="$CXXFLAGS_SAFE" \
+    -Denable_tests=OFF \
+    -DENABLE_TESTS=OFF \
+    "$@"
+  make -C "$BUILD_DIR/ind-$name" -j"$JOBS"
+  make -C "$BUILD_DIR/ind-$name" install DESTDIR="$DESTDIR"
+}
+
+build_cmake_ind indicator-datetime
+build_cmake_ind indicator-power
+build_cmake_ind indicator-session
+build_cmake_ind indicator-sound
+build_cmake_ind hud -DENABLE_DOCUMENTATION=OFF -DLOCAL_INSTALL=ON
+
+build_autotools_ind() {
+  local name="$1"; shift
+  echo "--- Autotools indicator: $name ---"
+  mkdir -p "$BUILD_DIR/src/$name"
+  rsync -a --delete "$ROOT/indicators/$name/" "$BUILD_DIR/src/$name/"
+  (
+    cd "$BUILD_DIR/src/$name"
+    if [ ! -x ./configure ]; then
+      NOCONFIGURE=1 ./autogen.sh || autoreconf -fi
+    fi
+    CFLAGS="$CFLAGS_SAFE" CXXFLAGS="$CXXFLAGS_SAFE" \
+      ./configure \
+        --prefix="$PREFIX" \
+        --libexecdir="$PREFIX/libexec" \
+        --libdir="$PREFIX/lib" \
+        --disable-static \
+        --disable-tests \
+        "$@"
+    make -j"$JOBS"
+    make install DESTDIR="$DESTDIR" \
+      INDICATORDIR="$PREFIX/lib/indicators3/7" \
+      SYSTEMD_USERDIR="$PREFIX/lib/systemd/user"
+  )
+}
+
+build_autotools_ind indicator-appmenu --with-gtk=3
+build_autotools_ind indicator-application --with-gtk=3
+build_autotools_ind indicator-notifications
+build_autotools_ind indicator-printers
+build_autotools_ind indicator-bluetooth
+build_autotools_ind indicator-keyboard --with-indicator-dir="$PREFIX/share/unity/indicators"
 
 # Native AppIndicator3 + libnm Network Indicator
-install -d "$PREFIX/libexec/indicator-network"
+install -d "$STAGE/libexec/indicator-network"
 install -m 755 "$ROOT/indicators/indicator-network/indicator-network-service" \
-  "$PREFIX/libexec/indicator-network/indicator-network-service"
+  "$STAGE/libexec/indicator-network/indicator-network-service"
 
-echo "=== [4/5] Building Scopes Host, Home Order Shim & Daemons ==="
+# Compile GSettings schemas in STAGE
+if [ -d "$STAGE/share/glib-2.0/schemas" ]; then
+  glib-compile-schemas "$STAGE/share/glib-2.0/schemas" || true
+fi
+
+echo "=== [4/5] Building Unity 7.8 Scopes Host, Home Order Shim & Daemons ==="
 valac --pkg unity --pkg gio-2.0 --pkg gio-unix-2.0 --pkg json-glib-1.0 --pkg posix \
-  -o "$PREFIX/libexec/unity-legacy-scope-host" \
-  "$ROOT/scopes/unity-legacy-scope-host.vala"
+  -o "$STAGE/libexec/unity-78-scope-host" \
+  "$ROOT/scopes/unity-78-scope-host.vala"
 
 gcc -shared -fPIC -O2 -Wall $(pkg-config --cflags --libs gio-2.0) -ldl -lpthread \
-  -o "$PREFIX/lib/libunity-legacy-home-order.so" \
-  "$ROOT/scopes/unity-legacy-home-order.c"
+  -o "$STAGE/lib/libunity-78-home-order.so" \
+  "$ROOT/scopes/unity-78-home-order.c"
 
-install -m 755 "$ROOT/scopes/unity-legacy-scope-daemon" "$PREFIX/libexec/unity-legacy-scope-daemon"
-install -m 755 "$ROOT/scopes/unity-legacy-scope-backend.py" "$PREFIX/libexec/unity-legacy-scope-backend.py"
-install -m 755 "$ROOT/scopes/unity-legacy-music-player" "$PREFIX/libexec/unity-legacy-music-player"
-install -m 755 "$ROOT/scopes/unity-legacy-dash-cleaner" "$PREFIX/libexec/unity-legacy-dash-cleaner"
-install -m 755 "$ROOT/scopes/unity-legacy-bghash-sync" "$PREFIX/libexec/unity-legacy-bghash-sync"
-install -m 755 "$ROOT/scopes/unity-legacy-dash-clean" "$PREFIX/bin/unity-legacy-dash-clean"
+install -m 755 "$ROOT/scopes/unity-78-scope-daemon" "$STAGE/libexec/unity-78-scope-daemon"
+install -m 755 "$ROOT/scopes/unity-78-scope-backend.py" "$STAGE/libexec/unity-78-scope-backend.py"
+install -m 755 "$ROOT/scopes/unity-78-music-player" "$STAGE/libexec/unity-78-music-player"
+install -m 755 "$ROOT/scopes/unity-78-dash-cleaner" "$STAGE/libexec/unity-78-dash-cleaner"
+install -m 755 "$ROOT/scopes/unity-78-bghash-sync" "$STAGE/libexec/unity-78-bghash-sync"
+install -m 755 "$ROOT/scopes/unity-78-dash-clean" "$STAGE/bin/unity-78-dash-clean"
 
 echo "=== [5/5] Installing Scope Definitions, Provider Icons & Desktop Files ==="
-rsync -a "$ROOT/scopes/scope-definitions/" "$PREFIX/share/unity/scopes/"
-install -m 644 "$ROOT/scopes/icons"/provider-*.svg "$PREFIX/share/unity/icons/"
-install -m 644 "$ROOT/scopes/applications/unity-dash-music.desktop" "$PREFIX/share/applications/unity-dash-music.desktop"
+rsync -a "$ROOT/scopes/scope-definitions/" "$STAGE/share/unity/scopes/"
+install -m 644 "$ROOT/scopes/icons"/provider-*.svg "$STAGE/share/unity/icons/"
+install -m 644 "$ROOT/scopes/applications/unity-dash-music.desktop" "$STAGE/share/applications/unity-dash-music.desktop"
 
-echo "Unity 7.8 built and installed to $PREFIX."
+echo "ALL_UNITY_78_BUILT_OK -> $STAGE"

@@ -1,8 +1,8 @@
 [Scope]
-DBusName=com.canonical.Unity.Scope.Legacy.Photos
-DBusPath=/com/canonical/unity/scope/legacy/photos
+DBusName=com.canonical.Unity.Scope.Unity78.Photos
+DBusPath=/com/canonical/unity/scope/unity78/photos
 Timeout=-1
-Icon=/opt/unity-legacy/share/unity/icons/lens-nav-photo.svg
+Icon=/opt/unity-7.8/share/unity/icons/lens-nav-photo.svg
 Name=Photos & Wikimedia Commons
 Description=Search free high-resolution photos on Wikimedia Commons plus local ~/Pictures.
 Type=photos

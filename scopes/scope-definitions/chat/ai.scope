@@ -1,6 +1,6 @@
 [Scope]
-DBusName=com.canonical.Unity.Scope.Legacy.Chat
-DBusPath=/com/canonical/unity/scope/legacy/chat
+DBusName=com.canonical.Unity.Scope.Unity78.Chat
+DBusPath=/com/canonical/unity/scope/unity78/chat
 Timeout=-1
 Icon=/usr/share/unity/icons/lens-nav-gwibber.svg
 Name=AI Chat (Keyless Free LLM)

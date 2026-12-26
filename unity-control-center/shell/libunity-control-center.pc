@@ -1,8 +1,8 @@
-prefix=/opt/unity-legacy
+prefix=/opt/unity-7.8
 exec_prefix=${prefix}
-libdir=/opt/unity-legacy/lib
+libdir=/opt/unity-7.8/lib
 includedir=${prefix}/include
-extensiondir=/opt/unity-legacy/lib/unity-control-center-1/panels
+extensiondir=/opt/unity-7.8/lib/unity-control-center-1/panels
 
 Name: libunity-control-center
 Description: A library to create Unity Control Center extensions

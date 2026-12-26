@@ -4,7 +4,7 @@ All 10 online/hybrid scopes are **100% free, account-free, and require zero API 
 
 ## Home Dash Display Hierarchy
 
-Enforced deterministically by `scopes/unity-legacy-home-order.c` (`libunity-legacy-home-order.so`) and `com.canonical.Unity.Lenses` settings:
+Enforced deterministically by `scopes/unity-78-home-order.c` (`libunity-78-home-order.so`) and `com.canonical.Unity.Lenses` settings:
 
 1. **Applications** (`applications.scope`) — local programs first
 2. **Files & Folders** (`files.scope`) — local files second
@@ -33,7 +33,7 @@ Empty categories are automatically hidden by Unity Dash.
 ## Lazy Click-Time Description Hydration
 
 - **During Search**: Scopes fetch only titles, 1-line subtitles, and lightweight thumbnails (no full Wikipedia articles, YouTube descriptions, recipe instructions, 5-day forecasts, or book synopses are preloaded).
-- **On Click (Preview)**: `unity-legacy-scope-host` requests `{"cmd": "detail", ...}` from `unity-legacy-scope-daemon`, which fetches and formats the full description cleanly at paragraph/sentence boundaries for the Dash Preview scroll pane—and **never retains** the detail entry after returning it.
+- **On Click (Preview)**: `unity-78-scope-host` requests `{"cmd": "detail", ...}` from `unity-78-scope-daemon`, which fetches and formats the full description cleanly at paragraph/sentence boundaries for the Dash Preview scroll pane—and **never retains** the detail entry after returning it.
 
 ## Provider Icon Resolution
 
@@ -44,10 +44,10 @@ When a web resource (especially News articles) has no thumbnail:
 
 ## In-Dash & Background Full-Song Playback
 
-- `scopes/unity-legacy-music-player` exposes both `com.canonical.Unity.Lens.Music.PreviewPlayer` (GStreamer 1.0 `playbin`) and `org.mpris.MediaPlayer2.unitydashmusic`.
+- `scopes/unity-78-music-player` exposes both `com.canonical.Unity.Lens.Music.PreviewPlayer` (GStreamer 1.0 `playbin`) and `org.mpris.MediaPlayer2.unitydashmusic`.
 - Clicking **Play in Background** lets full songs keep playing after Dash closes, with Pause/Resume/Stop controls in the top-panel **Sound Indicator**.
 
 ## Zero-Disk-Cache Cleaner
 
-- `scopes/unity-legacy-dash-cleaner` monitors `com.canonical.Unity.Scope.SetViewType` per D-Bus scope path.
-- Switching lenses does **not** clear caches; closing the Dash triggers `scopes/unity-legacy-dash-clean`, which clears any stray files, sends `SIGUSR1` to `unity-legacy-scope-daemon` (wiping RAM + `gc.collect()`) and all scope hosts, and stops non-background audio while preserving active background Dash music until playback stops.
+- `scopes/unity-78-dash-cleaner` monitors `com.canonical.Unity.Scope.SetViewType` per D-Bus scope path.
+- Switching lenses does **not** clear caches; closing the Dash triggers `scopes/unity-78-dash-clean`, which clears any stray files, sends `SIGUSR1` to `unity-78-scope-daemon` (wiping RAM + `gc.collect()`) and all scope hosts, and stops non-background audio while preserving active background Dash music until playback stops.

@@ -1,8 +1,8 @@
 [Scope]
-DBusName=com.canonical.Unity.Scope.Legacy.Music
-DBusPath=/com/canonical/unity/scope/legacy/music
+DBusName=com.canonical.Unity.Scope.Unity78.Music
+DBusPath=/com/canonical/unity/scope/unity78/music
 Timeout=-1
-Icon=/opt/unity-legacy/share/unity/icons/lens-nav-music.svg
+Icon=/opt/unity-7.8/share/unity/icons/lens-nav-music.svg
 Name=Music Store & Library
 Description=Search and shop tracks & albums (Apple Music / iTunes, Amazon Vinyl/CD, YouTube Music) plus local ~/Music.
 Type=music

@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Unity 7.8
+Comment=Self-contained Unity 7.8 Desktop (Host OS logo, HUD + global menu, own Control Center, compiled panel applets, keyless multi-threaded scopes)
+Exec=/opt/unity-7.8/bin/unity-7.8-session
+TryExec=/opt/unity-7.8/bin/unity-7.8-session
+Type=Application
+DesktopNames=Unity;Unity78;Unity7;ubuntu;

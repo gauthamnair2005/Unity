@@ -1225,7 +1225,7 @@ public class Indicator.Keyboard.Service : Object {
 	private void handle_activate_settings (Variant? parameter) {
 		try {
 			if (desktop_is_unity()) {
-				Process.spawn_command_line_async ("/opt/unity-legacy/bin/unity-control-center region layouts");
+				Process.spawn_command_line_async ("/opt/unity-7.8/bin/unity-control-center region layouts");
 			} else {
 				Process.spawn_command_line_async ("gnome-control-center region layouts");
 			}

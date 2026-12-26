@@ -1,7 +1,0 @@
-[Desktop Entry]
-Name=Unity 7 Legacy
-Comment=Isolated Unity 7.5 Legacy session (classic Ubuntu logo, HUD + global menu, custom-built panel applets, legacy Control Center, live scopes)
-Exec=/opt/unity-legacy/bin/unity-legacy-session
-TryExec=/opt/unity-legacy/bin/unity-legacy-session
-Type=Application
-DesktopNames=Unity;Unity7;ubuntu;

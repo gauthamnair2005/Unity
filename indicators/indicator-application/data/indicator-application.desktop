@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=Indicator Application
-Exec=/opt/unity-legacy/libexec/indicator-application/indicator-application-service
+Exec=/opt/unity-7.8/libexec/indicator-application/indicator-application-service
 StartupNotify=false
 Terminal=false
 OnlyShowIn=Unity;GNOME;

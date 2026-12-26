@@ -1,0 +1,16 @@
+[Unit]
+Description=Unity 7.8 Multi-Threaded Dash Scope Daemon
+PartOf=graphical-session.target
+Before=unity-78-scope-home.service
+
+[Service]
+Type=simple
+Environment=PATH=/opt/unity-7.8/bin:/usr/local/bin:/usr/bin:/bin
+Environment=LD_LIBRARY_PATH=/opt/unity-7.8/lib
+Environment=XDG_DATA_DIRS=/opt/unity-7.8/share:/usr/share/ubuntu:/usr/local/share:/usr/share
+ExecStart=/opt/unity-7.8/libexec/unity-78-scope-daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=unity-78-session.target

@@ -1,6 +1,0 @@
-[Unit]
-Description=Unity 7 Legacy Graphical Session Target
-Requires=graphical-session-pre.target unity-legacy-shell.service xdg-desktop-autostart.target
-BindsTo=graphical-session.target unity-legacy-session.service
-Wants=unity-settings-daemon.service unity-legacy-hud.service unity-legacy-window-stack-bridge.service unity-legacy-scope-knowledge.service unity-legacy-scope-weather.service unity-legacy-scope-amazon.service unity-legacy-scope-home.service
-Before=xdg-desktop-autostart.target

@@ -1,6 +1,6 @@
 [Scope]
-DBusName=com.canonical.Unity.Scope.Legacy.Recipes
-DBusPath=/com/canonical/unity/scope/legacy/recipes
+DBusName=com.canonical.Unity.Scope.Unity78.Recipes
+DBusPath=/com/canonical/unity/scope/unity78/recipes
 Timeout=-1
 Icon=/usr/share/icons/unity-icon-theme/places/svg/group-recipes.svg
 Name=Recipes & Meals

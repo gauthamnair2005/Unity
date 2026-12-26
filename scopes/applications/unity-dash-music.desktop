@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
 Name=Unity Dash Music
-Comment=Unity 7 Legacy In-Dash Full-Song Music Player
+Comment=Unity 7.8 In-Dash Full-Song Music Player
 Icon=audio-x-generic
-Exec=/opt/unity-legacy/libexec/unity-legacy-music-player
+Exec=/opt/unity-7.8/libexec/unity-78-music-player
 NoDisplay=true
 Categories=AudioVideo;Audio;Player;

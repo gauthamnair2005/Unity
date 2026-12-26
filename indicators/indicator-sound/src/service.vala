@@ -253,8 +253,8 @@ public class IndicatorSound.Service: Object {
 			cmd = "pavucontrol";
 		else if (env == "mate")
 			cmd = "mate-volume-control";
-		else if (FileUtils.test ("/opt/unity-legacy/bin/unity-control-center", FileTest.IS_EXECUTABLE))
-			cmd = "/opt/unity-legacy/bin/unity-control-center sound";
+		else if (FileUtils.test ("/opt/unity-7.8/bin/unity-control-center", FileTest.IS_EXECUTABLE))
+			cmd = "/opt/unity-7.8/bin/unity-control-center sound";
 		else if (desktop_is_unity() && Environment.find_program_in_path ("unity-control-center") != null)
 			cmd = "unity-control-center sound";
 		else

@@ -1,0 +1,15 @@
+[Unit]
+Description=Unity 7.8 Dash Scope (knowledge)
+PartOf=graphical-session.target
+After=unity-78-scope-daemon.service
+
+[Service]
+Environment=PATH=/opt/unity-7.8/bin:/usr/local/bin:/usr/bin:/bin
+Environment=LD_LIBRARY_PATH=/opt/unity-7.8/lib
+Environment=XDG_DATA_DIRS=/opt/unity-7.8/share:/usr/share/ubuntu:/usr/local/share:/usr/share
+ExecStart=/opt/unity-7.8/libexec/unity-78-scope-host knowledge /opt/unity-7.8/libexec/unity-78-scope-backend.py
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=unity-78-session.target

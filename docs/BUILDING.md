@@ -11,7 +11,7 @@
 sudo ./scripts/install-build-deps.sh
 ```
 
-This installs all required CMake, Autotools, Vala, Compiz, Nux, GTK3, GStreamer, and NetworkManager development packages and prepares `/opt/unity-legacy` owned by your user so compilation does not require root.
+This installs all required CMake, Autotools, Vala, Compiz, Nux, GTK3, GStreamer, and NetworkManager development packages and prepares `/opt/unity-7.8` owned by your user so compilation does not require root.
 
 ## Step 2: Build Everything
 
@@ -19,16 +19,16 @@ This installs all required CMake, Autotools, Vala, Compiz, Nux, GTK3, GStreamer,
 ./scripts/build-all.sh
 ```
 
-By default, binaries and assets are built into `./build` and installed into `/opt/unity-legacy` (override with `PREFIX=/custom/path ./scripts/build-all.sh`).
+By default, binaries and assets are built into `./build` and installed into `/opt/unity-7.8` (override with `PREFIX=/custom/path ./scripts/build-all.sh`).
 
 ### Components Built
 1. **Unity 7.8 Shell (`unity/`)**: CMake + Ninja build of `libunityshell.so`, `unity-panel-service`, and Unity Core libraries (with Host OS Logo auto-detection).
 2. **Legacy Unity Control Center (`unity-control-center/`)**: Autotools build of `unity-control-center` and all settings panels.
 3. **Panel Indicators & HUD (`indicators/`)**: Autotools & CMake builds of `hud`, `indicator-application`, `indicator-appmenu`, `indicator-bluetooth`, `indicator-datetime`, `indicator-keyboard`, `indicator-notifications`, `indicator-power` (with brightness slider), `indicator-printers`, `indicator-session`, `indicator-sound` (with Dash music controls), plus `indicator-network`.
 4. **Scopes & Shims (`scopes/`)**:
-   - `unity-legacy-scope-host` (Vala compiled binary)
-   - `libunity-legacy-home-order.so` (Home Dash hierarchy shim)
-   - `unity-legacy-scope-daemon`, `unity-legacy-scope-backend.py`, `unity-legacy-music-player`, `unity-legacy-dash-cleaner`, `unity-legacy-dash-clean`, `unity-legacy-bghash-sync`
+   - `unity-78-scope-host` (Vala compiled binary)
+   - `libunity-78-home-order.so` (Home Dash hierarchy shim)
+   - `unity-78-scope-daemon`, `unity-78-scope-backend.py`, `unity-78-music-player`, `unity-78-dash-cleaner`, `unity-78-dash-clean`, `unity-78-bghash-sync`
    - All `.scope` definitions and `provider-*.svg` icons
 
 ## Step 3: Install LightDM Session & Systemd Units
@@ -38,9 +38,9 @@ sudo ./scripts/install-session.sh
 ```
 
 This installs:
-- `/usr/share/xsessions/unity-legacy.desktop` (visible in LightDM)
-- `/usr/lib/systemd/user/unity-legacy-*` and user drop-in `unity-legacy-scope-home.service.d/order.conf`
-- Session launchers into `/opt/unity-legacy/bin/`
+- `/usr/share/xsessions/unity-7.8.desktop` (visible in LightDM)
+- `/usr/lib/systemd/user/unity-78-*` and user drop-in `unity-78-scope-home.service.d/order.conf`
+- Session launchers into `/opt/unity-7.8/bin/`
 
 ## Verification After Login
 
@@ -49,5 +49,5 @@ This installs:
 systemctl --user list-units "unity-legacy*"
 
 # Verify Unix socket scope daemon is running
-ls -la "$XDG_RUNTIME_DIR/unity-legacy-scopes.sock"
+ls -la "$XDG_RUNTIME_DIR/unity-78-scopes.sock"
 ```

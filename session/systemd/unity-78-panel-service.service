@@ -1,0 +1,18 @@
+[Unit]
+Description=Unity 7.8 Panel Service (self-contained)
+PartOf=graphical-session.target
+After=unity-78-shell.service unity-78-indicator-application.service unity-78-indicator-bluetooth.service unity-78-indicator-datetime.service unity-78-indicator-keyboard.service unity-78-indicator-power.service unity-78-indicator-printers.service unity-78-indicator-session.service unity-78-indicator-sound.service
+Wants=unity-78-indicator-application.service unity-78-indicator-bluetooth.service unity-78-indicator-datetime.service unity-78-indicator-keyboard.service unity-78-indicator-power.service unity-78-indicator-printers.service unity-78-indicator-session.service unity-78-indicator-sound.service
+
+[Service]
+Environment=PATH=/opt/unity-7.8/bin:/usr/local/bin:/usr/bin:/bin
+Environment=LD_LIBRARY_PATH=/opt/unity-7.8/lib
+Environment=XDG_DATA_DIRS=/opt/unity-7.8/share:/usr/share/ubuntu:/usr/local/share:/usr/share
+ExecStartPre=-/usr/bin/pkill -x appmenu-registrar
+ExecStartPre=-/usr/bin/pkill -x unity-panel-service
+ExecStart=/opt/unity-7.8/lib/unity/unity-panel-service
+Restart=on-failure
+RestartSec=1
+
+[Install]
+WantedBy=unity-78-session.target

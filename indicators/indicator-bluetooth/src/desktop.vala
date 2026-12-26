@@ -226,8 +226,8 @@ class Desktop: Profile
 
   void show_settings (string panel)
   {
-    if (FileUtils.test ("/opt/unity-legacy/bin/unity-control-center", FileTest.IS_EXECUTABLE))
-      spawn_command_line_async ("/opt/unity-legacy/bin/unity-control-center " + panel);
+    if (FileUtils.test ("/opt/unity-7.8/bin/unity-control-center", FileTest.IS_EXECUTABLE))
+      spawn_command_line_async ("/opt/unity-7.8/bin/unity-control-center " + panel);
     else if (is_desktop ("Unity") && Environment.find_program_in_path ("unity-control-center") != null)
       spawn_command_line_async ("unity-control-center " + panel);
     else

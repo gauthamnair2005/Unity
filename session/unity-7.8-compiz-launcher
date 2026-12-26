@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PREFIX="/opt/unity-7.8"
+
+export PATH="${PREFIX}/bin:${PATH}"
+export LD_LIBRARY_PATH="${PREFIX}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+export XDG_DATA_DIRS="${PREFIX}/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+export COMPIZ_CONFIG_PROFILE="unity-7.8"
+export COMPIZ_PLUGIN_DIR="${PREFIX}/lib/compiz"
+export COMPIZ_METADATA_PATH="${PREFIX}/share/compiz"
+
+# Ensure isolated 'unity-7.8' Compiz GSettings profile (never touching host 'unity' or 'unity-legacy')
+dconf write /org/compiz/current-profile "'unity-7.8'" 2>/dev/null || true
+
+ACTIVE=$(dconf read /org/compiz/profiles/unity-7.8/plugins/core/active-plugins 2>/dev/null || true)
+if [[ -z "$ACTIVE" ]] || [[ "$ACTIVE" != *unityshell* ]]; then
+  dconf write /org/compiz/profiles/unity-7.8/plugins/core/active-plugins     "['core', 'composite', 'opengl', 'copytex', 'compiztoolbox', 'vpswitch', 'snap', 'mousepoll', 'resize', 'place', 'move', 'wall', 'grid', 'regex', 'imgpng', 'session', 'animation', 'fade', 'unitymtgrabhandles', 'workarounds', 'scale', 'expo', 'ezoom', 'commands', 'unityshell']"     2>/dev/null || true
+fi
+
+dconf write /org/compiz/profiles/unity-7.8/plugins/unityshell/show-hud "'<Alt>'" 2>/dev/null || true
+gsettings set com.canonical.Unity integrated-menus false 2>/dev/null || true
+
+exec /usr/bin/compiz --replace

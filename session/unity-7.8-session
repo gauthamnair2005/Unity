@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+set -e
+
+PREFIX="/opt/unity-7.8"
+
+# Prepend self-contained Unity 7.8 tree so every program, Control Center, library,
+# indicator, GSettings schema, and scope resolves here first (zero host Unity dependency).
+export PATH="${PREFIX}/bin:${PATH}"
+export LD_LIBRARY_PATH="${PREFIX}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+export XDG_DATA_DIRS="${PREFIX}/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+
+export XDG_CURRENT_DESKTOP="Unity:Unity78:Unity7:ubuntu"
+export DESKTOP_SESSION="unity-7.8"
+export GDMSESSION="unity-7.8"
+export UBUNTU_MENUPROXY=1
+export APPMENU_DISPLAY_BOTH=0
+if [[ "${GTK_MODULES:-}" != *appmenu-gtk-module* ]]; then
+  export GTK_MODULES="${GTK_MODULES:+${GTK_MODULES}:}appmenu-gtk-module"
+fi
+export QT_QPA_PLATFORMTHEME="${QT_QPA_PLATFORMTHEME:-appmenu-qt5}"
+export GNOME_DESKTOP_SESSION_ID="this-is-deprecated"
+
+# Dedicated Compiz profile + plugin/metadata dirs isolated from Host Unity & Bleeding Edge Legacy
+export COMPIZ_CONFIG_PROFILE="unity-7.8"
+export COMPIZ_PLUGIN_DIR="${PREFIX}/lib/compiz"
+export COMPIZ_METADATA_PATH="${PREFIX}/share/compiz"
+export UNITY_DEFAULT_PROFILE="unity-7.8"
+export UNITY_78_SESSION="1"
+
+dbus-update-activation-environment --systemd   PATH LD_LIBRARY_PATH XDG_DATA_DIRS   XDG_CURRENT_DESKTOP DESKTOP_SESSION GDMSESSION   UBUNTU_MENUPROXY APPMENU_DISPLAY_BOTH GTK_MODULES QT_QPA_PLATFORMTHEME   GNOME_DESKTOP_SESSION_ID   COMPIZ_CONFIG_PROFILE COMPIZ_PLUGIN_DIR COMPIZ_METADATA_PATH   UNITY_DEFAULT_PROFILE UNITY_78_SESSION DISPLAY XAUTHORITY
+
+# Stop any lingering graphical units from Host Unity 7.7 or Bleeding Edge Legacy
+systemctl --user stop graphical-session.target graphical-session-pre.target   unity-session.target unity-legacy-session.target unity7.service unity-panel-service.service   hud.service indicator-application.service indicator-bluetooth.service   indicator-datetime.service indicator-keyboard.service indicator-power.service   indicator-printers.service indicator-session.service indicator-sound.service   2>/dev/null || true
+
+for unit in $(systemctl --user --no-legend --state=failed list-units | awk '{print $1}'); do
+  if [[ "$(systemctl --user show -p PartOf --value "$unit" 2>/dev/null)" == "graphical-session.target" ]]; then
+    systemctl --user reset-failed "$unit" 2>/dev/null || true
+  fi
+done
+
+systemctl --user daemon-reload
+
+# Enable all Dash lenses & enforce Local Apps/Files -> Wikipedia -> Pictures -> News -> Rest
+ORDER="['applications.scope', 'files.scope', 'reference.scope', 'photos.scope', 'news.scope', 'chat.scope', 'weather.scope', 'video.scope', 'music.scope', 'more_suggestions.scope', 'books.scope', 'recipes.scope']"
+gsettings set com.canonical.Unity.Lenses remote-content-search 'all' 2>/dev/null || true
+gsettings set com.canonical.Unity.Lenses disabled-scopes "[]" 2>/dev/null || true
+gsettings set com.canonical.Unity.Lenses hidden-scopes "[]" 2>/dev/null || true
+gsettings set com.canonical.Unity.Lenses always-search "$ORDER" 2>/dev/null || true
+gsettings set com.canonical.Unity.Lenses home-lens-default-view "$ORDER" 2>/dev/null || true
+gsettings set com.canonical.Unity.Lenses home-lens-priority "$ORDER" 2>/dev/null || true
+gsettings set com.canonical.Unity.Dash scopes "['home.scope', 'applications.scope', 'files.scope', 'chat.scope', 'music.scope', 'video.scope', 'photos.scope', 'books.scope', 'reference.scope', 'weather.scope', 'news.scope', 'recipes.scope', 'more_suggestions.scope']" 2>/dev/null || true
+
+# Start isolated Unity 7.8 session target
+systemctl --user start --wait unity-78-session.target
+
+# Clean up on logout so Host Unity or Bleeding Edge Legacy starts fresh next
+systemctl --user stop unity-78-session.target graphical-session.target graphical-session-pre.target 2>/dev/null || true
+dbus-update-activation-environment --systemd   COMPIZ_PLUGIN_DIR= COMPIZ_METADATA_PATH= COMPIZ_CONFIG_PROFILE=   UNITY_DEFAULT_PROFILE= UNITY_78_SESSION= GNOME_DESKTOP_SESSION_ID= 2>/dev/null || true

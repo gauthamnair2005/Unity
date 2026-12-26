@@ -875,7 +875,7 @@ my_help (IndicatorSessionActions * self G_GNUC_UNUSED)
 static gboolean
 have_unity_control_center (void)
 {
-  if (g_file_test ("/opt/unity-legacy/bin/unity-control-center", G_FILE_TEST_IS_EXECUTABLE))
+  if (g_file_test ("/opt/unity-7.8/bin/unity-control-center", G_FILE_TEST_IS_EXECUTABLE))
     return TRUE;
   return g_find_program_in_path ("unity-control-center") != NULL;
 }
@@ -883,8 +883,8 @@ have_unity_control_center (void)
 static void
 my_settings (IndicatorSessionActions * self G_GNUC_UNUSED)
 {
-  if (g_file_test ("/opt/unity-legacy/bin/unity-control-center", G_FILE_TEST_IS_EXECUTABLE))
-    run_outside_app ("/opt/unity-legacy/bin/unity-control-center");
+  if (g_file_test ("/opt/unity-7.8/bin/unity-control-center", G_FILE_TEST_IS_EXECUTABLE))
+    run_outside_app ("/opt/unity-7.8/bin/unity-control-center");
   else if (have_unity_control_center ())
     run_outside_app ("unity-control-center");
   else if (have_mate_program ("mate-control-center"))
@@ -896,8 +896,8 @@ my_settings (IndicatorSessionActions * self G_GNUC_UNUSED)
 static void
 my_online_accounts (IndicatorSessionActions * self G_GNUC_UNUSED)
 {
-  if (g_file_test ("/opt/unity-legacy/bin/unity-control-center", G_FILE_TEST_IS_EXECUTABLE))
-    run_outside_app ("/opt/unity-legacy/bin/unity-control-center credentials");
+  if (g_file_test ("/opt/unity-7.8/bin/unity-control-center", G_FILE_TEST_IS_EXECUTABLE))
+    run_outside_app ("/opt/unity-7.8/bin/unity-control-center credentials");
   else if (have_unity_control_center ())
     run_outside_app ("unity-control-center credentials");
   else
@@ -907,8 +907,8 @@ my_online_accounts (IndicatorSessionActions * self G_GNUC_UNUSED)
 static void
 my_about (IndicatorSessionActions * self G_GNUC_UNUSED)
 {
-  if (g_file_test ("/opt/unity-legacy/bin/unity-control-center", G_FILE_TEST_IS_EXECUTABLE))
-    run_outside_app ("/opt/unity-legacy/bin/unity-control-center info");
+  if (g_file_test ("/opt/unity-7.8/bin/unity-control-center", G_FILE_TEST_IS_EXECUTABLE))
+    run_outside_app ("/opt/unity-7.8/bin/unity-control-center info");
   else if (have_unity_control_center ())
     run_outside_app ("unity-control-center info");
   else if (have_mate_program ("mate-system-monitor"))

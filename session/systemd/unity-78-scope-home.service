@@ -1,0 +1,14 @@
+[Unit]
+Description=Unity 7.8 Home Scope Aggregator
+PartOf=graphical-session.target
+After=unity-78-scope-daemon.service unity-78-scope-knowledge.service unity-78-scope-photos.service unity-78-scope-news.service
+
+[Service]
+Environment=XDG_DATA_DIRS=/opt/unity-7.8/share:/usr/share/ubuntu:/usr/local/share:/usr/share
+ExecStartPre=-/usr/bin/pkill -x unity-scope-home
+ExecStart=/usr/lib/x86_64-linux-gnu/unity-scope-home/unity-scope-home
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=unity-78-session.target

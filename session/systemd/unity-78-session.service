@@ -1,0 +1,7 @@
+[Unit]
+Description=Unity 7.8 Session Leader
+PartOf=graphical-session.target
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/sleep infinity

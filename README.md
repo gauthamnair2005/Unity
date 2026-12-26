@@ -1,6 +1,6 @@
 # Unity 7.8 — Unified Classic Unity Desktop for Modern Ubuntu (26.10+)
 
-**Unity 7.8** brings the classic Unity 7 desktop experience—Compiz shell, HUD with global app menu, multi-lens Dash, legacy Control Center, and full panel indicator suite—to modern Ubuntu (26.10+) in a **100% isolated `/opt/unity-legacy` prefix**, keeping your host desktop environment completely untouched.
+**Unity 7.8** brings the classic Unity 7 desktop experience—Compiz shell, HUD with global app menu, multi-lens Dash, own Control Center, and full panel indicator suite—to modern Ubuntu (26.10+) in a **100% self-contained `/opt/unity-7.8` prefix**, running cleanly alongside Host Ubuntu Unity (`/usr`) and Bleeding Edge Unity Legacy (`/opt/unity-legacy`).
 
 ---
 
@@ -43,22 +43,23 @@ Unity_7.8/
 ## Quick Start (Ubuntu 26.10+)
 
 ```bash
-# 1. Install build dependencies and prepare /opt/unity-legacy
+# 1. Install build dependencies and prepare /opt/unity-7.8
 sudo ./scripts/install-build-deps.sh
 
-# 2. Build all components (Unity 7.8, Control Center, Indicators, Scopes, Shims)
+# 2. Build all components into /opt/unity-7.8 (Unity 7.8, Control Center, Indicators, Scopes, Shims)
 ./scripts/build-all.sh
 
-# 3. Install the isolated LightDM session and systemd user units
+# 3. Install the isolated Unity 7.8 LightDM session and unity-78-* systemd user units
 sudo ./scripts/install-session.sh
 ```
 
-Log out and select **Unity 7.8** (or **Unity 7 Legacy**) in LightDM. Your existing host desktop profile and `/usr` packages remain completely untouched.
+Log out and select **Unity 7.8** in LightDM. Your Host Ubuntu Unity desktop (`/usr`) and Bleeding Edge Unity 7 Legacy (`/opt/unity-legacy`) sessions remain completely untouched.
 
 ---
 
 ## Documentation
 
+- [3-Way Release & Isolation Strategy](docs/WORKFLOW.md)
 - [Architecture & Isolation Model](docs/ARCHITECTURE.md)
 - [Dash Scopes, Specifiers, Filters & Privacy Cleaner](docs/SCOPES.md)
 - [Building & Troubleshooting Guide](docs/BUILDING.md)

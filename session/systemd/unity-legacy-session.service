@@ -1,6 +1,0 @@
-[Unit]
-Description=Unity 7 Legacy Session Leader
-PartOf=graphical-session.target
-
-[Service]
-ExecStart=/usr/bin/cinnamon-session --session=unity
