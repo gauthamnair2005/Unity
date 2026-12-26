@@ -156,8 +156,9 @@ set_compiz_profile (CCSContext *ccs_context, const gchar *profile_name)
 int main(int argc, char *argv[])
 {
   CCSContext *context;
-  const gchar *profile, *current_profile, *ccs_profile_env;
+  const gchar *profile, *current_profile, *ccs_profile_env, *unity_default_profile;
   gchar *session_manager_ccs_profile;
+  gchar *mapped_profile = NULL;
 
   if (argc < 2)
     {
@@ -183,10 +184,24 @@ int main(int argc, char *argv[])
     }
 
   profile = argv[1];
+  unity_default_profile = g_getenv ("UNITY_DEFAULT_PROFILE");
+  if (unity_default_profile && unity_default_profile[0] != '\0')
+    {
+      if (g_strcmp0 (profile, "unity") == 0)
+        {
+          profile = unity_default_profile;
+        }
+      else if (g_strcmp0 (profile, "unity-lowgfx") == 0)
+        {
+          mapped_profile = g_strconcat (unity_default_profile, "-lowgfx", NULL);
+          profile = mapped_profile;
+        }
+    }
 
   if (!is_compiz_profile_available (profile))
     {
       g_warning ("Compiz profile '%s' not found", profile);
+      g_free (mapped_profile);
       return 1;
     }
 
@@ -195,6 +210,7 @@ int main(int argc, char *argv[])
   if (!context)
     {
       g_warning ("Impossible to get Compiz config context\n");
+      g_free (mapped_profile);
       return -1;
     }
 
@@ -206,12 +222,15 @@ int main(int argc, char *argv[])
   if (g_strcmp0 (current_profile, profile) == 0)
     {
       g_print("We're already using profile '%s', no need to switch\n", profile);
+      ccsFreeContext (context);
+      g_free (mapped_profile);
       return 0;
     }
 
   if (!set_compiz_profile (context, profile))
     {
       ccsFreeContext (context);
+      g_free (mapped_profile);
       return 1;
     }
 
@@ -223,6 +242,7 @@ int main(int argc, char *argv[])
   /* This is for printing debug informations */
   context = ccsContextNew (0, &ccsDefaultInterfaceTable);
   ccsFreeContext (context);
+  g_free (mapped_profile);
 
   return 0;
 }

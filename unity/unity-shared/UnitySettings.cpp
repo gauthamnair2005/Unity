@@ -284,7 +284,9 @@ public:
 
   void UpdateCompizProfile(bool lowgfx)
   {
-    auto const& profile = lowgfx ? CCS_PROFILE_LOWGFX : CCS_PROFILE_DEFAULT;
+    auto env_profile = glib::gchar_to_string(g_getenv("UNITY_DEFAULT_PROFILE"));
+    std::string const base_profile = env_profile.empty() ? CCS_PROFILE_DEFAULT : env_profile;
+    std::string const profile = lowgfx ? (base_profile + "-lowgfx") : base_profile;
 
     if (GetCurrentCompizProfile() == profile)
       return;

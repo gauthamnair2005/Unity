@@ -7,6 +7,7 @@ export PATH="${PREFIX}/bin:${PATH}"
 export LD_LIBRARY_PATH="${PREFIX}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 export XDG_DATA_DIRS="${PREFIX}/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 export COMPIZ_CONFIG_PROFILE="unity-7.8"
+export UNITY_DEFAULT_PROFILE="unity-7.8"
 export COMPIZ_PLUGIN_DIR="${PREFIX}/lib/compiz"
 export COMPIZ_METADATA_PATH="${PREFIX}/share/compiz"
 

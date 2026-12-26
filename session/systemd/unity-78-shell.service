@@ -9,6 +9,7 @@ Environment=PATH=/opt/unity-7.8/bin:/usr/local/bin:/usr/bin:/bin
 Environment=LD_LIBRARY_PATH=/opt/unity-7.8/lib
 Environment=XDG_DATA_DIRS=/opt/unity-7.8/share:/usr/share/ubuntu:/usr/local/share:/usr/share
 Environment=COMPIZ_CONFIG_PROFILE=unity-7.8
+Environment=UNITY_DEFAULT_PROFILE=unity-7.8
 Environment=COMPIZ_PLUGIN_DIR=/opt/unity-7.8/lib/compiz
 Environment=COMPIZ_METADATA_PATH=/opt/unity-7.8/share/compiz
 ExecStart=/opt/unity-7.8/libexec/unity-7.8-compiz-launcher
