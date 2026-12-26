@@ -280,18 +280,10 @@ AC_ARG_ENABLE(onlineaccounts, AC_HELP_STRING([--disable-onlineaccounts], [disabl
               [enable_onlineaccounts=yes]) dnl Enabled by default
 
 if test "x$enable_onlineaccounts" = xyes; then
-    PKG_CHECK_MODULES(ONLINE_ACCOUNTS_PANEL, $COMMON_MODULES goa-1.0
-                  goa-backend-1.0 >= $GOA_REQUIRED_VERSION,
-                      [have_onlineaccounts=yes], have_onlineaccounts=no)
-    if test "x$have_onlineaccounts" = xno ; then
-        AC_MSG_ERROR(*** Gnome Online Accounts not found ***)
-    fi
-
+    PKG_CHECK_MODULES(ONLINE_ACCOUNTS, $COMMON_MODULES)
+    have_onlineaccounts=yes
     AC_DEFINE(BUILD_ONLINE_ACCOUNTS, 1, [Define to 1 to build the online-accounts panel])
-
-    if test x${have_onlineaccounts} = xyes; then
-      AC_DEFINE(HAVE_ONLINE_ACCOUNTS, 1, [Define to 1 if Gnome Online Accounts is available])
-    fi
+    AC_DEFINE(HAVE_ONLINE_ACCOUNTS, 1, [Define to 1 if Online Accounts is available])
 fi
 
 AM_CONDITIONAL(BUILD_ONLINE_ACCOUNTS, [test x$have_onlineaccounts = xyes])

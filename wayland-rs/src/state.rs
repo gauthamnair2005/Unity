@@ -145,11 +145,13 @@ pub struct UnityState {
     pub pointer_pos: Point<f64, Logical>,
     pub show_desktop: bool,
 
-    // Native 3/4-finger libinput gesture accumulator
+    // Native 3/4-finger libinput gesture accumulator + smooth key-release scheduler
     pub swipe_fingers: u32,
     pub swipe_dx: f64,
     pub swipe_dy: f64,
     pub pinch_scale: f64,
+    pub last_gesture_time: Instant,
+    pub pending_key_release: Option<(Instant, Vec<u32>)>,
 
     // Unity 7.8 assets & UI shell chrome
     pub assets: UnityAssets,
@@ -251,6 +253,8 @@ impl UnityState {
             swipe_dx: 0.0,
             swipe_dy: 0.0,
             pinch_scale: 1.0,
+            last_gesture_time: Instant::now() - Duration::from_secs(2),
+            pending_key_release: None,
             assets,
             ui,
             wallpaper_buf: None,
@@ -301,6 +305,28 @@ impl UnityState {
                 if self.ui.dash_open {
                     self.ui.dash_preview = Some(prev);
                     self.overlay_dirty = true;
+                }
+            }
+        }
+
+        // Complete delayed synthetic gesture key-combo release cleanly so Compiz never drops shortcuts
+        if let Some((due, _)) = self.pending_key_release {
+            if Instant::now() >= due {
+                if let Some((_, codes)) = self.pending_key_release.take() {
+                    if let Some(kb) = self.seat.get_keyboard() {
+                        let t = self.start_time.elapsed().as_millis() as u32;
+                        for &c in codes.iter().rev() {
+                            let serial = SERIAL_COUNTER.next_serial();
+                            kb.input::<(), _>(
+                                self,
+                                Keycode::from(c + 8),
+                                KeyState::Released,
+                                serial,
+                                t,
+                                |_, _, _| FilterResult::Forward,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -1066,9 +1092,16 @@ impl UnityState {
                 self.swipe_dy += d.y;
             }
             InputEvent::GestureSwipeEnd { event, .. } => {
-                if !event.cancelled() && (self.swipe_fingers == 3 || self.swipe_fingers == 4) {
-                    if self.swipe_dx.abs() > 26.0 || self.swipe_dy.abs() > 26.0 {
-                        let dir = if self.swipe_dx.abs() > self.swipe_dy.abs() {
+                if !event.cancelled()
+                    && (self.swipe_fingers == 3 || self.swipe_fingers == 4)
+                    && self.last_gesture_time.elapsed() >= Duration::from_millis(320)
+                {
+                    let ax = self.swipe_dx.abs();
+                    let ay = self.swipe_dy.abs();
+                    let (major, minor) = if ax >= ay { (ax, ay) } else { (ay, ax) };
+                    // Require deliberate travel + clear dominant axis to avoid accidental diagonal misfires
+                    if major >= 38.0 && major >= minor * 1.35 {
+                        let dir = if ax > ay {
                             if self.swipe_dx > 0.0 { "right" } else { "left" }
                         } else if self.swipe_dy < 0.0 {
                             "up"
@@ -1077,11 +1110,14 @@ impl UnityState {
                         };
                         let key = format!("swipe_{}_{}", self.swipe_fingers, dir);
                         if let Some(act) = self.resolve_gesture_action(&key) {
+                            self.last_gesture_time = Instant::now();
                             self.handle_wm_action(&act);
                         }
                     }
                 }
                 self.swipe_fingers = 0;
+                self.swipe_dx = 0.0;
+                self.swipe_dy = 0.0;
             }
             InputEvent::GesturePinchBegin { .. } => {
                 self.pinch_scale = 1.0;
@@ -1090,13 +1126,15 @@ impl UnityState {
                 self.pinch_scale = event.scale();
             }
             InputEvent::GesturePinchEnd { event, .. } => {
-                if !event.cancelled() {
-                    if self.pinch_scale < 0.80 {
+                if !event.cancelled() && self.last_gesture_time.elapsed() >= Duration::from_millis(320) {
+                    if self.pinch_scale < 0.74 {
                         if let Some(act) = self.resolve_gesture_action("pinch_in") {
+                            self.last_gesture_time = Instant::now();
                             self.handle_wm_action(&act);
                         }
-                    } else if self.pinch_scale > 1.24 {
+                    } else if self.pinch_scale > 1.32 {
                         if let Some(act) = self.resolve_gesture_action("pinch_out") {
+                            self.last_gesture_time = Instant::now();
                             self.handle_wm_action(&act);
                         }
                     }
@@ -1425,6 +1463,18 @@ impl UnityState {
     }
 
     fn send_key_combo(&mut self, evdev_codes: &[u32]) {
+        // Flush any previous pending release first so keys never get stuck
+        if let Some((_, prev)) = self.pending_key_release.take() {
+            if let Some(kb) = self.seat.get_keyboard() {
+                let t = self.start_time.elapsed().as_millis() as u32;
+                for &c in prev.iter().rev() {
+                    let serial = SERIAL_COUNTER.next_serial();
+                    kb.input::<(), _>(self, Keycode::from(c + 8), KeyState::Released, serial, t, |_, _, _| {
+                        FilterResult::Forward
+                    });
+                }
+            }
+        }
         let Some(kb) = self.seat.get_keyboard() else { return };
         let t = self.start_time.elapsed().as_millis() as u32;
         for &c in evdev_codes {
@@ -1433,12 +1483,8 @@ impl UnityState {
                 FilterResult::Forward
             });
         }
-        for &c in evdev_codes.iter().rev() {
-            let serial = SERIAL_COUNTER.next_serial();
-            kb.input::<(), _>(self, Keycode::from(c + 8), KeyState::Released, serial, t + 12, |_, _, _| {
-                FilterResult::Forward
-            });
-        }
+        // Hold for 35ms across Wayland frames before releasing so Compiz processes every combo consistently
+        self.pending_key_release = Some((Instant::now() + Duration::from_millis(35), evdev_codes.to_vec()));
     }
 
     fn handle_wm_action(&mut self, act: &str) {

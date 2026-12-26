@@ -1,985 +1,460 @@
-/* -*- mode: C; c-file-style: "gnu"; indent-tabs-mode: nil; -*- */
 /*
- * Copyright (C) 2011, 2012 Red Hat, Inc.
- *
- * This library is free software; you can redistribute it and/or
- * modify it under the terms of the GNU Lesser General Public
- * License as published by the Free Software Foundation; either
- * version 2 of the License, or (at your option) any later version.
- *
- * This library is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
- * Lesser General Public License for more details.
- *
- * You should have received a copy of the GNU Lesser General
- * Public License along with this library; if not, see <http://www.gnu.org/licenses/>.
- *
- * Author: David Zeuthen <davidz@redhat.com>
+ * Online Accounts & Cloud Drives Panel for Control Center 7.8.1
+ * Zero-GOA-dependency native GTK3 + GIO/GVFS account manager synced live
+ * with Files via ~/.config/unity-7.8/online-accounts.ini
  */
 
-#include "config.h"
-
-#include <gio/gio.h>
+#include <config.h>
 #include <string.h>
-#include <glib/gi18n.h>
-
-#define GOA_API_IS_SUBJECT_TO_CHANGE
-#include <goa/goa.h>
-#define GOA_BACKEND_API_IS_SUBJECT_TO_CHANGE
-#include <goabackend/goabackend.h>
-
+#include <gtk/gtk.h>
+#include <gio/gio.h>
 #include "cc-online-accounts-panel.h"
-#include "cc-online-accounts-resources.h"
-
-#include "shell/list-box-helper.h"
 
 struct _CcGoaPanel
 {
   CcPanel parent_instance;
-
-  GoaClient *client;
-  GoaObject *active_object;
-  GoaObject *removed_object;
-
-  GtkWidget *accounts_frame;
-  GtkWidget *accounts_listbox;
-  GtkWidget *edit_account_dialog;
-  GtkWidget *edit_account_headerbar;
-  GtkWidget *more_providers_row;
-  GtkWidget *new_account_vbox;
-  GtkWidget *notification_label;
-  GtkWidget *notification_revealer;
-  GtkWidget *offline_label;
-  GtkWidget *providers_listbox;
-  GtkWidget *remove_account_button;
-  GtkWidget *stack;
-  GtkWidget *accounts_vbox;
-
-  guint      remove_account_timeout_id;
+  GtkListBox *accounts_list;
+  GtkLabel *detail_title;
+  GtkLabel *detail_provider;
+  GtkLabel *detail_uri;
+  GtkSwitch *detail_files_switch;
+  GtkLabel *status_label;
+  GtkWidget *detail_box;
+  GtkWidget *empty_label;
+  gchar *selected_group;
+  gchar *cfg_path;
+  gboolean updating_ui;
 };
 
-static gboolean on_edit_account_dialog_delete_event (CcGoaPanel *self);
+G_DEFINE_DYNAMIC_TYPE (CcGoaPanel, cc_goa_panel, CC_TYPE_PANEL)
 
-static void on_listbox_row_activated (CcGoaPanel    *self,
-                                      GtkListBoxRow *activated_row);
+typedef struct {
+  const char *id;
+  const char *label;
+  const char *icon;
+  const char *placeholder;
+  const char *hint;
+} ProviderDef;
 
-static void fill_accounts_listbox (CcGoaPanel *self);
-
-static void on_account_added (GoaClient  *client,
-                              GoaObject  *object,
-                              gpointer    user_data);
-
-static void on_account_changed (GoaClient  *client,
-                                GoaObject  *object,
-                                gpointer    user_data);
-
-static void on_account_removed (GoaClient  *client,
-                                GoaObject  *object,
-                                gpointer    user_data);
-
-static void select_account_by_id (CcGoaPanel    *panel,
-                                  const gchar   *account_id);
-
-static void get_all_providers_cb (GObject      *source,
-                                  GAsyncResult *res,
-                                  gpointer      user_data);
-
-static void show_page_account (CcGoaPanel *panel,
-                               GoaObject  *object);
-
-static void on_remove_button_clicked (CcGoaPanel *self);
-
-static void on_notification_closed (GtkButton  *button,
-                                    CcGoaPanel *self);
-
-static void on_undo_button_clicked (GtkButton  *button,
-                                    CcGoaPanel *self);
-
-CC_PANEL_REGISTER (CcGoaPanel, cc_goa_panel);
-
-enum {
-  PROP_0,
-  PROP_PARAMETERS
+static const ProviderDef PROVIDERS[] = {
+  { "nextcloud", "Nextcloud / OwnCloud (WebDAV)", "folder-remote",
+    "davs://user@cloud.example.com/remote.php/dav/files/user/",
+    "Enter your Nextcloud or OwnCloud WebDAV URL" },
+  { "google", "Google Drive", "folder-remote",
+    "google-drive://user@gmail.com/",
+    "Enter google-drive://your-email@gmail.com/ or WebDAV/rclone endpoint" },
+  { "onedrive", "Microsoft OneDrive", "folder-remote",
+    "onedrive://user@outlook.com/",
+    "Uses system GVFS OneDrive backend (gvfsd-onedrive)" },
+  { "webdav", "WebDAV / Cloud Storage", "folder-remote",
+    "davs://host.example.com/dav/",
+    "Any HTTPS WebDAV cloud drive (Box, pCloud, Koofr, etc.)" },
+  { "sftp", "SSH / SFTP Server", "network-server",
+    "sftp://user@host/home/user",
+    "Secure remote file access over SSH" },
+  { "smb", "Network Share (SMB / Samba)", "network-workgroup",
+    "smb://server/share",
+    "LAN file server or NAS share" },
+  { "ftp", "FTP / FTPS Server", "network-server",
+    "ftp://user@host/",
+    "Standard FTP server" },
 };
 
-/* ---------------------------------------------------------------------------------------------------- */
-
-static void
-reset_headerbar (CcGoaPanel *self)
+static const ProviderDef *
+find_provider (const char *id)
 {
-  gtk_header_bar_set_title (GTK_HEADER_BAR (self->edit_account_headerbar), NULL);
-  gtk_header_bar_set_subtitle (GTK_HEADER_BAR (self->edit_account_headerbar), NULL);
-  gtk_header_bar_set_show_close_button (GTK_HEADER_BAR (self->edit_account_headerbar), TRUE);
-
-  /* Remove any leftover widgets */
-  gtk_container_foreach (GTK_CONTAINER (self->edit_account_headerbar),
-                         (GtkCallback) gtk_widget_destroy,
-                         NULL);
-
+  for (gsize i = 0; i < G_N_ELEMENTS (PROVIDERS); i++) {
+    if (g_strcmp0 (PROVIDERS[i].id, id) == 0)
+      return &PROVIDERS[i];
+  }
+  return &PROVIDERS[0];
 }
 
-/* ---------------------------------------------------------------------------------------------------- */
-
-static void
-add_provider_row (CcGoaPanel  *self,
-                  GoaProvider *provider)
+static GKeyFile *
+load_accounts_kf (CcGoaPanel *self)
 {
-  GIcon *icon;
-  GoaProviderFeatures features;
-  GtkWidget *image;
-  GtkWidget *label;
-  GtkWidget *row;
-  GtkWidget *row_grid;
-  gchar *markup;
-  gchar *name;
-
-  row = gtk_list_box_row_new ();
-
-  row_grid = gtk_grid_new ();
-  gtk_orientable_set_orientation (GTK_ORIENTABLE (row_grid), GTK_ORIENTATION_HORIZONTAL);
-  gtk_grid_set_column_spacing (GTK_GRID (row_grid), 6);
-  gtk_container_add (GTK_CONTAINER (row), row_grid);
-
-  if (provider == NULL)
-    {
-      g_object_set_data (G_OBJECT (row), "goa-provider", NULL);
-      icon = g_themed_icon_new_with_default_fallbacks ("goa-account");
-      name = g_strdup (C_("Online Account", "Other"));
-    }
-  else
-    {
-      g_object_set_data_full (G_OBJECT (row), "goa-provider", g_object_ref (provider), g_object_unref);
-      icon = goa_provider_get_provider_icon (provider, NULL);
-      name = goa_provider_get_provider_name (provider, NULL);
-    }
-
-  image = gtk_image_new_from_gicon (icon, GTK_ICON_SIZE_DIALOG);
-  gtk_container_add (GTK_CONTAINER (row_grid), image);
-  g_object_set (image, "margin", 6, NULL);
-
-  markup = g_strdup_printf ("<b>%s</b>", name);
-  label = gtk_label_new (NULL);
-  gtk_label_set_markup (GTK_LABEL (label), markup);
-  gtk_container_add (GTK_CONTAINER (row_grid), label);
-
-  /* Check if the row should be shown initially */
-  features = goa_provider_get_provider_features (provider);
-
-  if ((features & GOA_PROVIDER_FEATURE_BRANDED) != 0)
-    gtk_widget_show_all (row);
-
-  gtk_container_add (GTK_CONTAINER (self->providers_listbox), row);
-
-  g_free (markup);
-  g_free (name);
-  g_object_unref (icon);
-}
-
-static gint
-sort_providers_func (GtkListBoxRow *a,
-                     GtkListBoxRow *b,
-                     gpointer       user_data)
-{
-  GoaProvider *a_provider, *b_provider;
-  CcGoaPanel *self;
-  gboolean a_branded, b_branded;
-
-  self = user_data;
-
-  if (a == GTK_LIST_BOX_ROW (self->more_providers_row))
-    return 1;
-  else if (b == GTK_LIST_BOX_ROW (self->more_providers_row))
-    return -1;
-
-  a_provider = g_object_get_data (G_OBJECT (a), "goa-provider");
-  b_provider = g_object_get_data (G_OBJECT (b), "goa-provider");
-
-  a_branded = (goa_provider_get_provider_features (a_provider) & GOA_PROVIDER_FEATURE_BRANDED) != 0;
-  b_branded = (goa_provider_get_provider_features (b_provider) & GOA_PROVIDER_FEATURE_BRANDED) != 0;
-
-  if (a_branded != b_branded)
-    {
-      if (a_branded)
-        return -1;
-      else
-        return 1;
-    }
-
-  return gtk_list_box_row_get_index (b) - gtk_list_box_row_get_index (a);
+  GKeyFile *kf = g_key_file_new ();
+  if (g_file_test (self->cfg_path, G_FILE_TEST_IS_REGULAR)) {
+    g_key_file_load_from_file (kf, self->cfg_path, G_KEY_FILE_NONE, NULL);
+  }
+  return kf;
 }
 
 static void
-show_non_branded_providers (CcGoaPanel *self)
+save_accounts_kf (CcGoaPanel *self, GKeyFile *kf)
 {
-  GList *children, *l;
+  g_autofree gchar *dir = g_path_get_dirname (self->cfg_path);
+  g_mkdir_with_parents (dir, 0755);
+  g_key_file_save_to_file (kf, self->cfg_path, NULL);
+}
 
-  children = gtk_container_get_children (GTK_CONTAINER (self->providers_listbox));
+static void
+refresh_details (CcGoaPanel *self)
+{
+  self->updating_ui = TRUE;
+  if (self->selected_group == NULL) {
+    gtk_widget_hide (self->detail_box);
+    gtk_widget_show (self->empty_label);
+    self->updating_ui = FALSE;
+    return;
+  }
 
-  for (l = children; l != NULL; l = l->next)
-    {
-      GoaProvider *provider = g_object_get_data (l->data, "goa-provider");
+  GKeyFile *kf = load_accounts_kf (self);
+  if (!g_key_file_has_group (kf, self->selected_group)) {
+    g_key_file_free (kf);
+    g_clear_pointer (&self->selected_group, g_free);
+    gtk_widget_hide (self->detail_box);
+    gtk_widget_show (self->empty_label);
+    self->updating_ui = FALSE;
+    return;
+  }
 
-      if (!provider)
-        continue;
+  g_autofree gchar *name = g_key_file_get_string (kf, self->selected_group, "Name", NULL);
+  g_autofree gchar *prov = g_key_file_get_string (kf, self->selected_group, "Provider", NULL);
+  g_autofree gchar *uri  = g_key_file_get_string (kf, self->selected_group, "Uri", NULL);
+  gboolean files_en = TRUE;
+  if (g_key_file_has_key (kf, self->selected_group, "FilesEnabled", NULL))
+    files_en = g_key_file_get_boolean (kf, self->selected_group, "FilesEnabled", NULL);
 
-      if ((goa_provider_get_provider_features (provider) & GOA_PROVIDER_FEATURE_BRANDED) == 0)
-        gtk_widget_show_all (l->data);
-    }
+  const ProviderDef *pd = find_provider (prov);
+  g_autofree gchar *markup = g_markup_printf_escaped ("<span size='large' weight='bold'>%s</span>",
+                                                       name ? name : self->selected_group);
+  gtk_label_set_markup (self->detail_title, markup);
+  gtk_label_set_text (self->detail_provider, pd->label);
+  gtk_label_set_text (self->detail_uri, uri ? uri : "");
+  gtk_switch_set_active (self->detail_files_switch, files_en);
 
-  gtk_widget_hide (self->more_providers_row);
+  gtk_widget_hide (self->empty_label);
+  gtk_widget_show_all (self->detail_box);
 
+  g_key_file_free (kf);
+  self->updating_ui = FALSE;
+}
+
+static void
+populate_list (CcGoaPanel *self)
+{
+  GList *children = gtk_container_get_children (GTK_CONTAINER (self->accounts_list));
+  for (GList *l = children; l != NULL; l = l->next)
+    gtk_widget_destroy (GTK_WIDGET (l->data));
   g_list_free (children);
+
+  GKeyFile *kf = load_accounts_kf (self);
+  gsize n_groups = 0;
+  gchar **groups = g_key_file_get_groups (kf, &n_groups);
+
+  GtkListBoxRow *first_row = NULL;
+  GtkListBoxRow *match_row = NULL;
+
+  for (gsize i = 0; i < n_groups; i++) {
+    const char *grp = groups[i];
+    g_autofree gchar *name = g_key_file_get_string (kf, grp, "Name", NULL);
+    g_autofree gchar *prov = g_key_file_get_string (kf, grp, "Provider", NULL);
+    const ProviderDef *pd = find_provider (prov);
+
+    GtkWidget *row = gtk_list_box_row_new ();
+    g_object_set_data_full (G_OBJECT (row), "acct-group", g_strdup (grp), g_free);
+
+    GtkWidget *hbox = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_container_set_border_width (GTK_CONTAINER (hbox), 8);
+    GtkWidget *img = gtk_image_new_from_icon_name (pd->icon, GTK_ICON_SIZE_LARGE_TOOLBAR);
+    GtkWidget *vbox = gtk_box_new (GTK_ORIENTATION_VERTICAL, 2);
+    GtkWidget *lbl_name = gtk_label_new (name ? name : grp);
+    gtk_widget_set_halign (lbl_name, GTK_ALIGN_START);
+    GtkWidget *lbl_prov = gtk_label_new (pd->label);
+    gtk_widget_set_halign (lbl_prov, GTK_ALIGN_START);
+    gtk_style_context_add_class (gtk_widget_get_style_context (lbl_prov), "dim-label");
+
+    gtk_box_pack_start (GTK_BOX (vbox), lbl_name, FALSE, FALSE, 0);
+    gtk_box_pack_start (GTK_BOX (vbox), lbl_prov, FALSE, FALSE, 0);
+    gtk_box_pack_start (GTK_BOX (hbox), img, FALSE, FALSE, 0);
+    gtk_box_pack_start (GTK_BOX (hbox), vbox, TRUE, TRUE, 0);
+    gtk_container_add (GTK_CONTAINER (row), hbox);
+    gtk_widget_show_all (row);
+    gtk_list_box_insert (self->accounts_list, row, -1);
+
+    if (first_row == NULL) first_row = GTK_LIST_BOX_ROW (row);
+    if (self->selected_group && g_strcmp0 (self->selected_group, grp) == 0)
+      match_row = GTK_LIST_BOX_ROW (row);
+  }
+
+  g_strfreev (groups);
+  g_key_file_free (kf);
+
+  if (match_row)
+    gtk_list_box_select_row (self->accounts_list, match_row);
+  else if (first_row)
+    gtk_list_box_select_row (self->accounts_list, first_row);
+  else {
+    g_clear_pointer (&self->selected_group, g_free);
+    refresh_details (self);
+  }
 }
 
 static void
-add_account (CcGoaPanel  *self,
-             GoaProvider *provider,
-             GVariant    *preseed)
+on_row_selected (GtkListBox *box, GtkListBoxRow *row, CcGoaPanel *self)
 {
-  GoaObject *object;
-  GError *error;
-
-  error = NULL;
-
-  gtk_container_foreach (GTK_CONTAINER (self->new_account_vbox),
-                         (GtkCallback) gtk_widget_destroy,
-                         NULL);
-
-  reset_headerbar (self);
-
-  /* Move to the new account page */
-  gtk_stack_set_visible_child_name (GTK_STACK (self->stack), "new-account");
-
-  /* Reset the dialog size */
-  gtk_window_resize (GTK_WINDOW (self->edit_account_dialog), 1, 1);
-
-  /* This spins gtk_dialog_run() */
-  object = goa_provider_add_account (provider,
-                                     self->client,
-                                     GTK_DIALOG (self->edit_account_dialog),
-                                     GTK_BOX (self->new_account_vbox),
-                                     &error);
-
-  if (preseed)
-    goa_provider_set_preseed_data (provider, preseed);
-
-  if (object == NULL)
-    gtk_widget_hide (self->edit_account_dialog);
-  else
-    show_page_account (self, object);
+  g_clear_pointer (&self->selected_group, g_free);
+  if (row != NULL) {
+    const char *grp = g_object_get_data (G_OBJECT (row), "acct-group");
+    if (grp) self->selected_group = g_strdup (grp);
+  }
+  refresh_details (self);
 }
 
 static void
-on_provider_row_activated (CcGoaPanel    *self,
-                           GtkListBoxRow *activated_row)
+on_files_switch_toggled (GtkSwitch *sw, GParamSpec *pspec, CcGoaPanel *self)
 {
-  GoaProvider *provider;
+  if (self->updating_ui || self->selected_group == NULL) return;
+  GKeyFile *kf = load_accounts_kf (self);
+  g_key_file_set_boolean (kf, self->selected_group, "FilesEnabled", gtk_switch_get_active (sw));
+  save_accounts_kf (self, kf);
+  g_key_file_free (kf);
+  gtk_label_set_text (self->status_label, "Synced with Files sidebar.");
+}
 
-  /* Show More row */
-  if (activated_row == GTK_LIST_BOX_ROW (self->more_providers_row))
-    {
-      show_non_branded_providers (self);
-      return;
+static void
+on_mount_clicked (GtkButton *btn, CcGoaPanel *self)
+{
+  if (self->selected_group == NULL) return;
+  GKeyFile *kf = load_accounts_kf (self);
+  g_autofree gchar *uri = g_key_file_get_string (kf, self->selected_group, "Uri", NULL);
+  g_key_file_free (kf);
+  if (!uri || !*uri) return;
+
+  gchar *argv[] = { "gio", "mount", uri, NULL };
+  g_spawn_async (NULL, argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, NULL);
+  gtk_label_set_text (self->status_label, "Mounting account drive via GVFS…");
+}
+
+static void
+on_open_files_clicked (GtkButton *btn, CcGoaPanel *self)
+{
+  if (self->selected_group == NULL) return;
+  GKeyFile *kf = load_accounts_kf (self);
+  g_autofree gchar *uri = g_key_file_get_string (kf, self->selected_group, "Uri", NULL);
+  g_key_file_free (kf);
+  if (!uri || !*uri) return;
+
+  gchar *argv[] = { "/opt/unity-7.8/bin/unity-files", uri, NULL };
+  g_spawn_async (NULL, argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, NULL);
+}
+
+static void
+on_remove_clicked (GtkButton *btn, CcGoaPanel *self)
+{
+  if (self->selected_group == NULL) return;
+  GKeyFile *kf = load_accounts_kf (self);
+  g_key_file_remove_group (kf, self->selected_group, NULL);
+  save_accounts_kf (self, kf);
+  g_key_file_free (kf);
+  g_clear_pointer (&self->selected_group, g_free);
+  populate_list (self);
+  gtk_label_set_text (self->status_label, "Account removed.");
+}
+
+static void
+on_provider_combo_changed (GtkComboBoxText *cb, gpointer user_data)
+{
+  GtkEntry *ent_uri = GTK_ENTRY (user_data);
+  const char *pid = gtk_combo_box_get_active_id (GTK_COMBO_BOX (cb));
+  const ProviderDef *pd = find_provider (pid);
+  gtk_entry_set_placeholder_text (ent_uri, pd->placeholder);
+}
+
+static void
+on_add_clicked (GtkButton *btn, CcGoaPanel *self)
+{
+  GtkWidget *toplevel = gtk_widget_get_toplevel (GTK_WIDGET (self));
+  GtkWidget *dlg = gtk_dialog_new_with_buttons (
+      "Add Online Account / Cloud Drive",
+      GTK_IS_WINDOW (toplevel) ? GTK_WINDOW (toplevel) : NULL,
+      GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
+      "_Cancel", GTK_RESPONSE_CANCEL,
+      "_Add Account", GTK_RESPONSE_ACCEPT,
+      NULL);
+  gtk_window_set_default_size (GTK_WINDOW (dlg), 460, -1);
+
+  GtkWidget *area = gtk_dialog_get_content_area (GTK_DIALOG (dlg));
+  gtk_container_set_border_width (GTK_CONTAINER (area), 14);
+  gtk_box_set_spacing (GTK_BOX (area), 10);
+
+  GtkWidget *grid = gtk_grid_new ();
+  gtk_grid_set_row_spacing (GTK_GRID (grid), 8);
+  gtk_grid_set_column_spacing (GTK_GRID (grid), 10);
+
+  GtkWidget *l1 = gtk_label_new ("Provider:");
+  gtk_widget_set_halign (l1, GTK_ALIGN_START);
+  GtkWidget *cb = gtk_combo_box_text_new ();
+  for (gsize i = 0; i < G_N_ELEMENTS (PROVIDERS); i++) {
+    gtk_combo_box_text_append (GTK_COMBO_BOX_TEXT (cb), PROVIDERS[i].id, PROVIDERS[i].label);
+  }
+  gtk_combo_box_set_active (GTK_COMBO_BOX (cb), 0);
+  gtk_widget_set_hexpand (cb, TRUE);
+
+  GtkWidget *l2 = gtk_label_new ("Account Name:");
+  gtk_widget_set_halign (l2, GTK_ALIGN_START);
+  GtkWidget *ent_name = gtk_entry_new ();
+  gtk_entry_set_placeholder_text (GTK_ENTRY (ent_name), "e.g. Personal Cloud");
+  gtk_widget_set_hexpand (ent_name, TRUE);
+
+  GtkWidget *l3 = gtk_label_new ("Server / Drive URI:");
+  gtk_widget_set_halign (l3, GTK_ALIGN_START);
+  GtkWidget *ent_uri = gtk_entry_new ();
+  gtk_entry_set_placeholder_text (GTK_ENTRY (ent_uri), PROVIDERS[0].placeholder);
+  gtk_widget_set_hexpand (ent_uri, TRUE);
+
+  g_signal_connect (cb, "changed", G_CALLBACK (on_provider_combo_changed), ent_uri);
+
+  gtk_grid_attach (GTK_GRID (grid), l1, 0, 0, 1, 1);
+  gtk_grid_attach (GTK_GRID (grid), cb, 1, 0, 1, 1);
+  gtk_grid_attach (GTK_GRID (grid), l2, 0, 1, 1, 1);
+  gtk_grid_attach (GTK_GRID (grid), ent_name, 1, 1, 1, 1);
+  gtk_grid_attach (GTK_GRID (grid), l3, 0, 2, 1, 1);
+  gtk_grid_attach (GTK_GRID (grid), ent_uri, 1, 2, 1, 1);
+
+  GtkWidget *hint = gtk_label_new ("Credentials are prompted securely by GVFS/Keyring when mounting — no plaintext passwords are stored.");
+  gtk_label_set_line_wrap (GTK_LABEL (hint), TRUE);
+  gtk_widget_set_halign (hint, GTK_ALIGN_START);
+  gtk_style_context_add_class (gtk_widget_get_style_context (hint), "dim-label");
+
+  gtk_box_pack_start (GTK_BOX (area), grid, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (area), hint, FALSE, FALSE, 0);
+  gtk_widget_show_all (dlg);
+
+  if (gtk_dialog_run (GTK_DIALOG (dlg)) == GTK_RESPONSE_ACCEPT) {
+    const char *pid = gtk_combo_box_get_active_id (GTK_COMBO_BOX (cb));
+    const char *name = gtk_entry_get_text (GTK_ENTRY (ent_name));
+    const char *uri = gtk_entry_get_text (GTK_ENTRY (ent_uri));
+    if (uri && *uri) {
+      g_autofree gchar *grp = g_strdup_printf ("account-%" G_GINT64_FORMAT, g_get_real_time ());
+      GKeyFile *kf = load_accounts_kf (self);
+      g_key_file_set_string (kf, grp, "Name", (name && *name) ? name : find_provider (pid)->label);
+      g_key_file_set_string (kf, grp, "Provider", pid ? pid : "webdav");
+      g_key_file_set_string (kf, grp, "Uri", uri);
+      g_key_file_set_boolean (kf, grp, "FilesEnabled", TRUE);
+      save_accounts_kf (self, kf);
+      g_key_file_free (kf);
+
+      g_free (self->selected_group);
+      self->selected_group = g_strdup (grp);
+      populate_list (self);
+      gtk_label_set_text (self->status_label, "Account added and synced to Files!");
     }
-
-  provider = g_object_get_data (G_OBJECT (activated_row), "goa-provider");
-
-  add_account (self, provider, NULL);
-}
-
-/* ---------------------------------------------------------------------------------------------------- */
-
-static gint
-sort_func (GtkListBoxRow *a,
-           GtkListBoxRow *b,
-           gpointer       user_data)
-{
-  GoaObject *a_obj, *b_obj;
-  GoaAccount *a_account, *b_account;
-
-  a_obj = g_object_get_data (G_OBJECT (a), "goa-object");
-  a_account = goa_object_peek_account (a_obj);
-
-  b_obj = g_object_get_data (G_OBJECT (b), "goa-object");
-  b_account = goa_object_peek_account (b_obj);
-
-  return g_strcmp0 (goa_account_get_id (a_account), goa_account_get_id (b_account));
+  }
+  gtk_widget_destroy (dlg);
 }
 
 static void
-command_add (CcGoaPanel *panel,
-             GVariant   *parameters)
+cc_goa_panel_init (CcGoaPanel *self)
 {
-  GVariant *v, *preseed = NULL;
-  GoaProvider *provider = NULL;
-  const gchar *provider_name = NULL;
+  self->cfg_path = g_build_filename (g_get_user_config_dir (), "unity-7.8", "online-accounts.ini", NULL);
 
-  g_assert (panel != NULL);
-  g_assert (parameters != NULL);
+  GtkWidget *root = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 12);
+  gtk_container_set_border_width (GTK_CONTAINER (root), 14);
 
-  switch (g_variant_n_children (parameters))
-    {
-      case 3:
-        g_variant_get_child (parameters, 2, "v", &preseed);
-      case 2:
-        g_variant_get_child (parameters, 1, "v", &v);
-        if (g_variant_is_of_type (v, G_VARIANT_TYPE_STRING))
-          provider_name = g_variant_get_string (v, NULL);
-        else
-          g_warning ("Wrong type for the second argument (provider name) GVariant, expected 's' but got '%s'",
-                     (gchar *)g_variant_get_type (v));
-        g_variant_unref (v);
-        break;
-      default:
-        g_warning ("Unexpected parameters found, ignore request");
-        goto out;
-    }
+  /* Left Pane: Accounts list + Add/Remove toolbar */
+  GtkWidget *left = gtk_box_new (GTK_ORIENTATION_VERTICAL, 6);
+  gtk_widget_set_size_request (left, 250, -1);
 
-  if (provider_name != NULL)
-    {
-      provider = goa_provider_get_for_provider_type (provider_name);
-      if (provider == NULL)
-        {
-          g_warning ("Unable to get a provider for type '%s'", provider_name);
-          goto out;
-        }
+  GtkWidget *sw = gtk_scrolled_window_new (NULL, NULL);
+  gtk_scrolled_window_set_shadow_type (GTK_SCROLLED_WINDOW (sw), GTK_SHADOW_IN);
+  self->accounts_list = GTK_LIST_BOX (gtk_list_box_new ());
+  g_signal_connect (self->accounts_list, "row-selected", G_CALLBACK (on_row_selected), self);
+  gtk_container_add (GTK_CONTAINER (sw), GTK_WIDGET (self->accounts_list));
+  gtk_box_pack_start (GTK_BOX (left), sw, TRUE, TRUE, 0);
 
-      add_account (panel, provider, preseed);
-    }
+  GtkWidget *btn_bar = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
+  GtkWidget *btn_add = gtk_button_new_with_label ("+ Add Account");
+  GtkWidget *btn_rem = gtk_button_new_with_label ("Remove");
+  g_signal_connect (btn_add, "clicked", G_CALLBACK (on_add_clicked), self);
+  g_signal_connect (btn_rem, "clicked", G_CALLBACK (on_remove_clicked), self);
+  gtk_box_pack_start (GTK_BOX (btn_bar), btn_add, TRUE, TRUE, 0);
+  gtk_box_pack_end (GTK_BOX (btn_bar), btn_rem, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (left), btn_bar, FALSE, FALSE, 0);
 
-out:
-  g_clear_object (&provider);
-  g_clear_pointer (&preseed, g_variant_unref);
-}
+  /* Right Pane: Account details & Files sync */
+  GtkWidget *right = gtk_box_new (GTK_ORIENTATION_VERTICAL, 10);
+  gtk_widget_set_hexpand (right, TRUE);
 
-static void
-cc_goa_panel_set_property (GObject *object,
-                        guint property_id,
-                        const GValue *value,
-                        GParamSpec *pspec)
-{
-  switch (property_id)
-    {
-      case PROP_PARAMETERS:
-        {
-          GVariant *parameters, *v;
-          const gchar *first_arg = NULL;
+  self->empty_label = gtk_label_new ("Connect Nextcloud, Google Drive, OneDrive, WebDAV, SFTP, or SMB accounts.\nConnected drives appear automatically in the Files sidebar.");
+  gtk_label_set_justify (GTK_LABEL (self->empty_label), GTK_JUSTIFY_CENTER);
+  gtk_style_context_add_class (gtk_widget_get_style_context (self->empty_label), "dim-label");
+  gtk_box_pack_start (GTK_BOX (right), self->empty_label, TRUE, TRUE, 0);
 
-          parameters = g_value_get_variant (value);
-          if (parameters == NULL)
-            return;
+  self->detail_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 10);
+  self->detail_title = GTK_LABEL (gtk_label_new (""));
+  gtk_widget_set_halign (GTK_WIDGET (self->detail_title), GTK_ALIGN_START);
+  self->detail_provider = GTK_LABEL (gtk_label_new (""));
+  gtk_widget_set_halign (GTK_WIDGET (self->detail_provider), GTK_ALIGN_START);
+  self->detail_uri = GTK_LABEL (gtk_label_new (""));
+  gtk_widget_set_halign (GTK_WIDGET (self->detail_uri), GTK_ALIGN_START);
+  gtk_label_set_selectable (self->detail_uri, TRUE);
 
-          if (g_variant_n_children (parameters) > 0)
-            {
-                g_variant_get_child (parameters, 0, "v", &v);
-                if (g_variant_is_of_type (v, G_VARIANT_TYPE_STRING))
-                  first_arg = g_variant_get_string (v, NULL);
-                else
-                  g_warning ("Wrong type for the second argument GVariant, expected 's' but got '%s'",
-                             (gchar *)g_variant_get_type (v));
-                g_variant_unref (v);
-            }
+  GtkWidget *row_sync = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 10);
+  GtkWidget *lbl_sync = gtk_label_new ("Show Drive in Files Sidebar");
+  gtk_widget_set_halign (lbl_sync, GTK_ALIGN_START);
+  self->detail_files_switch = GTK_SWITCH (gtk_switch_new ());
+  g_signal_connect (self->detail_files_switch, "notify::active", G_CALLBACK (on_files_switch_toggled), self);
+  gtk_box_pack_start (GTK_BOX (row_sync), lbl_sync, TRUE, TRUE, 0);
+  gtk_box_pack_end (GTK_BOX (row_sync), GTK_WIDGET (self->detail_files_switch), FALSE, FALSE, 0);
 
-          if (g_strcmp0 (first_arg, "add") == 0)
-            command_add (CC_GOA_PANEL (object), parameters);
-          else if (first_arg != NULL)
-            select_account_by_id (CC_GOA_PANEL (object), first_arg);
+  GtkWidget *act_box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8);
+  GtkWidget *btn_mount = gtk_button_new_with_label ("Mount / Sync Now");
+  GtkWidget *btn_open = gtk_button_new_with_label ("Open Drive in Files");
+  g_signal_connect (btn_mount, "clicked", G_CALLBACK (on_mount_clicked), self);
+  g_signal_connect (btn_open, "clicked", G_CALLBACK (on_open_files_clicked), self);
+  gtk_box_pack_start (GTK_BOX (act_box), btn_mount, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (act_box), btn_open, FALSE, FALSE, 0);
 
-          return;
-        }
-    }
+  self->status_label = GTK_LABEL (gtk_label_new (""));
+  gtk_widget_set_halign (GTK_WIDGET (self->status_label), GTK_ALIGN_START);
 
-  G_OBJECT_WARN_INVALID_PROPERTY_ID (object, property_id, pspec);
-}
+  gtk_box_pack_start (GTK_BOX (self->detail_box), GTK_WIDGET (self->detail_title), FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (self->detail_box), GTK_WIDGET (self->detail_provider), FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (self->detail_box), GTK_WIDGET (self->detail_uri), FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (self->detail_box), gtk_separator_new (GTK_ORIENTATION_HORIZONTAL), FALSE, FALSE, 4);
+  gtk_box_pack_start (GTK_BOX (self->detail_box), row_sync, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (self->detail_box), act_box, FALSE, FALSE, 6);
+  gtk_box_pack_start (GTK_BOX (self->detail_box), GTK_WIDGET (self->status_label), FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (right), self->detail_box, TRUE, TRUE, 0);
 
-static void
-cc_goa_panel_dispose (GObject *object)
-{
-  CcGoaPanel *panel = CC_GOA_PANEL (object);
+  gtk_box_pack_start (GTK_BOX (root), left, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (root), gtk_separator_new (GTK_ORIENTATION_VERTICAL), FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (root), right, TRUE, TRUE, 0);
 
-  /* Must be destroyed in dispose, not finalize. */
-  g_clear_pointer (&panel->edit_account_dialog, gtk_widget_destroy);
-
-  G_OBJECT_CLASS (cc_goa_panel_parent_class)->dispose (object);
+  gtk_container_add (GTK_CONTAINER (self), root);
+  gtk_widget_show_all (root);
+  populate_list (self);
 }
 
 static void
 cc_goa_panel_finalize (GObject *object)
 {
-  CcGoaPanel *panel = CC_GOA_PANEL (object);
-
-  g_clear_object (&panel->client);
-
-  G_OBJECT_CLASS (cc_goa_panel_parent_class)->finalize (object);
-}
-
-static void
-cc_goa_panel_init (CcGoaPanel *panel)
-{
-  GError *error;
-  GNetworkMonitor *monitor;
-
-  g_resources_register (cc_online_accounts_get_resource ());
-
-  gtk_widget_init_template (GTK_WIDGET (panel));
-
-  gtk_list_box_set_header_func (GTK_LIST_BOX (panel->accounts_listbox),
-                                cc_list_box_update_header_func,
-                                NULL,
-                                NULL);
-  gtk_list_box_set_sort_func (GTK_LIST_BOX (panel->accounts_listbox),
-                              sort_func,
-                              panel,
-                              NULL);
-
-  gtk_list_box_set_header_func (GTK_LIST_BOX (panel->providers_listbox),
-                                cc_list_box_update_header_func,
-                                NULL,
-                                NULL);
-  gtk_list_box_set_sort_func (GTK_LIST_BOX (panel->providers_listbox),
-                              sort_providers_func,
-                              panel,
-                              NULL);
-
-  monitor = g_network_monitor_get_default();
-
-  g_object_bind_property (monitor, "network-available",
-                          panel->offline_label, "visible",
-                          G_BINDING_SYNC_CREATE | G_BINDING_INVERT_BOOLEAN);
-
-  g_object_bind_property (monitor, "network-available",
-                          panel->providers_listbox, "sensitive",
-                          G_BINDING_SYNC_CREATE);
-
-  /* TODO: probably want to avoid _sync() ... */
-  error = NULL;
-  panel->client = goa_client_new_sync (NULL /* GCancellable */, &error);
-  if (panel->client == NULL)
-    {
-      g_warning ("Error getting a GoaClient: %s (%s, %d)",
-                 error->message, g_quark_to_string (error->domain), error->code);
-      gtk_widget_set_sensitive (GTK_WIDGET (panel), FALSE);
-      g_error_free (error);
-      return;
-    }
-
-  g_signal_connect (panel->client,
-                    "account-added",
-                    G_CALLBACK (on_account_added),
-                    panel);
-
-  g_signal_connect (panel->client,
-                    "account-changed",
-                    G_CALLBACK (on_account_changed),
-                    panel);
-
-  g_signal_connect (panel->client,
-                    "account-removed",
-                    G_CALLBACK (on_account_removed),
-                    panel);
-
-  fill_accounts_listbox (panel);
-  goa_provider_get_all (get_all_providers_cb, panel);
-
-  gtk_widget_show (GTK_WIDGET (panel));
-}
-
-static const char *
-cc_goa_panel_get_help_uri (CcPanel *panel)
-{
-  return "help:gnome-help/accounts";
-}
-
-static void
-cc_goa_panel_constructed (GObject *object)
-{
   CcGoaPanel *self = CC_GOA_PANEL (object);
-  GtkWindow *parent;
-
-  /* Setup account editor dialog */
-  parent = GTK_WINDOW (cc_shell_get_toplevel (cc_panel_get_shell (CC_PANEL (self))));
-
-  gtk_window_set_transient_for (GTK_WINDOW (self->edit_account_dialog), parent);
-
-  G_OBJECT_CLASS (cc_goa_panel_parent_class)->constructed (object);
+  g_clear_pointer (&self->selected_group, g_free);
+  g_clear_pointer (&self->cfg_path, g_free);
+  G_OBJECT_CLASS (cc_goa_panel_parent_class)->finalize (object);
 }
 
 static void
 cc_goa_panel_class_init (CcGoaPanelClass *klass)
 {
-  GtkWidgetClass *widget_class = GTK_WIDGET_CLASS (klass);
   GObjectClass *object_class = G_OBJECT_CLASS (klass);
-  CcPanelClass *panel_class = CC_PANEL_CLASS (klass);
-
-  panel_class->get_help_uri = cc_goa_panel_get_help_uri;
-
-  object_class->set_property = cc_goa_panel_set_property;
   object_class->finalize = cc_goa_panel_finalize;
-  object_class->constructed = cc_goa_panel_constructed;
-  object_class->dispose = cc_goa_panel_dispose;
-
-  //g_object_class_override_property (object_class, PROP_PARAMETERS, "parameters");
-
-  gtk_widget_class_set_template_from_resource (widget_class, "/org/gnome/control-center/online-accounts/online-accounts.ui");
-
-  gtk_widget_class_bind_template_child (widget_class, CcGoaPanel, accounts_frame);
-  gtk_widget_class_bind_template_child (widget_class, CcGoaPanel, accounts_listbox);
-  gtk_widget_class_bind_template_child (widget_class, CcGoaPanel, accounts_vbox);
-  gtk_widget_class_bind_template_child (widget_class, CcGoaPanel, edit_account_dialog);
-  gtk_widget_class_bind_template_child (widget_class, CcGoaPanel, edit_account_headerbar);
-  gtk_widget_class_bind_template_child (widget_class, CcGoaPanel, more_providers_row);
-  gtk_widget_class_bind_template_child (widget_class, CcGoaPanel, new_account_vbox);
-  gtk_widget_class_bind_template_child (widget_class, CcGoaPanel, notification_label);
-  gtk_widget_class_bind_template_child (widget_class, CcGoaPanel, notification_revealer);
-  gtk_widget_class_bind_template_child (widget_class, CcGoaPanel, offline_label);
-  gtk_widget_class_bind_template_child (widget_class, CcGoaPanel, providers_listbox);
-  gtk_widget_class_bind_template_child (widget_class, CcGoaPanel, remove_account_button);
-  gtk_widget_class_bind_template_child (widget_class, CcGoaPanel, stack);
-
-  gtk_widget_class_bind_template_callback (widget_class, on_edit_account_dialog_delete_event);
-  gtk_widget_class_bind_template_callback (widget_class, on_listbox_row_activated);
-  gtk_widget_class_bind_template_callback (widget_class, on_notification_closed);
-  gtk_widget_class_bind_template_callback (widget_class, on_provider_row_activated);
-  gtk_widget_class_bind_template_callback (widget_class, on_remove_button_clicked);
-  gtk_widget_class_bind_template_callback (widget_class, on_undo_button_clicked);
-}
-
-/* ---------------------------------------------------------------------------------------------------- */
-
-static void
-show_page_nothing_selected (CcGoaPanel *panel)
-{
 }
 
 static void
-show_page_account (CcGoaPanel  *panel,
-                   GoaObject *object)
+cc_goa_panel_class_finalize (CcGoaPanelClass *klass)
 {
-  GList *children;
-  GList *l;
-  GoaProvider *provider;
-  GoaAccount *account;
-  gboolean is_locked;
-  const gchar *provider_name;
-  const gchar *provider_type;
-  gchar *title;
-
-  provider = NULL;
-
-  panel->active_object = object;
-  reset_headerbar (panel);
-
-  /* Move to the account editor page */
-  gtk_stack_set_visible_child_name (GTK_STACK (panel->stack), "editor");
-
-  /* Out with the old */
-  children = gtk_container_get_children (GTK_CONTAINER (panel->accounts_vbox));
-  for (l = children; l != NULL; l = l->next)
-    gtk_container_remove (GTK_CONTAINER (panel->accounts_vbox), GTK_WIDGET (l->data));
-  g_list_free (children);
-
-  account = goa_object_peek_account (object);
-
-  is_locked = goa_account_get_is_locked (account);
-  gtk_widget_set_visible (panel->remove_account_button, !is_locked);
-
-  provider_type = goa_account_get_provider_type (account);
-  provider = goa_provider_get_for_provider_type (provider_type);
-
-  if (provider != NULL)
-    {
-      goa_provider_show_account (provider,
-                                 panel->client,
-                                 object,
-                                 GTK_BOX (panel->accounts_vbox),
-                                 NULL,
-                                 NULL);
-    }
-
-  provider_name = goa_account_get_provider_name (account);
-  /* translators: This is the title of the "Show Account" dialog. The
-   * %s is the name of the provider. e.g., 'Google'. */
-  title = g_strdup_printf (_("%s Account"), provider_name);
-  gtk_header_bar_set_title (GTK_HEADER_BAR (panel->edit_account_headerbar), title);
-  g_free (title);
-
-  /* Reset the dialog size */
-  gtk_window_resize (GTK_WINDOW (panel->edit_account_dialog), 1, 1);
-
-  gtk_widget_show_all (panel->accounts_vbox);
-  gtk_widget_show (panel->edit_account_dialog);
-
-  g_clear_object (&provider);
 }
-
-/* ---------------------------------------------------------------------------------------------------- */
-
-static void
-select_account_by_id (CcGoaPanel    *panel,
-                      const gchar *account_id)
-{
-  GList *children, *l;
-
-  children = gtk_container_get_children (GTK_CONTAINER (panel->accounts_listbox));
-
-  for (l = children; l != NULL; l = l->next)
-    {
-      GoaAccount *account;
-      GoaObject *row_object;
-
-      row_object = g_object_get_data (l->data, "goa-object");
-      account = goa_object_peek_account (row_object);
-
-      if (g_strcmp0 (goa_account_get_id (account), account_id) == 0)
-        {
-          show_page_account (panel, row_object);
-          break;
-        }
-    }
-
-  g_list_free (children);
-}
-
-static gboolean
-on_edit_account_dialog_delete_event (CcGoaPanel *self)
-{
-  self->active_object = NULL;
-  gtk_widget_hide (self->edit_account_dialog);
-  return TRUE;
-}
-
-static void
-on_listbox_row_activated (CcGoaPanel    *self,
-                          GtkListBoxRow *activated_row)
-{
-  GoaObject *object;
-
-  object = g_object_get_data (G_OBJECT (activated_row), "goa-object");
-  show_page_account (self, object);
-}
-
-static void
-fill_accounts_listbox (CcGoaPanel *self)
-{
-  GList *accounts, *l;
-
-  accounts = goa_client_get_accounts (self->client);
-
-  if (accounts == NULL)
-    {
-      show_page_nothing_selected (self);
-    }
-  else
-    {
-      for (l = accounts; l != NULL; l = l->next)
-        on_account_added (self->client, l->data, self);
-    }
-
-  g_list_free_full (accounts, g_object_unref);
-}
-
-/* ---------------------------------------------------------------------------------------------------- */
-
-typedef void (*RowForAccountCallback) (CcGoaPanel *self, GtkWidget *row, GList *other_rows);
-
-static void
-hide_row_for_account (CcGoaPanel *self, GtkWidget *row, GList *other_rows)
-{
-  gtk_widget_hide (row);
-  gtk_widget_set_visible (self->accounts_frame, other_rows != NULL);
-}
-
-static void
-remove_row_for_account (CcGoaPanel *self, GtkWidget *row, GList *other_rows)
-{
-  gtk_widget_destroy (row);
-  gtk_widget_set_visible (self->accounts_frame, other_rows != NULL);
-}
-
-static void
-show_row_for_account (CcGoaPanel *self, GtkWidget *row, GList *other_rows)
-{
-  gtk_widget_show (row);
-  gtk_widget_show (self->accounts_frame);
-}
-
-static void
-modify_row_for_account (CcGoaPanel *self,
-                        GoaObject *object,
-                        RowForAccountCallback callback)
-{
-  GList *children, *l;
-
-  children = gtk_container_get_children (GTK_CONTAINER (self->accounts_listbox));
-
-  for (l = children; l != NULL; l = l->next)
-    {
-      GoaObject *row_object;
-
-      row_object = g_object_get_data (G_OBJECT (l->data), "goa-object");
-      if (row_object == object)
-        {
-          GtkWidget *row = GTK_WIDGET (l->data);
-
-          children = g_list_remove_link (children, l);
-          callback (self, row, children);
-          g_list_free (l);
-          break;
-        }
-    }
-
-  g_list_free (children);
-}
-
-/* ---------------------------------------------------------------------------------------------------- */
-
-static void
-on_account_added (GoaClient *client,
-                  GoaObject *object,
-                  gpointer   user_data)
-{
-  CcGoaPanel *self = user_data;
-  GtkWidget *row, *icon, *label, *box;
-  GoaAccount *account;
-  GError *error;
-  GIcon *gicon;
-  gchar* title = NULL;
-
-  account = goa_object_peek_account (object);
-
-  /* The main grid */
-  box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
-  gtk_widget_show (box);
-
-  /* The provider icon */
-  icon = gtk_image_new ();
-
-  error = NULL;
-  gicon = g_icon_new_for_string (goa_account_get_provider_icon (account), &error);
-  if (error != NULL)
-    {
-      g_warning ("Error creating GIcon for account: %s (%s, %d)",
-                 error->message,
-                 g_quark_to_string (error->domain),
-                 error->code);
-
-      g_clear_error (&error);
-    }
-  else
-    {
-      gtk_image_set_from_gicon (GTK_IMAGE (icon), gicon, GTK_ICON_SIZE_DIALOG);
-    }
-
-  g_object_set (icon, "margin", 6, NULL);
-
-  gtk_container_add (GTK_CONTAINER (box), icon);
-
-  /* The name of the provider */
-  title = g_strdup_printf ("<b>%s</b>\n<small>%s</small>",
-                           goa_account_get_provider_name (account),
-                           goa_account_get_presentation_identity (account));
-
-  label = g_object_new (GTK_TYPE_LABEL,
-                        "ellipsize", PANGO_ELLIPSIZE_END,
-                        "label", title,
-                        "xalign", 0.0,
-                        "use-markup", TRUE,
-                        "hexpand", TRUE,
-                        NULL);
-  gtk_container_add (GTK_CONTAINER (box), label);
-
-  /* "Needs attention" icon */
-  icon = gtk_image_new_from_icon_name ("dialog-warning-symbolic", GTK_ICON_SIZE_BUTTON);
-  gtk_widget_set_no_show_all (icon, TRUE);
-  g_object_set (icon, "margin_end", 30, NULL);
-  g_object_bind_property (goa_object_peek_account (object),
-                          "attention-needed",
-                          icon,
-                          "visible",
-                          G_BINDING_DEFAULT | G_BINDING_SYNC_CREATE);
-  gtk_container_add (GTK_CONTAINER (box), icon);
-
-  /* The row */
-  row = gtk_list_box_row_new ();
-  g_object_set_data (G_OBJECT (row), "goa-object", object);
-  gtk_container_add (GTK_CONTAINER (row), box);
-
-  /* Add to the listbox */
-  gtk_container_add (GTK_CONTAINER (self->accounts_listbox), row);
-  gtk_widget_show_all (row);
-  gtk_widget_show (self->accounts_frame);
-
-  g_clear_pointer (&title, g_free);
-  g_clear_object (&gicon);
-}
-
-static void
-on_account_changed (GoaClient  *client,
-                    GoaObject  *object,
-                    gpointer    user_data)
-{
-  CcGoaPanel *panel = CC_GOA_PANEL (user_data);
-
-  if (panel->active_object != object)
-    return;
-
-  show_page_account (panel, panel->active_object);
-}
-
-static void
-on_account_removed (GoaClient *client,
-                    GoaObject *object,
-                    gpointer   user_data)
-{
-  CcGoaPanel *self = user_data;
-  modify_row_for_account (self, object, remove_row_for_account);
-}
-
-/* ---------------------------------------------------------------------------------------------------- */
-
-static void
-get_all_providers_cb (GObject      *source,
-                      GAsyncResult *res,
-                      gpointer      user_data)
-{
-  CcGoaPanel *self = user_data;
-  GList *providers;
-  GList *l;
-
-  providers = NULL;
-  if (!goa_provider_get_all_finish (&providers, res, NULL))
-    return;
-
-  for (l = providers; l != NULL; l = l->next)
-    {
-      GoaProvider *provider;
-      provider = GOA_PROVIDER (l->data);
-
-      add_provider_row (self, provider);
-    }
-
-  g_list_free_full (providers, g_object_unref);
-}
-
-
-/* ---------------------------------------------------------------------------------------------------- */
-
-static void
-cancel_notification_timeout (CcGoaPanel *self)
-{
-  if (self->remove_account_timeout_id == 0)
-    return;
-
-  g_source_remove (self->remove_account_timeout_id);
-
-  self->remove_account_timeout_id = 0;
-}
-
-static void
-remove_account_cb (GoaAccount    *account,
-                   GAsyncResult  *res,
-                   gpointer       user_data)
-{
-  CcGoaPanel *panel = CC_GOA_PANEL (user_data);
-  GError *error;
-
-  error = NULL;
-  if (!goa_account_call_remove_finish (account, res, &error))
-    {
-      GtkWidget *dialog;
-      dialog = gtk_message_dialog_new (GTK_WINDOW (cc_shell_get_toplevel (cc_panel_get_shell (CC_PANEL (panel)))),
-                                       GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
-                                       GTK_MESSAGE_ERROR,
-                                       GTK_BUTTONS_CLOSE,
-                                       _("Error removing account"));
-      gtk_message_dialog_format_secondary_text (GTK_MESSAGE_DIALOG (dialog),
-                                                "%s",
-                                                error->message);
-      gtk_widget_show_all (dialog);
-      gtk_dialog_run (GTK_DIALOG (dialog));
-      gtk_widget_destroy (dialog);
-      g_error_free (error);
-    }
-  g_object_unref (panel);
-}
-
-static void
-on_notification_closed (GtkButton  *button,
-                        CcGoaPanel *self)
-{
-  goa_account_call_remove (goa_object_peek_account (self->removed_object),
-                           NULL, /* GCancellable */
-                           (GAsyncReadyCallback) remove_account_cb,
-                           g_object_ref (self));
-
-  gtk_revealer_set_reveal_child (GTK_REVEALER (self->notification_revealer), FALSE);
-
-  cancel_notification_timeout (self);
-  self->removed_object = NULL;
-}
-
-static void
-on_undo_button_clicked (GtkButton  *button,
-                        CcGoaPanel *self)
-{
-  /* Simply show the account row and hide the notification */
-  modify_row_for_account (self, self->removed_object, show_row_for_account);
-  gtk_revealer_set_reveal_child (GTK_REVEALER (self->notification_revealer), FALSE);
-
-  cancel_notification_timeout (self);
-  self->removed_object = NULL;
-}
-
-static gboolean
-on_remove_account_timeout (gpointer user_data)
-{
-  on_notification_closed (NULL, user_data);
-  return G_SOURCE_REMOVE;
-}
-
-static void
-on_remove_button_clicked (CcGoaPanel *panel)
-{
-  GoaAccount *account;
-  gchar *label;
-
-  if (panel->active_object == NULL)
-    return;
-
-  if (panel->removed_object != NULL)
-    on_notification_closed (NULL, panel);
-
-  panel->removed_object = panel->active_object;
-  panel->active_object = NULL;
-
-  account = goa_object_peek_account (panel->removed_object);
-  /* Translators: The %s is the username (eg., debarshi.ray@gmail.com
-   * or rishi).
-   */
-  label = g_strdup_printf (_("<b>%s</b> removed"), goa_account_get_presentation_identity (account));
-  gtk_label_set_markup (GTK_LABEL (panel->notification_label), label);
-  gtk_revealer_set_reveal_child (GTK_REVEALER (panel->notification_revealer), TRUE);
-
-  modify_row_for_account (panel, panel->removed_object, hide_row_for_account);
-  gtk_widget_hide (panel->edit_account_dialog);
-
-  panel->remove_account_timeout_id = g_timeout_add_seconds (10, on_remove_account_timeout, panel);
-
-  g_free (label);
-}
-
-
-/* ---------------------------------------------------------------------------------------------------- */
 
 void
 cc_goa_panel_register (GIOModule *module)
 {
-        textdomain (GETTEXT_PACKAGE);
-        bindtextdomain (GETTEXT_PACKAGE, "/usr/share/locale");
-        bind_textdomain_codeset (GETTEXT_PACKAGE, "UTF-8");
-        cc_goa_panel_register_type (G_TYPE_MODULE (module));
-        g_io_extension_point_implement (CC_SHELL_PANEL_EXTENSION_POINT,
-                                        CC_TYPE_GOA_PANEL,
-                                        "online-accounts", 0);
+  cc_goa_panel_register_type (G_TYPE_MODULE (module));
+  g_io_extension_point_implement (CC_SHELL_PANEL_EXTENSION_POINT,
+                                  CC_TYPE_GOA_PANEL,
+                                  "online-accounts",
+                                  0);
 }

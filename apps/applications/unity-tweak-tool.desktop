@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
-Name=Unity Tweak Tool
-GenericName=Unity 7.8.1 Configuration Tool
-Comment=Customize Unity 7.8.1 launcher, panel, virtual desktops, 3/4-finger gestures, animations, and themes
+Name=Tweak Tool
+GenericName=Desktop Configuration Tool
+Comment=Customize launcher, panel, workspaces, touchpad gestures, animations, cursors, and themes
 Exec=/opt/unity-7.8/bin/unity-tweak-tool
 Icon=preferences-desktop
 Terminal=false

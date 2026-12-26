@@ -1,7 +1,10 @@
 /*
- * Unity 7.8.1 Tweak Tool — Native GTK3 Configuration Suite
- * Unified controls for Launcher, Panel, Virtual Desktops, 3/4-Finger Touchpad Gestures,
- * Animations, Themes & Desktop across BOTH X11 Unity 7.8.1 and Native Wayland Unity 7.8.1.
+ * Tweak Tool — Classic 7.5-Era Icon-Grid Overview UI (System Settings Style)
+ * Native GTK3 configuration suite with Global Menu / HUD integration:
+ *   - Desktop Shell: Launcher, Panel, HUD & Search
+ *   - Window Manager: Animations & Effects, Virtual Desktops, Touchpad Gestures
+ *   - Appearance: GTK Theme (Ambiance default), Icons, Cursor Themes & Size, Fonts
+ *   - System: Desktop Icons & Spacing, Mouse & Touchpad Scrolling
  */
 
 using Gtk;
@@ -12,18 +15,25 @@ namespace UnityTweak {
 
     public class TweakWindow : Gtk.ApplicationWindow {
         private Gtk.Stack stack;
+        private Gtk.Button btn_overview;
+        private Gtk.Label header_title;
+        private Gtk.SearchEntry search_entry;
         private string cfg_dir;
         private string tweak_path;
         private string gestures_path;
 
         private GLib.Settings iface_settings;
-        private GLib.Settings unity_settings;
-        private GLib.Settings launcher_settings;
-        private GLib.Settings dt_settings;
-        private GLib.Settings pwr_settings;
+        private GLib.Settings? wm_settings;
+        private GLib.Settings? unity_settings;
+        private GLib.Settings? launcher_settings;
+        private GLib.Settings? dt_settings;
+        private GLib.Settings? pwr_settings;
+        private GLib.Settings? mouse_settings;
+        private GLib.Settings? touchpad_settings;
 
         private HashTable<string, string> gesture_map = new HashTable<string, string> (str_hash, str_equal);
         private HashTable<string, string> tweak_map = new HashTable<string, string> (str_hash, str_equal);
+        private HashTable<string, string> page_titles = new HashTable<string, string> (str_hash, str_equal);
 
         private string[] gesture_actions = {
             "overview",
@@ -43,17 +53,17 @@ namespace UnityTweak {
             "Show Desktop (Ctrl+Super+D)",
             "Switch to Next Window (Alt+Tab)",
             "Switch to Previous Window (Alt+Shift+Tab)",
-            "Switch to Next Virtual Desktop",
-            "Switch to Previous Virtual Desktop",
-            "Virtual Desktops Grid / Expo (Super+S)",
-            "Toggle Unity Dash (Super)",
-            "Toggle Unity HUD (Alt)",
+            "Switch to Next Workspace",
+            "Switch to Previous Workspace",
+            "Workspace Grid / Expo (Super+S)",
+            "Toggle Application Dash (Super)",
+            "Toggle HUD Menu Search (Alt)",
             "Disabled"
         };
 
         public TweakWindow (Gtk.Application app, string? start_page = null) {
-            Object (application: app, title: "Unity Tweak Tool 7.8.1");
-            set_default_size (820, 580);
+            Object (application: app, title: "Tweak Tool");
+            set_default_size (780, 560);
             set_icon_name ("preferences-desktop");
 
             cfg_dir = GLib.Path.build_filename (Environment.get_user_config_dir (), "unity-7.8");
@@ -62,17 +72,24 @@ namespace UnityTweak {
             gestures_path = GLib.Path.build_filename (cfg_dir, "gestures.json");
 
             iface_settings = new GLib.Settings ("org.gnome.desktop.interface");
+            wm_settings = safe_settings ("org.gnome.desktop.wm.preferences");
             unity_settings = safe_settings ("com.canonical.Unity");
             launcher_settings = safe_settings ("com.canonical.Unity.Launcher");
             dt_settings = safe_settings ("com.canonical.indicator.datetime");
             pwr_settings = safe_settings ("com.canonical.indicator.power");
+            mouse_settings = safe_settings ("org.gnome.desktop.peripherals.mouse");
+            touchpad_settings = safe_settings ("org.gnome.desktop.peripherals.touchpad");
 
             load_defaults ();
             load_json_map (tweak_path, tweak_map);
             load_json_map (gestures_path, gesture_map);
 
             build_ui ();
-            if (start_page != null) stack.set_visible_child_name (start_page);
+            if (start_page != null && page_titles.contains (start_page)) {
+                open_page (start_page);
+            } else {
+                open_page ("overview");
+            }
         }
 
         private GLib.Settings? safe_settings (string schema_id) {
@@ -84,7 +101,6 @@ namespace UnityTweak {
         }
 
         private void load_defaults () {
-            /* Default 3- & 4-finger multi-touch touchpad gestures */
             gesture_map["enabled"] = "true";
             gesture_map["swipe_3_up"] = "overview";
             gesture_map["swipe_3_down"] = "show-desktop";
@@ -97,7 +113,6 @@ namespace UnityTweak {
             gesture_map["pinch_in"] = "expo";
             gesture_map["pinch_out"] = "toggle-dash";
 
-            /* Default visual/animation/desktop tweaks */
             tweak_map["launcher_size"] = "48";
             tweak_map["launcher_autohide"] = "false";
             tweak_map["launcher_opacity"] = "0.85";
@@ -151,77 +166,159 @@ namespace UnityTweak {
             } catch (Error e) {}
         }
 
-        private void notify_wayland_reload () {
+        private void save_all () {
             save_json_map (tweak_path, tweak_map);
             save_json_map (gestures_path, gesture_map);
-            try {
-                Process.spawn_command_line_async ("pkill -HUP -f unity-78-gestures");
-            } catch (Error e) {}
+        }
+
+        private void open_page (string id) {
+            stack.set_visible_child_name (id);
+            bool is_ov = (id == "overview");
+            btn_overview.sensitive = !is_ov;
+            header_title.set_markup (@"<b>$(page_titles[id] ?? "Overview")</b>");
+            title = is_ov ? "Tweak Tool" : @"$(page_titles[id] ?? id) — Tweak Tool";
         }
 
         private void build_ui () {
+            var css = new Gtk.CssProvider ();
+            try {
+                css.load_from_data ("""
+                    .tweak-tile {
+                        padding: 8px 6px;
+                        border-radius: 6px;
+                    }
+                    .tweak-tile:hover {
+                        background-color: rgba(233, 84, 32, 0.16);
+                    }
+                    .tweak-cat-header {
+                        font-weight: bold;
+                        font-size: 10.5pt;
+                    }
+                """);
+                Gtk.StyleContext.add_provider_for_screen (
+                    Gdk.Screen.get_default (), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
+            } catch (Error e) {}
+
             var root = new Gtk.Box (Gtk.Orientation.VERTICAL, 0);
             add (root);
 
-            /* Classic Unity Global Menu */
-            var mb = new Gtk.MenuBar ();
-            var m_app = new Gtk.Menu ();
-            var mi_app = new Gtk.MenuItem.with_mnemonic ("_Tweak");
-            mi_app.set_submenu (m_app);
-            var mi_apply = new Gtk.MenuItem.with_mnemonic ("_Apply & Reload Shell");
-            mi_apply.activate.connect (() => notify_wayland_reload ());
-            m_app.append (mi_apply);
-            var mi_reset = new Gtk.MenuItem.with_mnemonic ("_Reset Defaults");
-            mi_reset.activate.connect (() => {
-                load_defaults ();
-                notify_wayland_reload ();
-            });
-            m_app.append (mi_reset);
-            m_app.append (new Gtk.SeparatorMenuItem ());
-            var mi_q = new Gtk.MenuItem.with_mnemonic ("_Quit");
-            mi_q.activate.connect (() => close ());
-            m_app.append (mi_q);
-            mb.append (mi_app);
-
-            var m_help = new Gtk.Menu ();
-            var mi_help = new Gtk.MenuItem.with_mnemonic ("_Help");
-            mi_help.set_submenu (m_help);
-            var mi_ab = new Gtk.MenuItem.with_mnemonic ("_About Unity Tweak Tool");
-            mi_ab.activate.connect (() => {
-                var dlg = new Gtk.AboutDialog ();
-                dlg.transient_for = this;
-                dlg.program_name = "Unity Tweak Tool";
-                dlg.version = "7.8.1";
-                dlg.comments = "Native GTK3 configuration suite for Unity 7.8.1";
-                dlg.logo_icon_name = "preferences-desktop";
-                dlg.run ();
-                dlg.destroy ();
-            });
-            m_help.append (mi_ab);
-            mb.append (mi_help);
+            /* Classic Global Menu Bar (100% HUD-searchable via Alt!) */
+            var mb = build_menubar ();
             root.pack_start (mb, false, false, 0);
 
-            var hbox = new Gtk.Box (Gtk.Orientation.HORIZONTAL, 0);
-            root.pack_start (hbox, true, true, 0);
+            /* Classic 7.5 System Settings / Tweak Tool Top Navigation Bar */
+            var nav = new Gtk.Box (Gtk.Orientation.HORIZONTAL, 10);
+            nav.margin_start = 10;
+            nav.margin_end = 10;
+            nav.margin_top = 6;
+            nav.margin_bottom = 6;
+
+            btn_overview = new Gtk.Button.with_label ("All Settings");
+            btn_overview.set_image (new Gtk.Image.from_icon_name ("view-grid-symbolic", Gtk.IconSize.BUTTON));
+            btn_overview.always_show_image = true;
+            btn_overview.clicked.connect (() => open_page ("overview"));
+            nav.pack_start (btn_overview, false, false, 0);
+
+            header_title = new Gtk.Label (null);
+            header_title.set_markup ("<b>Overview</b>");
+            nav.pack_start (header_title, true, true, 0);
+
+            search_entry = new Gtk.SearchEntry ();
+            search_entry.placeholder_text = "Jump to section…";
+            search_entry.set_size_request (190, -1);
+            search_entry.activate.connect (() => {
+                string q = search_entry.text.strip ().down ();
+                if (q.length == 0) { open_page ("overview"); return; }
+                page_titles.foreach ((id, lbl) => {
+                    if (id != "overview" && (id.down ().contains (q) || lbl.down ().contains (q))) {
+                        open_page (id);
+                    }
+                });
+            });
+            nav.pack_end (search_entry, false, false, 0);
+
+            root.pack_start (nav, false, false, 0);
+            root.pack_start (new Gtk.Separator (Gtk.Orientation.HORIZONTAL), false, false, 0);
 
             stack = new Gtk.Stack ();
             stack.transition_type = Gtk.StackTransitionType.CROSSFADE;
             stack.transition_duration = 120;
 
-            var sidebar = new Gtk.StackSidebar ();
-            sidebar.stack = stack;
-            sidebar.set_size_request (195, -1);
-            hbox.pack_start (sidebar, false, false, 0);
-            hbox.pack_start (new Gtk.Separator (Gtk.Orientation.VERTICAL), false, false, 0);
+            register_page ("overview", "Overview", build_overview_page ());
+            register_page ("launcher", "Launcher", build_launcher_page ());
+            register_page ("panel", "Panel & Global Menu", build_panel_page ());
+            register_page ("desktops", "Workspaces", build_desktops_page ());
+            register_page ("gestures", "Touchpad Gestures", build_gestures_page ());
+            register_page ("animations", "Animations & Effects", build_animations_page ());
+            register_page ("theme", "Theme", build_theme_page ());
+            register_page ("icons", "Icons", build_icons_page ());
+            register_page ("cursors", "Cursors", build_cursors_page ());
+            register_page ("fonts", "Fonts", build_fonts_page ());
+            register_page ("desktop", "Desktop Icons", build_desktop_icons_page ());
+            register_page ("scrolling", "Scrolling & Input", build_scrolling_page ());
 
-            stack.add_titled (wrap_scroll (build_launcher_page ()), "launcher", "Launcher & Dash");
-            stack.add_titled (wrap_scroll (build_panel_page ()), "panel", "Panel & Menus");
-            stack.add_titled (wrap_scroll (build_desktops_page ()), "desktops", "Virtual Desktops");
-            stack.add_titled (wrap_scroll (build_gestures_page ()), "gestures", "Touchpad Gestures");
-            stack.add_titled (wrap_scroll (build_animations_page ()), "animations", "Animations & Effects");
-            stack.add_titled (wrap_scroll (build_theme_page ()), "theme", "Theme & Fonts");
-            stack.add_titled (wrap_scroll (build_desktop_files_page ()), "desktop", "Desktop & System");
-            hbox.pack_start (stack, true, true, 0);
+            root.pack_start (stack, true, true, 0);
+        }
+
+        private void register_page (string id, string title_txt, Gtk.Widget content) {
+            page_titles[id] = title_txt;
+            stack.add_named (wrap_scroll (content), id);
+        }
+
+        private delegate void Act ();
+
+        private void add_mi (Gtk.Menu m, string label, owned Act cb) {
+            var mi = new Gtk.MenuItem.with_mnemonic (label);
+            mi.activate.connect (() => cb ());
+            m.append (mi);
+        }
+
+        private Gtk.MenuBar build_menubar () {
+            var mb = new Gtk.MenuBar ();
+
+            var m_file = new Gtk.Menu ();
+            var mi_file = new Gtk.MenuItem.with_mnemonic ("_File");
+            mi_file.set_submenu (m_file);
+            add_mi (m_file, "_Overview", () => open_page ("overview"));
+            add_mi (m_file, "_Reset All Defaults", () => { load_defaults (); save_all (); });
+            m_file.append (new Gtk.SeparatorMenuItem ());
+            add_mi (m_file, "_Quit", () => close ());
+            mb.append (mi_file);
+
+            var m_go = new Gtk.Menu ();
+            var mi_go = new Gtk.MenuItem.with_mnemonic ("_Sections");
+            mi_go.set_submenu (m_go);
+            add_mi (m_go, "_Launcher", () => open_page ("launcher"));
+            add_mi (m_go, "_Panel & Global Menu", () => open_page ("panel"));
+            add_mi (m_go, "_Workspaces", () => open_page ("desktops"));
+            add_mi (m_go, "Touchpad _Gestures", () => open_page ("gestures"));
+            add_mi (m_go, "_Animations & Effects", () => open_page ("animations"));
+            m_go.append (new Gtk.SeparatorMenuItem ());
+            add_mi (m_go, "_Theme", () => open_page ("theme"));
+            add_mi (m_go, "_Icons", () => open_page ("icons"));
+            add_mi (m_go, "_Cursors", () => open_page ("cursors"));
+            add_mi (m_go, "_Fonts", () => open_page ("fonts"));
+            m_go.append (new Gtk.SeparatorMenuItem ());
+            add_mi (m_go, "_Desktop Icons", () => open_page ("desktop"));
+            add_mi (m_go, "_Scrolling & Input", () => open_page ("scrolling"));
+            mb.append (mi_go);
+
+            var m_help = new Gtk.Menu ();
+            var mi_help = new Gtk.MenuItem.with_mnemonic ("_Help");
+            mi_help.set_submenu (m_help);
+            add_mi (m_help, "_About Tweak Tool", () => {
+                var dlg = new Gtk.AboutDialog ();
+                dlg.transient_for = this;
+                dlg.program_name = "Tweak Tool";
+                dlg.version = "7.8.1";
+                dlg.comments = "Classic icon-grid desktop configuration suite";
+                dlg.logo_icon_name = "preferences-desktop";
+                dlg.run ();
+                dlg.destroy ();
+            });
+            mb.append (mi_help);
+
+            return mb;
         }
 
         private Gtk.Widget wrap_scroll (Gtk.Widget child) {
@@ -229,6 +326,80 @@ namespace UnityTweak {
             sw.set_policy (Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC);
             sw.add (child);
             return sw;
+        }
+
+        private Gtk.Button make_icon_tile (string icon_name, string label_txt, string target_page) {
+            var btn = new Gtk.Button ();
+            btn.relief = Gtk.ReliefStyle.NONE;
+            btn.get_style_context ().add_class ("tweak-tile");
+            btn.set_size_request (120, 88);
+
+            var box = new Gtk.Box (Gtk.Orientation.VERTICAL, 5);
+            box.halign = Gtk.Align.CENTER;
+            box.valign = Gtk.Align.CENTER;
+
+            var img = new Gtk.Image.from_icon_name (icon_name, Gtk.IconSize.DIALOG);
+            img.pixel_size = 42;
+            box.pack_start (img, false, false, 0);
+
+            var lbl = new Gtk.Label (label_txt);
+            lbl.wrap = true;
+            lbl.justify = Gtk.Justification.CENTER;
+            lbl.max_width_chars = 14;
+            box.pack_start (lbl, false, false, 0);
+
+            btn.add (box);
+            btn.clicked.connect (() => open_page (target_page));
+            return btn;
+        }
+
+        private void add_category (Gtk.Box parent, string cat_title, Gtk.Button[] tiles) {
+            var lbl = new Gtk.Label (cat_title);
+            lbl.halign = Gtk.Align.START;
+            lbl.get_style_context ().add_class ("tweak-cat-header");
+            lbl.margin_top = 4;
+            parent.pack_start (lbl, false, false, 0);
+
+            var flow = new Gtk.FlowBox ();
+            flow.selection_mode = Gtk.SelectionMode.NONE;
+            flow.homogeneous = true;
+            flow.max_children_per_line = 5;
+            flow.min_children_per_line = 3;
+            flow.column_spacing = 8;
+            flow.row_spacing = 6;
+            foreach (var t in tiles) flow.add (t);
+            parent.pack_start (flow, false, false, 0);
+            parent.pack_start (new Gtk.Separator (Gtk.Orientation.HORIZONTAL), false, false, 4);
+        }
+
+        private Gtk.Widget build_overview_page () {
+            var box = new Gtk.Box (Gtk.Orientation.VERTICAL, 6);
+            box.margin = 16;
+
+            add_category (box, "Desktop Shell", {
+                make_icon_tile ("preferences-desktop-launch-feedback", "Launcher", "launcher"),
+                make_icon_tile ("preferences-desktop-display", "Panel & Menu", "panel"),
+                make_icon_tile ("user-desktop", "Desktop Icons", "desktop")
+            });
+
+            add_category (box, "Window Manager", {
+                make_icon_tile ("preferences-system-windows", "Animations", "animations"),
+                make_icon_tile ("preferences-desktop-workspaces", "Workspaces", "desktops"),
+                make_icon_tile ("input-touchpad", "Gestures", "gestures")
+            });
+
+            add_category (box, "Appearance", {
+                make_icon_tile ("preferences-desktop-theme", "Theme", "theme"),
+                make_icon_tile ("preferences-desktop-icons", "Icons", "icons"),
+                make_icon_tile ("input-mouse", "Cursors", "cursors"),
+                make_icon_tile ("preferences-desktop-font", "Fonts", "fonts")
+            });
+
+            add_category (box, "System & Input", {
+                make_icon_tile ("preferences-desktop-peripherals", "Scrolling", "scrolling")
+            });
+
+            return box;
         }
 
         private Gtk.Box make_page (string title_txt, string subtitle_txt) {
@@ -258,7 +429,7 @@ namespace UnityTweak {
         }
 
         private Gtk.Widget build_launcher_page () {
-            var p = make_page ("Launcher & Dash", "Customize the Unity 7.8.1 Launcher bar, Host OS Logo Dash overlay, and chameleon tinting.");
+            var p = make_page ("Launcher", "Adjust icon size, opacity, auto-hide, position, and Dash blur.");
 
             var sc_size = new Gtk.Scale.with_range (Gtk.Orientation.HORIZONTAL, 32, 64, 2);
             sc_size.set_size_request (200, -1);
@@ -267,7 +438,7 @@ namespace UnityTweak {
                 int v = (int) sc_size.get_value ();
                 tweak_map["launcher_size"] = v.to_string ();
                 dconf_set ("/org/compiz/profiles/unity-7.8/plugins/unityshell/icon-size", v.to_string ());
-                notify_wayland_reload ();
+                save_all ();
             });
             add_row (p, "Launcher Icon Size (px)", sc_size);
 
@@ -276,7 +447,7 @@ namespace UnityTweak {
             sw_hide.notify["active"].connect (() => {
                 tweak_map["launcher_autohide"] = sw_hide.active ? "true" : "false";
                 dconf_set ("/org/compiz/profiles/unity-7.8/plugins/unityshell/launcher-hide-mode", sw_hide.active ? "1" : "0");
-                notify_wayland_reload ();
+                save_all ();
             });
             add_row (p, "Auto-hide Launcher", sw_hide);
 
@@ -286,19 +457,19 @@ namespace UnityTweak {
             sc_op.value_changed.connect (() => {
                 tweak_map["launcher_opacity"] = "%.2f".printf (sc_op.get_value ());
                 dconf_set ("/org/compiz/profiles/unity-7.8/plugins/unityshell/launcher-opacity", "%.2f".printf (sc_op.get_value ()));
-                notify_wayland_reload ();
+                save_all ();
             });
             add_row (p, "Launcher Opacity", sc_op);
 
             var cb_pos = new Gtk.ComboBoxText ();
-            cb_pos.append ("Left", "Left (Classic Unity 7)");
+            cb_pos.append ("Left", "Left (Classic)");
             cb_pos.append ("Bottom", "Bottom");
             cb_pos.active_id = tweak_map["launcher_position"] ?? "Left";
             cb_pos.changed.connect (() => {
                 string pos = cb_pos.active_id ?? "Left";
                 tweak_map["launcher_position"] = pos;
                 if (launcher_settings != null) launcher_settings.set_string ("launcher-position", pos);
-                notify_wayland_reload ();
+                save_all ();
             });
             add_row (p, "Launcher Position", cb_pos);
 
@@ -311,12 +482,11 @@ namespace UnityTweak {
                 dconf_set ("/org/compiz/profiles/unity-7.8/plugins/unityshell/dash-blur-experimental", cb_blur.active_id ?? "2");
             });
             add_row (p, "Dash Background Blur", cb_blur);
-
             return p;
         }
 
         private Gtk.Widget build_panel_page () {
-            var p = make_page ("Panel & Global Menus", "Configure the 24px Unity top bar, indicators, clock, and global application menus.");
+            var p = make_page ("Panel & Global Menu", "Configure top panel opacity, HUD/Global Menus, clock, and battery readout.");
 
             var sc_pop = new Gtk.Scale.with_range (Gtk.Orientation.HORIZONTAL, 0.4, 1.0, 0.05);
             sc_pop.set_size_request (200, -1);
@@ -324,7 +494,7 @@ namespace UnityTweak {
             sc_pop.value_changed.connect (() => {
                 tweak_map["panel_opacity"] = "%.2f".printf (sc_pop.get_value ());
                 dconf_set ("/org/compiz/profiles/unity-7.8/plugins/unityshell/panel-opacity", "%.2f".printf (sc_pop.get_value ()));
-                notify_wayland_reload ();
+                save_all ();
             });
             add_row (p, "Panel Opacity", sc_pop);
 
@@ -339,46 +509,27 @@ namespace UnityTweak {
             if (dt_settings != null) sw_sec.active = dt_settings.get_boolean ("show-seconds");
             sw_sec.notify["active"].connect (() => {
                 if (dt_settings != null) dt_settings.set_boolean ("show-seconds", sw_sec.active);
-                notify_wayland_reload ();
             });
-            add_row (p, "Show Seconds in Panel Clock", sw_sec);
+            add_row (p, "Show Seconds in Clock", sw_sec);
 
             var sw_date = new Gtk.Switch ();
             if (dt_settings != null) sw_date.active = dt_settings.get_boolean ("show-date");
             sw_date.notify["active"].connect (() => {
                 if (dt_settings != null) dt_settings.set_boolean ("show-date", sw_date.active);
-                notify_wayland_reload ();
             });
-            add_row (p, "Show Date in Panel Clock", sw_date);
+            add_row (p, "Show Date in Clock", sw_date);
 
             var sw_bat = new Gtk.Switch ();
             if (pwr_settings != null) sw_bat.active = pwr_settings.get_boolean ("show-percentage");
             sw_bat.notify["active"].connect (() => {
                 if (pwr_settings != null) pwr_settings.set_boolean ("show-percentage", sw_bat.active);
-                notify_wayland_reload ();
             });
             add_row (p, "Show Battery Percentage", sw_bat);
-
             return p;
         }
 
         private Gtk.Widget build_desktops_page () {
-            var p = make_page ("Virtual Desktops & Workspaces", "Manage multiple desktops, Expo grid overview (Super+S), and smooth workspace switching.");
-
-            var sp_cnt = new Gtk.SpinButton.with_range (1, 8, 1);
-            sp_cnt.value = double.parse (tweak_map["desktops_count"] ?? "4");
-            sp_cnt.value_changed.connect (() => {
-                int c = sp_cnt.get_value_as_int ();
-                tweak_map["desktops_count"] = c.to_string ();
-                int hs = c <= 2 ? c : (int) Math.ceil (c / 2.0);
-                int vs = c <= 2 ? 1 : 2;
-                tweak_map["desktops_hsize"] = hs.to_string ();
-                tweak_map["desktops_vsize"] = vs.to_string ();
-                dconf_set ("/org/compiz/profiles/unity-7.8/plugins/core/hsize", hs.to_string ());
-                dconf_set ("/org/compiz/profiles/unity-7.8/plugins/core/vsize", vs.to_string ());
-                notify_wayland_reload ();
-            });
-            add_row (p, "Number of Virtual Desktops", sp_cnt);
+            var p = make_page ("Workspaces", "Configure virtual desktop grid dimensions and Expo overview (Super+S).");
 
             var sp_h = new Gtk.SpinButton.with_range (1, 4, 1);
             sp_h.value = double.parse (tweak_map["desktops_hsize"] ?? "2");
@@ -386,9 +537,9 @@ namespace UnityTweak {
                 int hs = sp_h.get_value_as_int ();
                 tweak_map["desktops_hsize"] = hs.to_string ();
                 dconf_set ("/org/compiz/profiles/unity-7.8/plugins/core/hsize", hs.to_string ());
-                notify_wayland_reload ();
+                save_all ();
             });
-            add_row (p, "Horizontal Columns (Compiz Wall / Expo)", sp_h);
+            add_row (p, "Horizontal Workspaces", sp_h);
 
             var sp_v = new Gtk.SpinButton.with_range (1, 4, 1);
             sp_v.value = double.parse (tweak_map["desktops_vsize"] ?? "2");
@@ -396,81 +547,60 @@ namespace UnityTweak {
                 int vs = sp_v.get_value_as_int ();
                 tweak_map["desktops_vsize"] = vs.to_string ();
                 dconf_set ("/org/compiz/profiles/unity-7.8/plugins/core/vsize", vs.to_string ());
-                notify_wayland_reload ();
+                save_all ();
             });
-            add_row (p, "Vertical Rows (Compiz Wall / Expo)", sp_v);
-
-            var btn_expo = new Gtk.Button.with_label ("Open Virtual Desktops Overview (Super+S)");
-            btn_expo.clicked.connect (() => {
-                try {
-                    Process.spawn_command_line_async ("/opt/unity-7.8/libexec/unity-78-gestures --trigger expo");
-                } catch (Error e) {}
-            });
-            p.pack_start (btn_expo, false, false, 8);
-
+            add_row (p, "Vertical Workspaces", sp_v);
             return p;
         }
 
         private Gtk.ComboBoxText make_gesture_combo (string key) {
             var cb = new Gtk.ComboBoxText ();
-            for (int i = 0; i < gesture_actions.length; i++) {
-                cb.append (gesture_actions[i], gesture_labels[i]);
-            }
+            for (int i = 0; i < gesture_actions.length; i++) cb.append (gesture_actions[i], gesture_labels[i]);
             cb.active_id = gesture_map[key] ?? "none";
             cb.changed.connect (() => {
                 gesture_map[key] = cb.active_id ?? "none";
-                notify_wayland_reload ();
+                save_all ();
             });
             return cb;
         }
 
         private Gtk.Widget build_gestures_page () {
-            var p = make_page ("3-Finger & 4-Finger Touchpad Gestures", "Configure smooth multi-touch touchpad gestures handled natively by the Unity 7.8 Wayland compositor.");
+            var p = make_page ("Touchpad Gestures", "Customize smooth 3-finger and 4-finger multi-touch gestures (applied immediately).");
 
             var sw_en = new Gtk.Switch ();
             sw_en.active = (gesture_map["enabled"] != "false");
             sw_en.notify["active"].connect (() => {
                 gesture_map["enabled"] = sw_en.active ? "true" : "false";
-                notify_wayland_reload ();
+                save_all ();
             });
             add_row (p, "Enable Multi-Finger Touchpad Gestures", sw_en);
 
             p.pack_start (new Gtk.Separator (Gtk.Orientation.HORIZONTAL), false, false, 4);
-
             add_row (p, "3-Finger Swipe Up", make_gesture_combo ("swipe_3_up"));
             add_row (p, "3-Finger Swipe Down", make_gesture_combo ("swipe_3_down"));
             add_row (p, "3-Finger Swipe Left", make_gesture_combo ("swipe_3_left"));
             add_row (p, "3-Finger Swipe Right", make_gesture_combo ("swipe_3_right"));
-
             p.pack_start (new Gtk.Separator (Gtk.Orientation.HORIZONTAL), false, false, 4);
-
             add_row (p, "4-Finger Swipe Left", make_gesture_combo ("swipe_4_left"));
             add_row (p, "4-Finger Swipe Right", make_gesture_combo ("swipe_4_right"));
             add_row (p, "4-Finger Swipe Up", make_gesture_combo ("swipe_4_up"));
             add_row (p, "4-Finger Swipe Down", make_gesture_combo ("swipe_4_down"));
-            add_row (p, "Pinch In (2/3 Fingers)", make_gesture_combo ("pinch_in"));
-            add_row (p, "Pinch Out (2/3 Fingers)", make_gesture_combo ("pinch_out"));
-
-            var note = new Gtk.Label ("Changes apply immediately — the Rust Wayland compositor reads ~/.config/unity-7.8/gestures.json live on every touchpad gesture.");
-            note.wrap = true;
-            note.halign = Gtk.Align.START;
-            note.get_style_context ().add_class ("dim-label");
-            p.pack_start (note, false, false, 8);
-
+            add_row (p, "Pinch In", make_gesture_combo ("pinch_in"));
+            add_row (p, "Pinch Out", make_gesture_combo ("pinch_out"));
             return p;
         }
 
         private Gtk.Widget build_animations_page () {
-            var p = make_page ("Animations & Window Effects", "Fine-tune window open/close/minimize animations, speed, snapping, and shadows.");
+            var p = make_page ("Animations & Effects", "Configure window open, close, minimize animations, and workspace transitions.");
 
             var sw_anim = new Gtk.Switch ();
             sw_anim.active = (tweak_map["animations_enabled"] != "false");
             sw_anim.notify["active"].connect (() => {
                 tweak_map["animations_enabled"] = sw_anim.active ? "true" : "false";
                 iface_settings.set_boolean ("enable-animations", sw_anim.active);
-                notify_wayland_reload ();
+                save_all ();
             });
-            add_row (p, "Enable Smooth Desktop & Window Animations", sw_anim);
+            add_row (p, "Enable Smooth Animations", sw_anim);
 
             var cb_style = new Gtk.ComboBoxText ();
             string[] styles = { "Glide", "Zoom", "Magic Lamp", "Fade", "Sidekick" };
@@ -479,45 +609,28 @@ namespace UnityTweak {
             cb_style.changed.connect (() => {
                 string s = cb_style.active_id ?? "Glide";
                 tweak_map["animation_style"] = s;
-                string compiz_effect = "animation:Glide 2";
-                if (s == "Zoom") compiz_effect = "animation:Zoom";
-                else if (s == "Magic Lamp") compiz_effect = "animation:Magic Lamp";
-                else if (s == "Fade") compiz_effect = "animation:Fade";
-                else if (s == "Sidekick") compiz_effect = "animation:Sidekick";
-                dconf_set ("/org/compiz/profiles/unity-7.8/plugins/animation/open-effects", @"['$compiz_effect', 'animation:Fade', 'animation:Fade']");
-                dconf_set ("/org/compiz/profiles/unity-7.8/plugins/animation/close-effects", @"['$compiz_effect', 'animation:Fade', 'animation:Fade']");
-                notify_wayland_reload ();
+                string eff = "animation:Glide 2";
+                if (s == "Zoom") eff = "animation:Zoom";
+                else if (s == "Magic Lamp") eff = "animation:Magic Lamp";
+                else if (s == "Fade") eff = "animation:Fade";
+                else if (s == "Sidekick") eff = "animation:Sidekick";
+                dconf_set ("/org/compiz/profiles/unity-7.8/plugins/animation/open-effects", @"['$eff', 'animation:Fade', 'animation:Fade']");
+                dconf_set ("/org/compiz/profiles/unity-7.8/plugins/animation/close-effects", @"['$eff', 'animation:Fade', 'animation:Fade']");
+                save_all ();
             });
             add_row (p, "Window Animation Style", cb_style);
 
-            var sc_dur = new Gtk.Scale.with_range (Gtk.Orientation.HORIZONTAL, 80, 450, 20);
+            var sc_dur = new Gtk.Scale.with_range (Gtk.Orientation.HORIZONTAL, 80, 400, 20);
             sc_dur.set_size_request (200, -1);
-            sc_dur.set_value (double.parse (tweak_map["animation_duration_ms"] ?? "220"));
+            sc_dur.set_value (double.parse (tweak_map["animation_duration_ms"] ?? "200"));
             sc_dur.value_changed.connect (() => {
                 int ms = (int) sc_dur.get_value ();
                 tweak_map["animation_duration_ms"] = ms.to_string ();
-                dconf_set ("/org/compiz/profiles/unity-7.8/plugins/animation/open-durations", @"[$ms, 150, 150]");
-                dconf_set ("/org/compiz/profiles/unity-7.8/plugins/animation/close-durations", @"[$ms, 150, 150]");
-                notify_wayland_reload ();
+                dconf_set ("/org/compiz/profiles/unity-7.8/plugins/animation/open-durations", @"[$ms, 140, 120]");
+                dconf_set ("/org/compiz/profiles/unity-7.8/plugins/animation/close-durations", @"[$ms, 120, 100]");
+                save_all ();
             });
             add_row (p, "Animation Duration (ms)", sc_dur);
-
-            var sw_snap = new Gtk.Switch ();
-            sw_snap.active = (tweak_map["window_snapping"] != "false");
-            sw_snap.notify["active"].connect (() => {
-                tweak_map["window_snapping"] = sw_snap.active ? "true" : "false";
-                notify_wayland_reload ();
-            });
-            add_row (p, "Edge Window Snapping & Grid (Super+Arrows)", sw_snap);
-
-            var sw_sh = new Gtk.Switch ();
-            sw_sh.active = (tweak_map["window_shadows"] != "false");
-            sw_sh.notify["active"].connect (() => {
-                tweak_map["window_shadows"] = sw_sh.active ? "true" : "false";
-                notify_wayland_reload ();
-            });
-            add_row (p, "Window Drop Shadows", sw_sh);
-
             return p;
         }
 
@@ -540,49 +653,115 @@ namespace UnityTweak {
         }
 
         private Gtk.Widget build_theme_page () {
-            var p = make_page ("Theme & Typography", "Choose GTK themes (Ambiance, Radiance, Yaru), icon packs, cursors, and UI scaling.");
+            var p = make_page ("Theme", "Choose application GTK theme and window decorations (Ambiance is the classic default).");
 
             var cb_gtk = new Gtk.ComboBoxText ();
             string cur_gtk = iface_settings.get_string ("gtk-theme");
-            foreach (var t in scan_dirs ({ "/usr/share/themes", "/opt/unity-7.8/share/themes" }, "gtk-3.0")) {
-                cb_gtk.append (t, t);
+            string home_themes = GLib.Path.build_filename (Environment.get_home_dir (), ".themes");
+            foreach (var t in scan_dirs ({ "/usr/share/themes", "/opt/unity-7.8/share/themes", home_themes }, "gtk-3.0")) {
+                cb_gtk.append (t, t == "Ambiance" ? "Ambiance (Default)" : t);
             }
             cb_gtk.active_id = cur_gtk;
             cb_gtk.changed.connect (() => {
-                if (cb_gtk.active_id != null) iface_settings.set_string ("gtk-theme", cb_gtk.active_id);
+                if (cb_gtk.active_id != null) {
+                    iface_settings.set_string ("gtk-theme", cb_gtk.active_id);
+                    if (wm_settings != null) wm_settings.set_string ("theme", cb_gtk.active_id);
+                }
             });
-            add_row (p, "GTK Application Theme", cb_gtk);
+            add_row (p, "GTK & Window Theme", cb_gtk);
+
+            var btn_amb = new Gtk.Button.with_label ("Restore Classic Ambiance Theme");
+            btn_amb.clicked.connect (() => {
+                iface_settings.set_string ("gtk-theme", "Ambiance");
+                if (wm_settings != null) wm_settings.set_string ("theme", "Ambiance");
+                cb_gtk.active_id = "Ambiance";
+            });
+            p.pack_start (btn_amb, false, false, 6);
+            return p;
+        }
+
+        private Gtk.Widget build_icons_page () {
+            var p = make_page ("Icon Theme", "Select system icon pack (Humanity, Humanity-Dark, Adwaita, etc.).");
 
             var cb_icon = new Gtk.ComboBoxText ();
             string cur_ic = iface_settings.get_string ("icon-theme");
-            foreach (var t in scan_dirs ({ "/usr/share/icons" }, "index.theme")) {
+            string home_icons = GLib.Path.build_filename (Environment.get_home_dir (), ".icons");
+            foreach (var t in scan_dirs ({ "/usr/share/icons", home_icons }, "index.theme")) {
                 cb_icon.append (t, t);
             }
             cb_icon.active_id = cur_ic;
             cb_icon.changed.connect (() => {
                 if (cb_icon.active_id != null) iface_settings.set_string ("icon-theme", cb_icon.active_id);
             });
-            add_row (p, "Icon Theme", cb_icon);
+            add_row (p, "System Icon Theme", cb_icon);
+            return p;
+        }
+
+        private Gtk.Widget build_cursors_page () {
+            var p = make_page ("Cursor Theme", "Choose mouse pointer cursor theme and pointer size.");
+
+            var cb_cur = new Gtk.ComboBoxText ();
+            string cur_theme = iface_settings.get_string ("cursor-theme");
+            string home_icons = GLib.Path.build_filename (Environment.get_home_dir (), ".icons");
+            foreach (var t in scan_dirs ({ "/usr/share/icons", home_icons }, "cursors")) {
+                cb_cur.append (t, t);
+            }
+            cb_cur.active_id = cur_theme;
+            cb_cur.changed.connect (() => {
+                if (cb_cur.active_id != null) {
+                    iface_settings.set_string ("cursor-theme", cb_cur.active_id);
+                }
+            });
+            add_row (p, "Cursor Theme", cb_cur);
+
+            var cb_sz = new Gtk.ComboBoxText ();
+            cb_sz.append ("18", "Small (18 px)");
+            cb_sz.append ("24", "Default (24 px)");
+            cb_sz.append ("32", "Medium (32 px)");
+            cb_sz.append ("48", "Large (48 px)");
+            int cur_sz = iface_settings.get_int ("cursor-size");
+            cb_sz.active_id = cur_sz.to_string ();
+            if (cb_sz.active_id == null) cb_sz.active_id = "24";
+            cb_sz.changed.connect (() => {
+                if (cb_sz.active_id != null) {
+                    iface_settings.set_int ("cursor-size", int.parse (cb_sz.active_id));
+                }
+            });
+            add_row (p, "Cursor Size", cb_sz);
+            return p;
+        }
+
+        private Gtk.Widget build_fonts_page () {
+            var p = make_page ("Fonts", "Adjust interface, document, and monospace fonts and text scaling.");
+
+            var fb_ui = new Gtk.FontButton.with_font (iface_settings.get_string ("font-name"));
+            fb_ui.font_set.connect (() => iface_settings.set_string ("font-name", fb_ui.get_font ()));
+            add_row (p, "Default Interface Font", fb_ui);
+
+            var fb_doc = new Gtk.FontButton.with_font (iface_settings.get_string ("document-font-name"));
+            fb_doc.font_set.connect (() => iface_settings.set_string ("document-font-name", fb_doc.get_font ()));
+            add_row (p, "Document Font", fb_doc);
+
+            var fb_mono = new Gtk.FontButton.with_font (iface_settings.get_string ("monospace-font-name"));
+            fb_mono.font_set.connect (() => iface_settings.set_string ("monospace-font-name", fb_mono.get_font ()));
+            add_row (p, "Monospace Font", fb_mono);
 
             var sc_txt = new Gtk.Scale.with_range (Gtk.Orientation.HORIZONTAL, 0.8, 1.5, 0.05);
             sc_txt.set_size_request (200, -1);
             sc_txt.set_value (iface_settings.get_double ("text-scaling-factor"));
-            sc_txt.value_changed.connect (() => {
-                iface_settings.set_double ("text-scaling-factor", sc_txt.get_value ());
-            });
+            sc_txt.value_changed.connect (() => iface_settings.set_double ("text-scaling-factor", sc_txt.get_value ()));
             add_row (p, "Text Scaling Factor", sc_txt);
-
             return p;
         }
 
-        private Gtk.Widget build_desktop_files_page () {
-            var p = make_page ("Desktop & Unity 7.8.1 System", "Control desktop icons, spacing, and native Unity 7.8.1 applications.");
+        private Gtk.Widget build_desktop_icons_page () {
+            var p = make_page ("Desktop Icons", "Show or hide desktop icons, adjust icon spacing, or refresh the desktop.");
 
             var sw_icons = new Gtk.Switch ();
             sw_icons.active = (tweak_map["show_desktop_icons"] != "false");
             sw_icons.notify["active"].connect (() => {
                 tweak_map["show_desktop_icons"] = sw_icons.active ? "true" : "false";
-                notify_wayland_reload ();
+                save_all ();
             });
             add_row (p, "Show Desktop Icons (Files, Home & Trash)", sw_icons);
 
@@ -591,47 +770,41 @@ namespace UnityTweak {
             sc_sp.set_value (double.parse (tweak_map["desktop_icon_spacing"] ?? "4"));
             sc_sp.value_changed.connect (() => {
                 tweak_map["desktop_icon_spacing"] = ((int) sc_sp.get_value ()).to_string ();
-                notify_wayland_reload ();
+                save_all ();
             });
-            add_row (p, "Desktop Icon Spacing (px)", sc_sp);
+            add_row (p, "Icon Grid Spacing (px)", sc_sp);
 
-            p.pack_start (new Gtk.Separator (Gtk.Orientation.HORIZONTAL), false, false, 6);
-
-            bool wl_hosted = (Environment.get_variable ("UNITY_78_WAYLAND_HOSTED") == "1");
-            string mode_str = wl_hosted ? "Wayland DRM/KMS + Hardware GLAMOR" : "Legacy X11";
-            var st = new Gtk.Label (@"Active Display Stack: $mode_str   •   Unity 7.8.1");
-            st.halign = Gtk.Align.START;
-            p.pack_start (st, false, false, 4);
-
-            var app_grid = new Gtk.Grid ();
-            app_grid.column_spacing = 8;
-            app_grid.row_spacing = 8;
-            app_grid.column_homogeneous = true;
-
-            var b1 = new Gtk.Button.with_label ("System Settings");
-            b1.clicked.connect (() => { try { Process.spawn_command_line_async ("/opt/unity-7.8/bin/unity-control-center"); } catch (Error e) {} });
-            app_grid.attach (b1, 0, 0, 1, 1);
-
-            var b2 = new Gtk.Button.with_label ("Unity Files");
-            b2.clicked.connect (() => { try { Process.spawn_command_line_async ("/opt/unity-7.8/bin/unity-files"); } catch (Error e) {} });
-            app_grid.attach (b2, 1, 0, 1, 1);
-
-            var b3 = new Gtk.Button.with_label ("Unity Notes");
-            b3.clicked.connect (() => { try { Process.spawn_command_line_async ("/opt/unity-7.8/bin/unity-notes"); } catch (Error e) {} });
-            app_grid.attach (b3, 0, 1, 1, 1);
-
-            var b4 = new Gtk.Button.with_label ("Archive Manager");
-            b4.clicked.connect (() => { try { Process.spawn_command_line_async ("/opt/unity-7.8/bin/unity-archiver"); } catch (Error e) {} });
-            app_grid.attach (b4, 1, 1, 1, 1);
-
-            p.pack_start (app_grid, false, false, 6);
-
-            var b5 = new Gtk.Button.with_label ("Restart Unity Desktop Backend");
-            b5.clicked.connect (() => {
+            var btn_r = new Gtk.Button.with_label ("Restart Desktop Backend");
+            btn_r.clicked.connect (() => {
                 try { Process.spawn_command_line_async ("systemctl --user restart unity-78-desktop.service"); } catch (Error e) {}
             });
-            p.pack_start (b5, false, false, 4);
+            p.pack_start (btn_r, false, false, 6);
+            return p;
+        }
 
+        private Gtk.Widget build_scrolling_page () {
+            var p = make_page ("Scrolling & Input", "Control reverse/natural scrolling for mouse and touchpad live.");
+
+            var sw_m = new Gtk.Switch ();
+            if (mouse_settings != null) sw_m.active = mouse_settings.get_boolean ("natural-scroll");
+            sw_m.notify["active"].connect (() => {
+                if (mouse_settings != null) mouse_settings.set_boolean ("natural-scroll", sw_m.active);
+            });
+            add_row (p, "Mouse Reverse Scrolling (Natural Scroll)", sw_m);
+
+            var sw_t = new Gtk.Switch ();
+            if (touchpad_settings != null) sw_t.active = touchpad_settings.get_boolean ("natural-scroll");
+            sw_t.notify["active"].connect (() => {
+                if (touchpad_settings != null) touchpad_settings.set_boolean ("natural-scroll", sw_t.active);
+            });
+            add_row (p, "Touchpad Reverse Scrolling (Natural Scroll)", sw_t);
+
+            var sw_tap = new Gtk.Switch ();
+            if (touchpad_settings != null) sw_tap.active = touchpad_settings.get_boolean ("tap-to-click");
+            sw_tap.notify["active"].connect (() => {
+                if (touchpad_settings != null) touchpad_settings.set_boolean ("tap-to-click", sw_tap.active);
+            });
+            add_row (p, "Touchpad Tap to Click", sw_tap);
             return p;
         }
     }

@@ -1,0 +1,683 @@
+#!/usr/bin/env python3
+"""
+Media Player — Native GTK3 + GStreamer 1.0 Audio & Video Player
+Full Unity Global Menu & HUD support, playlist sidebar, network streams,
+external subtitles, playback speed control, audio track selection, and
+native File Picker integration.
+"""
+
+import os
+import random
+import subprocess
+import sys
+import urllib.parse
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("Gst", "1.0")
+from gi.repository import Gdk, Gio, GLib, Gst, Gtk
+
+Gst.init(None)
+
+MEDIA_EXTS = {
+    ".mp4", ".mkv", ".webm", ".avi", ".mov", ".m4v", ".flv", ".wmv", ".mpg", ".mpeg", ".ts",
+    ".mp3", ".flac", ".ogg", ".opus", ".wav", ".m4a", ".aac", ".wma", ".aiff",
+}
+SUB_EXTS = {".srt", ".vtt", ".ass", ".ssa", ".sub"}
+
+
+def fmt_time(ns):
+    if ns is None or ns < 0:
+        return "00:00"
+    secs = int(ns // Gst.SECOND)
+    h, rem = divmod(secs, 3600)
+    m, s = divmod(rem, 60)
+    if h > 0:
+        return f"{h:d}:{m:02d}:{s:02d}"
+    return f"{m:02d}:{s:02d}"
+
+
+def run_native_file_dialog(args):
+    picker = "/opt/unity-7.8/bin/unity-file-dialog"
+    if os.path.isfile(picker) and os.access(picker, os.X_OK):
+        try:
+            out = subprocess.check_output([picker] + args, text=True)
+            return [ln.strip() for ln in out.splitlines() if ln.strip()]
+        except subprocess.CalledProcessError:
+            return []
+        except Exception:
+            pass
+    return None
+
+
+class MediaPlayerWindow(Gtk.ApplicationWindow):
+    def __init__(self, app, initial_paths):
+        super().__init__(application=app, title="Media Player")
+        self.set_default_size(960, 600)
+        self.set_icon_name("multimedia-video-player")
+
+        self.playlist = []  # list of (title, uri)
+        self.current_idx = -1
+        self.is_playing = False
+        self.is_fullscreen = False
+        self.seeking = False
+        self.playback_rate = 1.0
+        self.repeat_mode = "off"  # off | one | all
+        self.shuffle = False
+        self.subtitles_enabled = True
+        self.duration_ns = 0
+
+        # Build GStreamer playbin + gtksink
+        self.playbin = Gst.ElementFactory.make("playbin", "player")
+        self.gtksink = Gst.ElementFactory.make("gtksink", "vsink")
+        if self.gtksink is not None:
+            self.playbin.set_property("video-sink", self.gtksink)
+            self.video_widget = self.gtksink.get_property("widget")
+        else:
+            self.video_widget = Gtk.DrawingArea()
+
+        self.bus = self.playbin.get_bus()
+        self.bus.add_signal_watch()
+        self.bus.connect("message::eos", self.on_eos)
+        self.bus.connect("message::error", self.on_gst_error)
+        self.bus.connect("message::state-changed", self.on_state_changed)
+        self.bus.connect("message::tag", self.on_tag)
+
+        self.build_ui()
+        GLib.timeout_add(300, self.on_tick)
+
+        if initial_paths:
+            self.add_paths(initial_paths, play_first=True)
+
+        self.connect("destroy", self.on_destroy)
+        self.connect("key-press-event", self.on_key_press)
+
+    def build_ui(self):
+        css = Gtk.CssProvider()
+        css.load_from_data(b"""
+            .mp-stage { background-color: #0e0e10; }
+            .mp-controls { padding: 6px 10px; }
+        """)
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.add(root)
+
+        # Full Global Menu Bar (100% HUD-driven via Alt!)
+        self.menubar = self.build_menubar()
+        root.pack_start(self.menubar, False, False, 0)
+
+        # Center paned: Video Stage + Toggleable Playlist Sidebar
+        self.paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+        root.pack_start(self.paned, True, True, 0)
+
+        stage_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        stage_box.get_style_context().add_class("mp-stage")
+        self.video_widget.set_hexpand(True)
+        self.video_widget.set_vexpand(True)
+        stage_box.pack_start(self.video_widget, True, True, 0)
+        self.paned.pack1(stage_box, True, False)
+
+        # Playlist Sidebar
+        self.playlist_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.playlist_box.set_size_request(240, -1)
+        pl_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        pl_hdr.set_margin_start(8)
+        pl_hdr.set_margin_end(6)
+        pl_hdr.set_margin_top(6)
+        pl_lbl = Gtk.Label()
+        pl_lbl.set_markup("<b>Playlist</b>")
+        pl_lbl.set_halign(Gtk.Align.START)
+        pl_hdr.pack_start(pl_lbl, True, True, 0)
+        btn_pl_add = Gtk.Button.new_from_icon_name("list-add-symbolic", Gtk.IconSize.MENU)
+        btn_pl_add.set_relief(Gtk.ReliefStyle.NONE)
+        btn_pl_add.set_tooltip_text("Add Files to Playlist")
+        btn_pl_add.connect("clicked", lambda *_: self.action_open_files(append=True))
+        pl_hdr.pack_end(btn_pl_add, False, False, 0)
+        btn_pl_clr = Gtk.Button.new_from_icon_name("edit-clear-all-symbolic", Gtk.IconSize.MENU)
+        btn_pl_clr.set_relief(Gtk.ReliefStyle.NONE)
+        btn_pl_clr.set_tooltip_text("Clear Playlist")
+        btn_pl_clr.connect("clicked", lambda *_: self.clear_playlist())
+        pl_hdr.pack_end(btn_pl_clr, False, False, 0)
+        self.playlist_box.pack_start(pl_hdr, False, False, 0)
+
+        self.pl_store = Gtk.ListStore(str, str)  # title, uri
+        self.pl_view = Gtk.TreeView(model=self.pl_store)
+        self.pl_view.set_headers_visible(False)
+        col = Gtk.TreeViewColumn("Track", Gtk.CellRendererText(), text=0)
+        self.pl_view.append_column(col)
+        self.pl_view.connect("row-activated", self.on_playlist_row_activated)
+        sw = Gtk.ScrolledWindow()
+        sw.add(self.pl_view)
+        self.playlist_box.pack_start(sw, True, True, 0)
+        self.paned.pack2(self.playlist_box, False, False)
+
+        # Bottom Transport Controls
+        self.controls_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.controls_box.get_style_context().add_class("mp-controls")
+
+        seek_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.lbl_pos = Gtk.Label(label="00:00")
+        self.seek_adj = Gtk.Adjustment(value=0, lower=0, upper=100, step_increment=1, page_increment=5)
+        self.seek_scale = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=self.seek_adj)
+        self.seek_scale.set_draw_value(False)
+        self.seek_scale.connect("button-press-event", self.on_seek_press)
+        self.seek_scale.connect("button-release-event", self.on_seek_release)
+        self.lbl_dur = Gtk.Label(label="00:00")
+        seek_row.pack_start(self.lbl_pos, False, False, 0)
+        seek_row.pack_start(self.seek_scale, True, True, 0)
+        seek_row.pack_end(self.lbl_dur, False, False, 0)
+        self.controls_box.pack_start(seek_row, False, False, 0)
+
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.btn_prev = self.mk_icon_btn("media-skip-backward-symbolic", "Previous (P)", self.play_prev)
+        self.btn_play = self.mk_icon_btn("media-playback-start-symbolic", "Play / Pause (Space)", self.toggle_play)
+        self.btn_stop = self.mk_icon_btn("media-playback-stop-symbolic", "Stop (S)", self.stop_playback)
+        self.btn_next = self.mk_icon_btn("media-skip-forward-symbolic", "Next (N)", self.play_next)
+
+        btn_row.pack_start(self.btn_prev, False, False, 0)
+        btn_row.pack_start(self.btn_play, False, False, 0)
+        btn_row.pack_start(self.btn_stop, False, False, 0)
+        btn_row.pack_start(self.btn_next, False, False, 0)
+
+        self.lbl_status = Gtk.Label(label="Ready — Open a video, audio file, or network stream")
+        self.lbl_status.set_halign(Gtk.Align.START)
+        self.lbl_status.set_ellipsize(3)  # Pango.EllipsizeMode.END
+        btn_row.pack_start(self.lbl_status, True, True, 8)
+
+        self.speed_combo = Gtk.ComboBoxText()
+        for r in ("0.5", "0.75", "1.0", "1.25", "1.5", "2.0"):
+            self.speed_combo.append(r, f"{r}×")
+        self.speed_combo.set_active_id("1.0")
+        self.speed_combo.set_tooltip_text("Playback Speed")
+        self.speed_combo.connect("changed", self.on_speed_combo)
+        btn_row.pack_end(self.speed_combo, False, False, 0)
+
+        btn_fs = self.mk_icon_btn("view-fullscreen-symbolic", "Fullscreen (F)", self.toggle_fullscreen)
+        btn_pl = self.mk_icon_btn("view-list-symbolic", "Toggle Playlist (Ctrl+L)", self.toggle_playlist)
+        self.vol_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0.0, 1.5, 0.05)
+        self.vol_scale.set_value(1.0)
+        self.vol_scale.set_draw_value(False)
+        self.vol_scale.set_size_request(95, -1)
+        self.vol_scale.set_tooltip_text("Volume")
+        self.vol_scale.connect("value-changed", self.on_vol_changed)
+        self.btn_mute = self.mk_icon_btn("audio-volume-high-symbolic", "Mute (M)", self.toggle_mute)
+
+        btn_row.pack_end(btn_fs, False, False, 0)
+        btn_row.pack_end(btn_pl, False, False, 0)
+        btn_row.pack_end(self.vol_scale, False, False, 0)
+        btn_row.pack_end(self.btn_mute, False, False, 0)
+
+        self.controls_box.pack_start(btn_row, False, False, 0)
+        root.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 0)
+        root.pack_start(self.controls_box, False, False, 0)
+
+    def mk_icon_btn(self, icon, tip, cb):
+        b = Gtk.Button.new_from_icon_name(icon, Gtk.IconSize.BUTTON)
+        b.set_relief(Gtk.ReliefStyle.NONE)
+        b.set_tooltip_text(tip)
+        b.connect("clicked", lambda *_: cb())
+        return b
+
+    def add_mi(self, menu, label, accel, key, mods, cb):
+        mi = Gtk.MenuItem.new_with_mnemonic(label)
+        if accel and key:
+            mi.add_accelerator("activate", accel, key, mods, Gtk.AccelFlags.VISIBLE)
+        mi.connect("activate", lambda *_: cb())
+        menu.append(mi)
+        return mi
+
+    def build_menubar(self):
+        mb = Gtk.MenuBar()
+        ag = Gtk.AccelGroup()
+        self.add_accel_group(ag)
+
+        # Media
+        m_media = Gtk.Menu()
+        mi_media = Gtk.MenuItem.new_with_mnemonic("_Media")
+        mi_media.set_submenu(m_media)
+        self.add_mi(m_media, "_Open File…", ag, Gdk.KEY_o, Gdk.ModifierType.CONTROL_MASK, lambda: self.action_open_files(False))
+        self.add_mi(m_media, "Add _Files to Playlist…", ag, Gdk.KEY_O, Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK, lambda: self.action_open_files(True))
+        self.add_mi(m_media, "Open Fol_der…", None, 0, 0, self.action_open_folder)
+        self.add_mi(m_media, "Open Network _Stream / URL…", ag, Gdk.KEY_u, Gdk.ModifierType.CONTROL_MASK, self.action_open_url)
+        m_media.append(Gtk.SeparatorMenuItem())
+        self.add_mi(m_media, "_Quit", ag, Gdk.KEY_q, Gdk.ModifierType.CONTROL_MASK, self.close)
+        mb.append(mi_media)
+
+        # Playback
+        m_pb = Gtk.Menu()
+        mi_pb = Gtk.MenuItem.new_with_mnemonic("_Playback")
+        mi_pb.set_submenu(m_pb)
+        self.add_mi(m_pb, "_Play / Pause", None, 0, 0, self.toggle_play)
+        self.add_mi(m_pb, "_Stop", None, 0, 0, self.stop_playback)
+        self.add_mi(m_pb, "_Next Track", None, 0, 0, self.play_next)
+        self.add_mi(m_pb, "P_revious Track", None, 0, 0, self.play_prev)
+        m_pb.append(Gtk.SeparatorMenuItem())
+        self.add_mi(m_pb, "Jump _Forward 10s", None, 0, 0, lambda: self.seek_relative(10))
+        self.add_mi(m_pb, "Jump _Backward 10s", None, 0, 0, lambda: self.seek_relative(-10))
+        m_pb.append(Gtk.SeparatorMenuItem())
+        for spd in (0.5, 0.75, 1.0, 1.25, 1.5, 2.0):
+            self.add_mi(m_pb, f"Speed {spd}×", None, 0, 0, lambda s=spd: self.set_speed(s))
+        m_pb.append(Gtk.SeparatorMenuItem())
+        self.add_mi(m_pb, "Repeat: _Off", None, 0, 0, lambda: self.set_repeat("off"))
+        self.add_mi(m_pb, "Repeat: _One", None, 0, 0, lambda: self.set_repeat("one"))
+        self.add_mi(m_pb, "Repeat: _All", None, 0, 0, lambda: self.set_repeat("all"))
+        mi_shuf = Gtk.CheckMenuItem.new_with_mnemonic("Sh_uffle")
+        mi_shuf.connect("toggled", lambda w: setattr(self, "shuffle", w.get_active()))
+        m_pb.append(mi_shuf)
+        mb.append(mi_pb)
+
+        # Audio
+        m_aud = Gtk.Menu()
+        mi_aud = Gtk.MenuItem.new_with_mnemonic("_Audio")
+        mi_aud.set_submenu(m_aud)
+        self.add_mi(m_aud, "Volume _Up", None, 0, 0, lambda: self.adjust_vol(0.1))
+        self.add_mi(m_aud, "Volume _Down", None, 0, 0, lambda: self.adjust_vol(-0.1))
+        self.add_mi(m_aud, "_Mute / Unmute", None, 0, 0, self.toggle_mute)
+        m_aud.append(Gtk.SeparatorMenuItem())
+        self.add_mi(m_aud, "Cycle Audio _Track", None, 0, 0, self.cycle_audio_track)
+        mb.append(mi_aud)
+
+        # Video
+        m_vid = Gtk.Menu()
+        mi_vid = Gtk.MenuItem.new_with_mnemonic("_Video")
+        mi_vid.set_submenu(m_vid)
+        self.add_mi(m_vid, "_Fullscreen", None, 0, 0, self.toggle_fullscreen)
+        self.add_mi(m_vid, "Take _Screenshot", None, 0, 0, self.take_screenshot)
+        mb.append(mi_vid)
+
+        # Subtitles
+        m_sub = Gtk.Menu()
+        mi_sub = Gtk.MenuItem.new_with_mnemonic("_Subtitles")
+        mi_sub.set_submenu(m_sub)
+        self.add_mi(m_sub, "_Load Subtitle File…", None, 0, 0, self.action_load_subtitle)
+        self.add_mi(m_sub, "_Toggle Subtitles", None, 0, 0, self.toggle_subtitles)
+        mb.append(mi_sub)
+
+        # View
+        m_view = Gtk.Menu()
+        mi_view = Gtk.MenuItem.new_with_mnemonic("V_iew")
+        mi_view.set_submenu(m_view)
+        self.add_mi(m_view, "Toggle _Playlist", ag, Gdk.KEY_l, Gdk.ModifierType.CONTROL_MASK, self.toggle_playlist)
+        self.add_mi(m_view, "Media _Information", ag, Gdk.KEY_i, Gdk.ModifierType.CONTROL_MASK, self.show_media_info)
+        mb.append(mi_view)
+
+        # Help
+        m_help = Gtk.Menu()
+        mi_help = Gtk.MenuItem.new_with_mnemonic("_Help")
+        mi_help.set_submenu(m_help)
+        self.add_mi(m_help, "_About Media Player", None, 0, 0, self.show_about)
+        mb.append(mi_help)
+
+        return mb
+
+    def to_uri(self, path_or_uri):
+        if "://" in path_or_uri:
+            return path_or_uri
+        return GLib.filename_to_uri(os.path.abspath(path_or_uri), None)
+
+    def add_paths(self, paths, play_first=False):
+        start_len = len(self.playlist)
+        for p in paths:
+            if os.path.isdir(p):
+                for root, _, files in os.walk(p):
+                    for fn in sorted(files):
+                        if os.path.splitext(fn)[1].lower() in MEDIA_EXTS:
+                            full = os.path.join(root, fn)
+                            self.playlist.append((fn, self.to_uri(full)))
+                            self.pl_store.append([fn, self.to_uri(full)])
+            else:
+                uri = self.to_uri(p)
+                name = os.path.basename(urllib.parse.unquote(urllib.parse.urlparse(uri).path)) or uri
+                self.playlist.append((name, uri))
+                self.pl_store.append([name, uri])
+        if play_first and len(self.playlist) > start_len:
+            self.play_index(start_len)
+
+    def clear_playlist(self):
+        self.stop_playback()
+        self.playlist.clear()
+        self.pl_store.clear()
+        self.current_idx = -1
+        self.lbl_status.set_text("Playlist cleared")
+
+    def play_index(self, idx):
+        if idx < 0 or idx >= len(self.playlist):
+            return
+        self.current_idx = idx
+        title, uri = self.playlist[idx]
+        self.playbin.set_state(Gst.State.READY)
+        self.playbin.set_property("uri", uri)
+        self.playbin.set_property("suburi", None)
+        # Auto-detect sidecar .srt/.vtt subtitle
+        if uri.startswith("file://"):
+            fpath = GLib.filename_from_uri(uri)[0]
+            stem = os.path.splitext(fpath)[0]
+            for ext in (".srt", ".vtt", ".ass"):
+                if os.path.isfile(stem + ext):
+                    self.playbin.set_property("suburi", GLib.filename_to_uri(stem + ext, None))
+                    break
+        self.playbin.set_state(Gst.State.PLAYING)
+        self.is_playing = True
+        self.set_title(f"{title} — Media Player")
+        self.lbl_status.set_text(title)
+        self.update_play_icon()
+        self.pl_view.get_selection().select_path(Gtk.TreePath.new_from_indices([idx]))
+
+    def toggle_play(self):
+        if self.current_idx < 0:
+            if self.playlist:
+                self.play_index(0)
+            else:
+                self.action_open_files(False)
+            return
+        if self.is_playing:
+            self.playbin.set_state(Gst.State.PAUSED)
+            self.is_playing = False
+        else:
+            self.playbin.set_state(Gst.State.PLAYING)
+            self.is_playing = True
+        self.update_play_icon()
+
+    def stop_playback(self):
+        self.playbin.set_state(Gst.State.READY)
+        self.is_playing = False
+        self.seek_adj.set_value(0)
+        self.lbl_pos.set_text("00:00")
+        self.update_play_icon()
+
+    def play_next(self):
+        if not self.playlist:
+            return
+        if self.shuffle and len(self.playlist) > 1:
+            nxt = random.choice([i for i in range(len(self.playlist)) if i != self.current_idx])
+        else:
+            nxt = self.current_idx + 1
+            if nxt >= len(self.playlist):
+                if self.repeat_mode == "all":
+                    nxt = 0
+                else:
+                    self.stop_playback()
+                    return
+        self.play_index(nxt)
+
+    def play_prev(self):
+        if not self.playlist:
+            return
+        prv = self.current_idx - 1
+        if prv < 0:
+            prv = len(self.playlist) - 1 if self.repeat_mode == "all" else 0
+        self.play_index(prv)
+
+    def update_play_icon(self):
+        icon = "media-playback-pause-symbolic" if self.is_playing else "media-playback-start-symbolic"
+        self.btn_play.set_image(Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.BUTTON))
+
+    def on_tick(self):
+        if self.is_playing and not self.seeking:
+            ok_p, pos = self.playbin.query_position(Gst.Format.TIME)
+            ok_d, dur = self.playbin.query_duration(Gst.Format.TIME)
+            if ok_d and dur > 0:
+                self.duration_ns = dur
+                self.lbl_dur.set_text(fmt_time(dur))
+                if ok_p and pos >= 0:
+                    self.lbl_pos.set_text(fmt_time(pos))
+                    self.seek_adj.set_value((pos / dur) * 100.0)
+        return True
+
+    def on_seek_press(self, *_):
+        self.seeking = True
+        return False
+
+    def on_seek_release(self, *_):
+        self.seeking = False
+        if self.duration_ns > 0:
+            target = int((self.seek_adj.get_value() / 100.0) * self.duration_ns)
+            self.seek_to_ns(target)
+        return False
+
+    def seek_to_ns(self, ns):
+        ns = max(0, min(ns, self.duration_ns if self.duration_ns > 0 else ns))
+        self.playbin.seek(
+            self.playback_rate,
+            Gst.Format.TIME,
+            Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT,
+            Gst.SeekType.SET, ns,
+            Gst.SeekType.NONE, 0,
+        )
+
+    def seek_relative(self, delta_sec):
+        ok, pos = self.playbin.query_position(Gst.Format.TIME)
+        if ok:
+            self.seek_to_ns(pos + int(delta_sec * Gst.SECOND))
+
+    def set_speed(self, rate):
+        self.playback_rate = rate
+        self.speed_combo.set_active_id(str(rate))
+        ok, pos = self.playbin.query_position(Gst.Format.TIME)
+        if ok:
+            self.seek_to_ns(pos)
+        self.lbl_status.set_text(f"Playback speed: {rate}×")
+
+    def on_speed_combo(self, cb):
+        val = cb.get_active_id()
+        if val:
+            r = float(val)
+            if abs(r - self.playback_rate) > 0.01:
+                self.set_speed(r)
+
+    def set_repeat(self, mode):
+        self.repeat_mode = mode
+        self.lbl_status.set_text(f"Repeat mode: {mode.title()}")
+
+    def on_vol_changed(self, sc):
+        v = sc.get_value()
+        self.playbin.set_property("volume", v)
+        self.playbin.set_property("mute", v <= 0.001)
+
+    def adjust_vol(self, delta):
+        v = max(0.0, min(1.5, self.vol_scale.get_value() + delta))
+        self.vol_scale.set_value(v)
+
+    def toggle_mute(self):
+        m = not self.playbin.get_property("mute")
+        self.playbin.set_property("mute", m)
+        ic = "audio-volume-muted-symbolic" if m else "audio-volume-high-symbolic"
+        self.btn_mute.set_image(Gtk.Image.new_from_icon_name(ic, Gtk.IconSize.BUTTON))
+
+    def cycle_audio_track(self):
+        n = self.playbin.get_property("n-audio")
+        if n <= 1:
+            self.lbl_status.set_text("Only 1 audio track available")
+            return
+        cur = self.playbin.get_property("current-audio")
+        nxt = (cur + 1) % n
+        self.playbin.set_property("current-audio", nxt)
+        self.lbl_status.set_text(f"Switched to Audio Track {nxt + 1} of {n}")
+
+    def toggle_subtitles(self):
+        self.subtitles_enabled = not self.subtitles_enabled
+        flags = self.playbin.get_property("flags")
+        if self.subtitles_enabled:
+            flags |= 0x00000004  # GST_PLAY_FLAG_TEXT
+        else:
+            flags &= ~0x00000004
+        self.playbin.set_property("flags", flags)
+        self.lbl_status.set_text(f"Subtitles: {'On' if self.subtitles_enabled else 'Off'}")
+
+    def toggle_playlist(self):
+        self.playlist_box.set_visible(not self.playlist_box.get_visible())
+
+    def toggle_fullscreen(self):
+        if self.is_fullscreen:
+            self.unfullscreen()
+            self.menubar.show()
+            self.controls_box.show()
+            self.is_fullscreen = False
+        else:
+            self.fullscreen()
+            self.playlist_box.hide()
+            self.menubar.hide()
+            self.is_fullscreen = True
+
+    def take_screenshot(self):
+        win = self.video_widget.get_window()
+        if not win:
+            return
+        alloc = self.video_widget.get_allocation()
+        pb = Gdk.pixbuf_get_from_window(win, 0, 0, alloc.width, alloc.height)
+        if pb:
+            out_dir = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_PICTURES) or os.path.expanduser("~")
+            out_file = os.path.join(out_dir, f"MediaScreenshot_{int(GLib.get_real_time() // 1000000)}.png")
+            pb.savev(out_file, "png", [], [])
+            self.lbl_status.set_text(f"Screenshot saved: {os.path.basename(out_file)}")
+
+    def action_open_files(self, append=False):
+        res = run_native_file_dialog(["--open", "--multiple", "--title", "Open Media Files"])
+        if res is None:
+            dlg = Gtk.FileChooserDialog(title="Open Media Files", parent=self, action=Gtk.FileChooserAction.OPEN)
+            dlg.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_Open", Gtk.ResponseType.ACCEPT)
+            dlg.set_select_multiple(True)
+            res = dlg.get_filenames() if dlg.run() == Gtk.ResponseType.ACCEPT else []
+            dlg.destroy()
+        if res:
+            if not append:
+                self.clear_playlist()
+            self.add_paths(res, play_first=not append or self.current_idx < 0)
+
+    def action_open_folder(self):
+        res = run_native_file_dialog(["--folder", "--title", "Open Media Folder"])
+        if res is None:
+            dlg = Gtk.FileChooserDialog(title="Open Media Folder", parent=self, action=Gtk.FileChooserAction.SELECT_FOLDER)
+            dlg.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_Open", Gtk.ResponseType.ACCEPT)
+            res = [dlg.get_filename()] if dlg.run() == Gtk.ResponseType.ACCEPT else []
+            dlg.destroy()
+        if res:
+            self.clear_playlist()
+            self.add_paths(res, play_first=True)
+
+    def action_open_url(self):
+        dlg = Gtk.Dialog(title="Open Network Stream", transient_for=self, modal=True)
+        dlg.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_Play", Gtk.ResponseType.ACCEPT)
+        dlg.set_default_size(440, -1)
+        box = dlg.get_content_area()
+        box.set_border_width(12)
+        box.set_spacing(8)
+        box.pack_start(Gtk.Label(label="Enter HTTP, HLS (.m3u8), or RTSP media URL:", xalign=0), False, False, 0)
+        ent = Gtk.Entry()
+        ent.set_placeholder_text("https://example.com/stream.m3u8")
+        ent.connect("activate", lambda *_: dlg.response(Gtk.ResponseType.ACCEPT))
+        box.pack_start(ent, False, False, 0)
+        dlg.show_all()
+        if dlg.run() == Gtk.ResponseType.ACCEPT:
+            url = ent.get_text().strip()
+            if url:
+                self.add_paths([url], play_first=True)
+        dlg.destroy()
+
+    def action_load_subtitle(self):
+        res = run_native_file_dialog(["--open", "--title", "Load Subtitle File"])
+        if res:
+            self.playbin.set_property("suburi", self.to_uri(res[0]))
+            self.lbl_status.set_text(f"Loaded subtitle: {os.path.basename(res[0])}")
+
+    def show_media_info(self):
+        uri = self.playlist[self.current_idx][1] if 0 <= self.current_idx < len(self.playlist) else "None"
+        info = (
+            f"URI: {uri}\n"
+            f"Duration: {fmt_time(self.duration_ns)}\n"
+            f"Audio Tracks: {self.playbin.get_property('n-audio')}\n"
+            f"Video Tracks: {self.playbin.get_property('n-video')}\n"
+            f"Subtitle Tracks: {self.playbin.get_property('n-text')}"
+        )
+        dlg = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.INFO,
+                                buttons=Gtk.ButtonsType.OK, text="Media Information")
+        dlg.format_secondary_text(info)
+        dlg.run()
+        dlg.destroy()
+
+    def show_about(self):
+        dlg = Gtk.AboutDialog(transient_for=self)
+        dlg.set_program_name("Media Player")
+        dlg.set_version("7.8.1")
+        dlg.set_comments("Native GTK3 + GStreamer 1.0 audio, video, and stream player")
+        dlg.set_logo_icon_name("multimedia-video-player")
+        dlg.run()
+        dlg.destroy()
+
+    def on_playlist_row_activated(self, tree, path, col):
+        self.play_index(path.get_indices()[0])
+
+    def on_eos(self, *_):
+        if self.repeat_mode == "one":
+            self.seek_to_ns(0)
+        else:
+            self.play_next()
+
+    def on_gst_error(self, bus, msg):
+        err, _ = msg.parse_error()
+        self.lbl_status.set_text(f"Playback error: {err.message}")
+        self.stop_playback()
+
+    def on_state_changed(self, bus, msg):
+        if msg.src == self.playbin:
+            _, new_st, _ = msg.parse_state_changed()
+            self.is_playing = (new_st == Gst.State.PLAYING)
+            self.update_play_icon()
+
+    def on_tag(self, bus, msg):
+        tags = msg.parse_tag()
+        ok, t = tags.get_string("title")
+        if ok and t:
+            ok_a, a = tags.get_string("artist")
+            label = f"{a} — {t}" if (ok_a and a) else t
+            self.set_title(f"{label} — Media Player")
+            self.lbl_status.set_text(label)
+
+    def on_key_press(self, win, ev):
+        if ev.keyval == Gdk.KEY_space:
+            self.toggle_play(); return True
+        if ev.keyval in (Gdk.KEY_f, Gdk.KEY_F):
+            self.toggle_fullscreen(); return True
+        if ev.keyval == Gdk.KEY_Escape and self.is_fullscreen:
+            self.toggle_fullscreen(); return True
+        if ev.keyval in (Gdk.KEY_m, Gdk.KEY_M):
+            self.toggle_mute(); return True
+        if ev.keyval == Gdk.KEY_Right:
+            self.seek_relative(10); return True
+        if ev.keyval == Gdk.KEY_Left:
+            self.seek_relative(-10); return True
+        if ev.keyval == Gdk.KEY_Up:
+            self.adjust_vol(0.1); return True
+        if ev.keyval == Gdk.KEY_Down:
+            self.adjust_vol(-0.1); return True
+        if ev.keyval in (Gdk.KEY_n, Gdk.KEY_N):
+            self.play_next(); return True
+        if ev.keyval in (Gdk.KEY_p, Gdk.KEY_P):
+            self.play_prev(); return True
+        if ev.keyval in (Gdk.KEY_v, Gdk.KEY_V):
+            self.toggle_subtitles(); return True
+        return False
+
+    def on_destroy(self, *_):
+        self.playbin.set_state(Gst.State.NULL)
+
+
+class MediaApp(Gtk.Application):
+    def __init__(self, paths):
+        super().__init__(application_id="org.desktop.MediaPlayer", flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.paths = paths
+
+    def do_activate(self):
+        w = MediaPlayerWindow(self, self.paths)
+        w.show_all()
+        w.playlist_box.hide()
+
+
+if __name__ == "__main__":
+    app = MediaApp(sys.argv[1:])
+    sys.exit(app.run([sys.argv[0]]))

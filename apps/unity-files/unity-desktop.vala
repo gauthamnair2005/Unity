@@ -668,7 +668,7 @@ namespace UnityDesktop {
             var menu = new Gtk.Menu ();
             add_mi (menu, "_Open", () => open_uri (uri, is_df));
             if (fpath != null) {
-                add_mi (menu, "Open with Unity _Notes", () => {
+                add_mi (menu, "Open with _Text Editor", () => {
                     spawn_cmd ({ "/opt/unity-7.8/bin/unity-notes", fpath });
                 });
                 if (is_arch) {
@@ -739,7 +739,7 @@ namespace UnityDesktop {
             add_mi (menu, "Change Desktop _Background…", () => {
                 spawn_cmd ({ "/opt/unity-7.8/bin/unity-control-center", "appearance" });
             });
-            add_mi (menu, "Unity _Tweak Tool…", () => {
+            add_mi (menu, "_Tweak Tool…", () => {
                 spawn_cmd ({ "/opt/unity-7.8/bin/unity-tweak-tool" });
             });
             add_mi (menu, "_System Settings…", () => {

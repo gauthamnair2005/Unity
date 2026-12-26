@@ -170,7 +170,7 @@ namespace UnityNotes {
         private bool mono_font = true;
 
         public NotesWindow (Gtk.Application app, string[] initial_files) {
-            Object (application: app, title: "Unity Notes");
+            Object (application: app, title: "Text Editor");
             set_default_size (880, 600);
             set_icon_name ("accessories-text-editor");
 
@@ -319,12 +319,12 @@ namespace UnityNotes {
             var m_help = new Gtk.Menu ();
             var mi_help = new Gtk.MenuItem.with_mnemonic ("_Help");
             mi_help.set_submenu (m_help);
-            add_mi (m_help, "_About Unity Notes", null, 0, 0, () => {
+            add_mi (m_help, "_About Text Editor", null, 0, 0, () => {
                 var dlg = new Gtk.AboutDialog ();
                 dlg.transient_for = this;
-                dlg.program_name = "Unity Notes";
+                dlg.program_name = "Text Editor";
                 dlg.version = "7.8.1";
-                dlg.comments = "Fast native GTK3 text and code editor for Unity 7.8.1";
+                dlg.comments = "Fast native GTK3 text and code editor";
                 dlg.logo_icon_name = "accessories-text-editor";
                 dlg.run ();
                 dlg.destroy ();
@@ -440,10 +440,10 @@ namespace UnityNotes {
         private void update_window_and_status () {
             var t = current_tab ();
             if (t == null) {
-                title = "Unity Notes";
+                title = "Text Editor";
                 return;
             }
-            title = @"$(t.display_title ()) — Unity Notes";
+            title = @"$(t.display_title ()) — Text Editor";
             string path_txt = (t.file != null) ? (t.file.get_path () ?? t.file.get_uri ()) : "Unsaved Buffer";
             status_left.label = @"$path_txt  •  UTF-8";
 
@@ -526,15 +526,32 @@ namespace UnityNotes {
             status_left.label = @"Replaced $count occurrence(s)";
         }
 
+        private string[] run_native_picker (string[] extra_args) {
+            string[] argv = { "/opt/unity-7.8/bin/unity-file-dialog" };
+            foreach (var a in extra_args) argv += a;
+            string so = "";
+            string se = "";
+            int st = 1;
+            try {
+                Process.spawn_sync (Environment.get_home_dir (), argv, Environ.get (),
+                    SpawnFlags.SEARCH_PATH, null, out so, out se, out st);
+            } catch (Error e) { return {}; }
+            if (st != 0) return {};
+            string[] out_paths = {};
+            foreach (var ln in so.split ("\n")) {
+                string t = ln.strip ();
+                if (t.length > 0) out_paths += t;
+            }
+            return out_paths;
+        }
+
         private void action_open () {
-            var dlg = new Gtk.FileChooserDialog ("Open File", this, Gtk.FileChooserAction.OPEN,
-                "_Cancel", Gtk.ResponseType.CANCEL, "_Open", Gtk.ResponseType.ACCEPT);
-            dlg.select_multiple = true;
-            if (dlg.run () == Gtk.ResponseType.ACCEPT) {
-                var files = dlg.get_files ();
+            string[] picked = run_native_picker ({ "--open", "--multiple", "--title", "Open File" });
+            if (picked.length > 0) {
                 var cur = current_tab ();
                 bool first = true;
-                foreach (var f in files) {
+                foreach (var p in picked) {
+                    var f = File.new_for_path (p);
                     if (first && cur != null && cur.file == null && !cur.dirty && cur.get_text ().length == 0) {
                         cur.load_from_file (f);
                     } else {
@@ -543,7 +560,6 @@ namespace UnityNotes {
                     first = false;
                 }
             }
-            dlg.destroy ();
         }
 
         private bool action_save (bool save_as) {
@@ -551,15 +567,11 @@ namespace UnityNotes {
             if (t == null) return true;
             File? target = save_as ? null : t.file;
             if (target == null) {
-                var dlg = new Gtk.FileChooserDialog ("Save File", this, Gtk.FileChooserAction.SAVE,
-                    "_Cancel", Gtk.ResponseType.CANCEL, "_Save", Gtk.ResponseType.ACCEPT);
-                dlg.do_overwrite_confirmation = true;
-                if (t.file != null) dlg.set_current_name (t.file.get_basename () ?? "Untitled.txt");
-                else dlg.set_current_name ("Untitled.txt");
-                if (dlg.run () == Gtk.ResponseType.ACCEPT) {
-                    target = dlg.get_file ();
-                }
-                dlg.destroy ();
+                string cur_name = (t.file != null) ? (t.file.get_basename () ?? "Untitled.txt") : "Untitled.txt";
+                string cur_dir = (t.file != null && t.file.get_parent () != null && t.file.get_parent ().get_path () != null)
+                    ? t.file.get_parent ().get_path () : Environment.get_home_dir ();
+                string[] picked = run_native_picker ({ "--save", "--title", "Save File", "--dir", cur_dir, "--filename", cur_name });
+                if (picked.length > 0) target = File.new_for_path (picked[0]);
             }
             if (target == null) return false;
             try {

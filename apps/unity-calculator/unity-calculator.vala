@@ -214,7 +214,7 @@ namespace UnityCalc {
         private bool deg_mode = true;
 
         public CalcWindow (Gtk.Application app, string? start_mode = null) {
-            Object (application: app, title: "Unity Calculator");
+            Object (application: app, title: "Calculator");
             set_default_size (420, 560);
             set_icon_name ("accessories-calculator");
 
@@ -290,13 +290,13 @@ namespace UnityCalc {
             var m_help = new Gtk.Menu ();
             var mi_help = new Gtk.MenuItem.with_mnemonic ("_Help");
             mi_help.set_submenu (m_help);
-            var mi_ab = new Gtk.MenuItem.with_mnemonic ("_About Unity Calculator");
+            var mi_ab = new Gtk.MenuItem.with_mnemonic ("_About Calculator");
             mi_ab.activate.connect (() => {
                 var dlg = new Gtk.AboutDialog ();
                 dlg.transient_for = this;
-                dlg.program_name = "Unity Calculator";
+                dlg.program_name = "Calculator";
                 dlg.version = "7.8.0";
-                dlg.comments = "Native GTK3 Basic, Scientific & Programmer Calculator for Unity 7.8";
+                dlg.comments = "Basic, Scientific & Programmer Calculator";
                 dlg.logo_icon_name = "accessories-calculator";
                 dlg.run ();
                 dlg.destroy ();

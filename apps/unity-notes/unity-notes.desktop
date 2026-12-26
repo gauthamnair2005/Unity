@@ -1,12 +1,12 @@
 [Desktop Entry]
-Name=Unity Notes
+Name=Text Editor
 GenericName=Text Editor
-Comment=Fast native GTK3 text and code editor for Unity 7.8.1
+Comment=Fast native GTK3 text and code editor
 Exec=/opt/unity-7.8/bin/unity-notes %F
 Icon=accessories-text-editor
 Terminal=false
 Type=Application
 Categories=Utility;TextEditor;GTK;
-MimeType=text/plain;text/x-csrc;text/x-python;text/markdown;application/json;application/xml;
+MimeType=text/plain;text/x-csrc;text/x-python;text/markdown;application/json;application/xml;text/x-shellscript;text/csv;text/css;
 Keywords=text;editor;notepad;gedit;notes;code;
 StartupNotify=true

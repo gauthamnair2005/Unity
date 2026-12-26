@@ -66,7 +66,7 @@ namespace UnityClock {
         private string config_path;
 
         public ClockWindow (Gtk.Application app, string? initial_tab = null) {
-            Object (application: app, title: "Unity Clock");
+            Object (application: app, title: "Clock");
             set_default_size (640, 480);
             set_icon_name ("preferences-system-time");
 
@@ -74,7 +74,7 @@ namespace UnityClock {
             DirUtils.create_with_parents (cfg_dir, 0755);
             config_path = GLib.Path.build_filename (cfg_dir, "clocks.json");
 
-            Notify.init ("Unity Clock");
+            Notify.init ("Clock");
             load_config ();
             build_ui ();
 
@@ -161,13 +161,13 @@ namespace UnityClock {
             var m_help = new Gtk.Menu ();
             var mi_help = new Gtk.MenuItem.with_mnemonic ("_Help");
             mi_help.set_submenu (m_help);
-            var mi_about = new Gtk.MenuItem.with_mnemonic ("_About Unity Clock");
+            var mi_about = new Gtk.MenuItem.with_mnemonic ("_About Clock");
             mi_about.activate.connect (() => {
                 var dlg = new Gtk.AboutDialog ();
                 dlg.transient_for = this;
-                dlg.program_name = "Unity Clock";
+                dlg.program_name = "Clock";
                 dlg.version = "7.8.0";
-                dlg.comments = "Native GTK3 World Clocks, Alarms, Stopwatch & Timer for Unity 7.8";
+                dlg.comments = "World Clocks, Alarms, Stopwatch & Timer";
                 dlg.logo_icon_name = "preferences-system-time";
                 dlg.run ();
                 dlg.destroy ();
@@ -447,7 +447,7 @@ namespace UnityClock {
                 var a = alarms[i];
                 if (a.enabled && a.hour == now.get_hour () && a.minute == now.get_minute () && a.last_fired_minute != key) {
                     a.last_fired_minute = key;
-                    fire_alert ("Unity Clock Alarm", @"$(a.label) — %02d:%02d".printf (a.hour, a.minute));
+                    fire_alert ("Clock Alarm", @"$(a.label) — %02d:%02d".printf (a.hour, a.minute));
                 }
             }
         }
@@ -625,7 +625,7 @@ namespace UnityClock {
                 tm_remain_ms = 0;
                 tm_running = false;
                 tm_start_btn.label = "Start";
-                fire_alert ("Unity Clock Timer", "Time is up!");
+                fire_alert ("Timer Finished", "Time is up!");
             }
             tm_ring.queue_draw ();
         }

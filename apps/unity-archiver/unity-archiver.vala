@@ -28,7 +28,7 @@ namespace UnityArchiver {
         private Gtk.Label status_label;
 
         public ArchiverWindow (Gtk.Application app, string? archive_path = null) {
-            Object (application: app, title: "Unity Archive Manager");
+            Object (application: app, title: "Archive Manager");
             set_default_size (780, 520);
             set_icon_name ("file-roller");
 
@@ -77,9 +77,9 @@ namespace UnityArchiver {
             add_mi (m_help, "_About Archive Manager", null, 0, 0, () => {
                 var dlg = new Gtk.AboutDialog ();
                 dlg.transient_for = this;
-                dlg.program_name = "Unity Archive Manager";
+                dlg.program_name = "Archive Manager";
                 dlg.version = "7.8.1";
-                dlg.comments = "Native GTK3 Archive Manager for Unity 7.8.1 (zip, tar, gz, bz2, xz, zst, 7z)";
+                dlg.comments = "Native GTK3 Archive Manager (zip, tar, gz, bz2, xz, zst, 7z)";
                 dlg.logo_icon_name = "file-roller";
                 dlg.run ();
                 dlg.destroy ();
@@ -177,7 +177,7 @@ namespace UnityArchiver {
 
         public void open_archive (string path) {
             current_archive = path;
-            title = @"$(GLib.Path.get_basename (path)) — Unity Archive Manager";
+            title = @"$(GLib.Path.get_basename (path)) — Archive Manager";
             store.clear ();
 
             string low = path.down ();
@@ -257,20 +257,22 @@ namespace UnityArchiver {
             return "%.2f GB".printf (b / (1024.0 * 1024.0 * 1024.0));
         }
 
-        private void action_open_dialog () {
-            var dlg = new Gtk.FileChooserDialog ("Open Archive", this, Gtk.FileChooserAction.OPEN,
-                "_Cancel", Gtk.ResponseType.CANCEL, "_Open", Gtk.ResponseType.ACCEPT);
-            var ff = new Gtk.FileFilter ();
-            ff.set_filter_name ("Archives (*.zip, *.tar*, *.7z, *.rar)");
-            ff.add_pattern ("*.zip"); ff.add_pattern ("*.tar"); ff.add_pattern ("*.tar.gz");
-            ff.add_pattern ("*.tgz"); ff.add_pattern ("*.tar.bz2"); ff.add_pattern ("*.tar.xz");
-            ff.add_pattern ("*.tar.zst"); ff.add_pattern ("*.7z"); ff.add_pattern ("*.rar");
-            dlg.add_filter (ff);
-            if (dlg.run () == Gtk.ResponseType.ACCEPT) {
-                string? p = dlg.get_filename ();
-                if (p != null) open_archive (p);
+        private string[] run_native_picker (string[] extra_args) {
+            string[] argv = { "/opt/unity-7.8/bin/unity-file-dialog" };
+            foreach (var a in extra_args) argv += a;
+            string so, se;
+            if (!run_sync (argv, null, out so, out se)) return {};
+            string[] res = {};
+            foreach (var ln in so.split ("\n")) {
+                string t = ln.strip ();
+                if (t.length > 0) res += t;
             }
-            dlg.destroy ();
+            return res;
+        }
+
+        private void action_open_dialog () {
+            string[] picked = run_native_picker ({ "--open", "--title", "Open Archive" });
+            if (picked.length > 0) open_archive (picked[0]);
         }
 
         public bool extract_to (string archive_path, string dest_dir) {
@@ -315,14 +317,8 @@ namespace UnityArchiver {
 
         private void action_extract_dialog () {
             if (current_archive == null) return;
-            var dlg = new Gtk.FileChooserDialog ("Extract Archive To", this, Gtk.FileChooserAction.SELECT_FOLDER,
-                "_Cancel", Gtk.ResponseType.CANCEL, "_Extract", Gtk.ResponseType.ACCEPT);
-            dlg.set_current_folder (GLib.Path.get_dirname (current_archive));
-            if (dlg.run () == Gtk.ResponseType.ACCEPT) {
-                string? dir = dlg.get_filename ();
-                if (dir != null) extract_to (current_archive, dir);
-            }
-            dlg.destroy ();
+            string[] picked = run_native_picker ({ "--folder", "--title", "Extract Archive To", "--dir", GLib.Path.get_dirname (current_archive) });
+            if (picked.length > 0) extract_to (current_archive, picked[0]);
         }
 
         public void action_create_new (string[] initial_sources) {
@@ -376,7 +372,7 @@ namespace UnityArchiver {
                         compress_paths (out_path, initial_sources);
                     } else {
                         current_archive = out_path;
-                        title = @"$(GLib.Path.get_basename (out_path)) — Unity Archive Manager";
+                        title = @"$(GLib.Path.get_basename (out_path)) — Archive Manager";
                         status_label.label = @"Ready: click 'Add Files' or 'Add Folder' to populate $name";
                     }
                 }
@@ -421,16 +417,10 @@ namespace UnityArchiver {
                 action_create_new ({});
                 if (current_archive == null) return;
             }
-            var dlg = new Gtk.FileChooserDialog (folders ? "Add Folder" : "Add Files", this,
-                folders ? Gtk.FileChooserAction.SELECT_FOLDER : Gtk.FileChooserAction.OPEN,
-                "_Cancel", Gtk.ResponseType.CANCEL, "_Add", Gtk.ResponseType.ACCEPT);
-            dlg.select_multiple = !folders;
-            if (dlg.run () == Gtk.ResponseType.ACCEPT) {
-                string[] paths = {};
-                foreach (var fn in dlg.get_filenames ()) paths += fn;
-                compress_paths (current_archive, paths);
-            }
-            dlg.destroy ();
+            string[] picked = folders
+                ? run_native_picker ({ "--folder", "--title", "Add Folder to Archive" })
+                : run_native_picker ({ "--open", "--multiple", "--title", "Add Files to Archive" });
+            if (picked.length > 0) compress_paths (current_archive, picked);
         }
 
         private void action_test () {

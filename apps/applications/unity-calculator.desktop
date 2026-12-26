@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
 Name=Calculator
-GenericName=Unity Calculator
-Comment=Basic, scientific, and programmer calculator for Unity 7.8
+GenericName=Calculator
+Comment=Basic, scientific, and programmer calculator
 Exec=/opt/unity-7.8/bin/unity-calculator
 Icon=accessories-calculator
 Terminal=false

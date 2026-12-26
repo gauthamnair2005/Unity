@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
 Name=Files
-GenericName=Unity File Manager
-Comment=Access and organize files in Unity 7.8
+GenericName=File Manager
+Comment=Access and organize files and cloud drives
 Exec=/opt/unity-7.8/bin/unity-files %U
 Icon=system-file-manager
 Terminal=false

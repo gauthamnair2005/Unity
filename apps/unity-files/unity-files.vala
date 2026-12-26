@@ -37,6 +37,9 @@ namespace UnityFiles {
         private Gtk.IconView icon_view;
         private Gtk.TreeView list_view;
         private Gtk.PlacesSidebar places;
+        private Gtk.ListBox cloud_drives_list;
+        private FileMonitor? accounts_monitor = null;
+        private string accounts_cfg_path;
 
         private Gtk.Box pathbar_box;
         private Gtk.Entry location_entry;
@@ -105,16 +108,18 @@ namespace UnityFiles {
             search_bar.connect_entry (search_entry);
             root_vbox.pack_start (search_bar, false, false, 0);
 
-            /* Paned: Places Sidebar + Content View */
+            /* Paned: Places + Cloud/Account Drives Sidebar + Content View */
             var paned = new Gtk.Paned (Gtk.Orientation.HORIZONTAL);
-            paned.position = 200;
+            paned.position = 215;
             root_vbox.pack_start (paned, true, true, 0);
+
+            var sidebar_box = new Gtk.Box (Gtk.Orientation.VERTICAL, 0);
 
             places = new Gtk.PlacesSidebar ();
             places.open_flags = Gtk.PlacesOpenFlags.NORMAL | Gtk.PlacesOpenFlags.NEW_WINDOW;
             places.show_desktop = true;
             places.show_trash = true;
-            places.show_other_locations = false;
+            places.show_other_locations = true;
             places.open_location.connect ((location, flags) => {
                 if ((flags & Gtk.PlacesOpenFlags.NEW_WINDOW) != 0) {
                     var win = new FileManagerWindow (application, location);
@@ -123,7 +128,43 @@ namespace UnityFiles {
                     navigate_to (location, true);
                 }
             });
-            paned.pack1 (places, false, false);
+            sidebar_box.pack_start (places, true, true, 0);
+
+            /* Online Accounts & Cloud Drives (synced live with System Settings -> Online Accounts) */
+            sidebar_box.pack_start (new Gtk.Separator (Gtk.Orientation.HORIZONTAL), false, false, 0);
+            var cloud_hdr = new Gtk.Box (Gtk.Orientation.HORIZONTAL, 4);
+            cloud_hdr.margin_start = 8;
+            cloud_hdr.margin_end = 6;
+            cloud_hdr.margin_top = 6;
+            cloud_hdr.margin_bottom = 2;
+            var clbl = new Gtk.Label (null);
+            clbl.set_markup ("<span size='small' weight='bold'>Cloud &amp; Account Drives</span>");
+            clbl.halign = Gtk.Align.START;
+            cloud_hdr.pack_start (clbl, true, true, 0);
+            var btn_add_acc = new Gtk.Button.from_icon_name ("list-add-symbolic", Gtk.IconSize.MENU);
+            btn_add_acc.relief = Gtk.ReliefStyle.NONE;
+            btn_add_acc.tooltip_text = "Manage Online Accounts & Cloud Drives";
+            btn_add_acc.clicked.connect (() => spawn_app ({ "/opt/unity-7.8/bin/unity-control-center", "online-accounts" }));
+            cloud_hdr.pack_end (btn_add_acc, false, false, 0);
+            sidebar_box.pack_start (cloud_hdr, false, false, 0);
+
+            cloud_drives_list = new Gtk.ListBox ();
+            cloud_drives_list.selection_mode = Gtk.SelectionMode.SINGLE;
+            cloud_drives_list.row_activated.connect ((row) => {
+                string? uri = row.get_data<string> ("drive-uri");
+                if (uri != null && uri.length > 0) open_remote_drive (uri);
+            });
+            var sw_cloud = new Gtk.ScrolledWindow (null, null);
+            sw_cloud.set_policy (Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC);
+            sw_cloud.set_size_request (-1, 110);
+            sw_cloud.add (cloud_drives_list);
+            sidebar_box.pack_start (sw_cloud, false, false, 0);
+
+            accounts_cfg_path = GLib.Path.build_filename (Environment.get_user_config_dir (), "unity-7.8", "online-accounts.ini");
+            reload_cloud_drives ();
+            setup_accounts_monitor ();
+
+            paned.pack1 (sidebar_box, false, false);
 
             /* Model */
             store = new Gtk.ListStore (
@@ -264,6 +305,12 @@ namespace UnityFiles {
                 action_new_document ();
             });
             m_file.append (new Gtk.SeparatorMenuItem ());
+            add_menu_item (m_file, "Connect to _Server…", accel, Gdk.Key.k, Gdk.ModifierType.CONTROL_MASK, () => {
+                action_connect_server ();
+            });
+            add_menu_item (m_file, "_Online Accounts…", null, 0, 0, () => {
+                spawn_app ({ "/opt/unity-7.8/bin/unity-control-center", "online-accounts" });
+            });
             add_menu_item (m_file, "Open in _Terminal", null, 0, 0, () => {
                 open_in_terminal (current_dir);
             });
@@ -337,7 +384,7 @@ namespace UnityFiles {
             var m_help = new Gtk.Menu ();
             var mi_help = new Gtk.MenuItem.with_mnemonic ("_Help");
             mi_help.set_submenu (m_help);
-            add_menu_item (m_help, "_About Unity Files", null, 0, 0, () => show_about ());
+            add_menu_item (m_help, "_About Files", null, 0, 0, () => show_about ());
             mb.append (mi_help);
 
             return mb;
@@ -494,7 +541,7 @@ namespace UnityFiles {
             var basename = dir.get_basename () ?? dir.get_uri ();
             if (dir.get_uri () == "trash:///") basename = "Trash";
             else if (dir.get_path () == Environment.get_home_dir ()) basename = "Home";
-            title = @"$basename — Unity Files";
+            title = @"$basename — Files";
         }
 
         private void update_nav_buttons () {
@@ -689,6 +736,117 @@ namespace UnityFiles {
             return res;
         }
 
+        private void setup_accounts_monitor () {
+            string dir = GLib.Path.get_dirname (accounts_cfg_path);
+            DirUtils.create_with_parents (dir, 0755);
+            try {
+                accounts_monitor = File.new_for_path (dir).monitor_directory (FileMonitorFlags.NONE, null);
+                accounts_monitor.changed.connect ((f, other, ev) => {
+                    if (f.get_path () == accounts_cfg_path) reload_cloud_drives ();
+                });
+            } catch (Error e) {}
+        }
+
+        private void reload_cloud_drives () {
+            foreach (var w in cloud_drives_list.get_children ()) cloud_drives_list.remove (w);
+            if (!FileUtils.test (accounts_cfg_path, FileTest.IS_REGULAR)) {
+                var hint = new Gtk.Label ("No accounts connected");
+                hint.get_style_context ().add_class ("dim-label");
+                hint.margin = 6;
+                hint.halign = Gtk.Align.START;
+                var r = new Gtk.ListBoxRow ();
+                r.selectable = false;
+                r.activatable = false;
+                r.add (hint);
+                cloud_drives_list.add (r);
+                cloud_drives_list.show_all ();
+                return;
+            }
+            var kf = new KeyFile ();
+            try {
+                kf.load_from_file (accounts_cfg_path, KeyFileFlags.NONE);
+                int added = 0;
+                foreach (var grp in kf.get_groups ()) {
+                    bool en = true;
+                    try { en = kf.get_boolean (grp, "FilesEnabled"); } catch (Error e) {}
+                    if (!en) continue;
+                    string name = grp;
+                    string uri = "";
+                    try { name = kf.get_string (grp, "Name"); } catch (Error e) {}
+                    try { uri = kf.get_string (grp, "Uri"); } catch (Error e) {}
+                    if (uri.length == 0) continue;
+
+                    var row = new Gtk.ListBoxRow ();
+                    row.set_data<string> ("drive-uri", uri);
+                    var hb = new Gtk.Box (Gtk.Orientation.HORIZONTAL, 6);
+                    hb.margin_start = 8;
+                    hb.margin_end = 6;
+                    hb.margin_top = 4;
+                    hb.margin_bottom = 4;
+                    hb.pack_start (new Gtk.Image.from_icon_name ("folder-remote", Gtk.IconSize.MENU), false, false, 0);
+                    var lbl = new Gtk.Label (name);
+                    lbl.halign = Gtk.Align.START;
+                    lbl.ellipsize = Pango.EllipsizeMode.END;
+                    hb.pack_start (lbl, true, true, 0);
+                    row.add (hb);
+                    cloud_drives_list.add (row);
+                    added++;
+                }
+                if (added == 0) {
+                    var hint = new Gtk.Label ("Click + to add Cloud Drive");
+                    hint.get_style_context ().add_class ("dim-label");
+                    hint.margin = 6;
+                    var r = new Gtk.ListBoxRow ();
+                    r.selectable = false;
+                    r.add (hint);
+                    cloud_drives_list.add (r);
+                }
+            } catch (Error e) {}
+            cloud_drives_list.show_all ();
+        }
+
+        private void open_remote_drive (string uri) {
+            status_label.label = @"Connecting to $uri…";
+            var f = File.new_for_uri (uri);
+            if (!f.query_exists ()) {
+                var mo = new Gtk.MountOperation (this);
+                f.mount_enclosing_volume.begin (MountMountFlags.NONE, mo, null, (obj, res) => {
+                    try {
+                        f.mount_enclosing_volume.end (res);
+                        navigate_to (f, true);
+                    } catch (Error e) {
+                        if (e is IOError.ALREADY_MOUNTED) {
+                            navigate_to (f, true);
+                        } else {
+                            show_error ("Unable to Mount Account Drive", e.message);
+                        }
+                    }
+                });
+            } else {
+                navigate_to (f, true);
+            }
+        }
+
+        private void action_connect_server () {
+            string? uri = prompt_text ("Connect to Server",
+                "Server URI (davs://, sftp://, smb://, onedrive://, google-drive://, ftp://):",
+                "davs://");
+            if (uri != null && uri.strip ().length > 0) {
+                open_remote_drive (uri.strip ());
+            }
+        }
+
+        private bool is_media_file (File f) {
+            string name = (f.get_basename () ?? "").down ();
+            return name.has_suffix (".mp4") || name.has_suffix (".mkv") ||
+                   name.has_suffix (".webm") || name.has_suffix (".avi") ||
+                   name.has_suffix (".mov") || name.has_suffix (".m4v") ||
+                   name.has_suffix (".mp3") || name.has_suffix (".flac") ||
+                   name.has_suffix (".ogg") || name.has_suffix (".wav") ||
+                   name.has_suffix (".m4a") || name.has_suffix (".opus") ||
+                   name.has_suffix (".aac");
+        }
+
         private bool is_archive_file (File f) {
             string name = (f.get_basename () ?? "").down ();
             return name.has_suffix (".zip") || name.has_suffix (".tar") ||
@@ -710,6 +868,10 @@ namespace UnityFiles {
             string? p = f.get_path ();
             if (p != null && is_archive_file (f)) {
                 spawn_app ({ "/opt/unity-7.8/bin/unity-archiver", p });
+                return;
+            }
+            if (p != null && is_media_file (f)) {
+                spawn_app ({ "/opt/unity-7.8/bin/unity-media-player", p });
                 return;
             }
             try {
@@ -821,9 +983,14 @@ namespace UnityFiles {
                         });
                         add_menu_item (menu, "Open in _Terminal", null, 0, 0, () => open_in_terminal (sel[0]));
                     } else if (sel[0].get_path () != null) {
-                        add_menu_item (menu, "Open with Unity _Notes", null, 0, 0, () => {
+                        add_menu_item (menu, "Open with _Text Editor", null, 0, 0, () => {
                             spawn_app ({ "/opt/unity-7.8/bin/unity-notes", sel[0].get_path () });
                         });
+                        if (is_media_file (sel[0])) {
+                            add_menu_item (menu, "Play in _Media Player", null, 0, 0, () => {
+                                spawn_app ({ "/opt/unity-7.8/bin/unity-media-player", sel[0].get_path () });
+                            });
+                        }
                     }
                     if (sel[0].get_path () != null && is_archive_file (sel[0])) {
                         add_menu_item (menu, "_Extract Here", null, 0, 0, () => {
@@ -1198,9 +1365,9 @@ namespace UnityFiles {
         private void show_about () {
             var dlg = new Gtk.AboutDialog ();
             dlg.transient_for = this;
-            dlg.program_name = "Unity Files";
-            dlg.version = "7.8.0";
-            dlg.comments = "Native GTK3/GIO File Manager & Desktop Backend for Unity 7.8 (X11 + Wayland/Mir ready)";
+            dlg.program_name = "Files";
+            dlg.version = "7.8.1";
+            dlg.comments = "Native GTK3/GIO File Manager & Desktop Backend with Cloud Drives";
             dlg.logo_icon_name = "system-file-manager";
             dlg.run ();
             dlg.destroy ();

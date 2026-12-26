@@ -95,7 +95,7 @@ rsync -a --delete "$ROOT/unity-control-center/" "$BUILD_DIR/src/unity-control-ce
       --disable-static \
       --disable-update-mimedb \
       --with-cheese=no \
-      --disable-onlineaccounts \
+      --enable-onlineaccounts \
       --disable-bluetooth
   make -j"$JOBS"
   make install DESTDIR="$DESTDIR"
@@ -200,6 +200,10 @@ valac -X -w --pkg gtk+-3.0 --pkg gio-2.0 --pkg gio-unix-2.0 --pkg gdk-3.0 \
   -o "$STAGE/bin/unity-files" \
   "$ROOT/apps/unity-files/unity-files.vala"
 
+valac -X -w --pkg gtk+-3.0 --pkg gio-2.0 --pkg gdk-3.0 \
+  -o "$STAGE/bin/unity-file-dialog" \
+  "$ROOT/apps/unity-files/unity-file-dialog.vala"
+
 valac -X -w --pkg gtk+-3.0 --pkg gio-2.0 --pkg gio-unix-2.0 --pkg gdk-3.0 --pkg cairo --pkg gtk-layer-shell-0 \
   -o "$STAGE/libexec/unity-desktop" \
   "$ROOT/apps/unity-files/unity-desktop.vala"
@@ -211,6 +215,8 @@ valac -X -w --pkg gtk+-3.0 --pkg gio-2.0 --pkg gdk-3.0 \
 valac -X -w --pkg gtk+-3.0 --pkg gio-2.0 --pkg gdk-3.0 \
   -o "$STAGE/bin/unity-archiver" \
   "$ROOT/apps/unity-archiver/unity-archiver.vala"
+
+install -m 755 "$ROOT/apps/unity-media-player/unity-media-player" "$STAGE/bin/unity-media-player"
 
 valac -X -w --pkg gtk+-3.0 --pkg gio-2.0 --pkg gdk-3.0 --pkg cairo --pkg json-glib-1.0 --pkg libnotify --pkg libcanberra --pkg libcanberra-gtk \
   -X -lcanberra-gtk3 -X -lm \
@@ -241,6 +247,7 @@ install -m 755 "$ROOT/wayland/unity-7.8-wayland-session" "$STAGE/bin/unity-7.8-w
 install -m 644 "$ROOT/apps/applications"/unity-*.desktop "$STAGE/share/applications/"
 install -m 644 "$ROOT/apps/unity-notes/unity-notes.desktop" "$STAGE/share/applications/"
 install -m 644 "$ROOT/apps/unity-archiver/unity-archiver.desktop" "$STAGE/share/applications/"
+install -m 644 "$ROOT/apps/unity-media-player/unity-media-player.desktop" "$STAGE/share/applications/"
 install -d "$STAGE/etc/xdg/autostart"
 install -m 644 "$ROOT/session/autostart/nemo-unity-autostart.desktop" "$STAGE/etc/xdg/autostart/nemo-unity-autostart.desktop"
 
