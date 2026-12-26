@@ -11,6 +11,24 @@ export COMPIZ_PLUGIN_DIR="${PREFIX}/lib/compiz"
 export COMPIZ_METADATA_PATH="${PREFIX}/share/compiz"
 
 # Ensure isolated 'unity-7.8' Compiz GSettings profile (never touching host 'unity' or 'unity-legacy')
+# Self-heal stale user compizconfig cache if a previous fallback wrote backend=ini for unity-7.8
+python3 - <<'PYEOF' 2>/dev/null || true
+import configparser, os
+cfg_path = os.path.expanduser("~/.config/compiz-1/compizconfig/config")
+os.makedirs(os.path.dirname(cfg_path), exist_ok=True)
+cp = configparser.ConfigParser()
+if os.path.exists(cfg_path):
+    cp.read(cfg_path)
+cp["general_unity-7.8"] = {
+    "backend": "gsettings",
+    "profile": "unity-7.8",
+    "integration": "true",
+    "plugin_list_autosort": "true",
+}
+with open(cfg_path, "w") as f:
+    cp.write(f)
+PYEOF
+
 dconf write /org/compiz/current-profile "'unity-7.8'" 2>/dev/null || true
 
 ACTIVE=$(dconf read /org/compiz/profiles/unity-7.8/plugins/core/active-plugins 2>/dev/null || true)
