@@ -17,11 +17,51 @@ if [ -d "$STAGE_DIR$PREFIX" ]; then
   rsync -a --delete "$STAGE_DIR$PREFIX/" "$PREFIX/"
 fi
 
-install -d "$PREFIX/bin" "$PREFIX/libexec" "$PREFIX/etc/compizconfig"
+install -d "$PREFIX/bin" "$PREFIX/libexec" "$PREFIX/etc/compizconfig" "$PREFIX/lib/compiz" "$PREFIX/share/compiz"
 install -m 755 "$ROOT/session/unity-7.8-session" "$PREFIX/bin/unity-7.8-session"
 install -m 755 "$ROOT/session/unity-7.8-compiz-launcher" "$PREFIX/libexec/unity-7.8-compiz-launcher"
 install -m 644 "$ROOT/session/unity-7.8.conf" "$PREFIX/etc/compizconfig/config"
 install -m 644 "$ROOT/session/unity-7.8.ini" "$PREFIX/etc/compizconfig/unity-7.8.ini"
+
+# Populate isolated Compiz plugin & metadata dirs inside /opt/unity-7.8
+# (keeps Unity 7.8's own libunityshell.so, libunitymtgrabhandles.so, and their XMLs!)
+if [ ! -f "$PREFIX/share/compiz/unityshell.xml" ]; then
+  intltool-merge -x -u --no-translations "$ROOT/unity/plugins/unityshell/unityshell.xml.in" "$PREFIX/share/compiz/unityshell.xml" 2>/dev/null \
+    || sed -E 's|<_([a-zA-Z0-9_-]+)>|<\1>|g; s|</_([a-zA-Z0-9_-]+)>|</\1>|g' "$ROOT/unity/plugins/unityshell/unityshell.xml.in" > "$PREFIX/share/compiz/unityshell.xml"
+fi
+if [ ! -f "$PREFIX/share/compiz/unitymtgrabhandles.xml" ]; then
+  intltool-merge -x -u --no-translations "$ROOT/unity/plugins/unity-mt-grab-handles/unitymtgrabhandles.xml.in" "$PREFIX/share/compiz/unitymtgrabhandles.xml" 2>/dev/null \
+    || sed -E 's|<_([a-zA-Z0-9_-]+)>|<\1>|g; s|</_([a-zA-Z0-9_-]+)>|</\1>|g' "$ROOT/unity/plugins/unity-mt-grab-handles/unitymtgrabhandles.xml.in" > "$PREFIX/share/compiz/unitymtgrabhandles.xml"
+fi
+for p in /usr/lib/x86_64-linux-gnu/compiz/*.so; do
+  [ -e "$p" ] || continue
+  base="$(basename "$p")"
+  case "$base" in
+    libunityshell.so|libunitymtgrabhandles.so) continue ;;
+  esac
+  ln -sf "$p" "$PREFIX/lib/compiz/$base"
+done
+for m in /usr/share/compiz/*; do
+  [ -e "$m" ] || continue
+  base="$(basename "$m")"
+  case "$base" in
+    unityshell.xml|unitymtgrabhandles.xml|unitymtgrabhandles) continue ;;
+  esac
+  ln -sf "$m" "$PREFIX/share/compiz/$base"
+done
+
+# Register isolated CompizConfig profile where libcompizconfig reads it (/etc/compizconfig/)
+# Never touches host unity.conf/unity.ini or Bleeding Edge unity-legacy.conf/unity-legacy.ini!
+install -d /etc/compizconfig
+install -m 644 "$ROOT/session/unity-7.8.conf" /etc/compizconfig/unity-7.8.conf
+install -m 644 "$ROOT/session/unity-7.8.ini" /etc/compizconfig/unity-7.8.ini
+install -m 644 "$ROOT/session/unity-7.8.ini" /etc/compizconfig/unity-7.8-lowgfx.ini
+
+# Compile GSettings schemas & refresh icon cache inside /opt/unity-7.8
+if [ -d "$PREFIX/share/glib-2.0/schemas" ]; then
+  glib-compile-schemas "$PREFIX/share/glib-2.0/schemas" || true
+fi
+gtk-update-icon-cache -f -t "$PREFIX/share/icons/hicolor" 2>/dev/null || true
 
 if id "$TARGET_USER" >/dev/null 2>&1; then
   chown -R "$TARGET_USER:$TARGET_USER" "$PREFIX"

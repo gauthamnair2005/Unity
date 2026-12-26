@@ -50,6 +50,34 @@ else
   make -C "$BUILD_DIR/unity" install DESTDIR="$DESTDIR"
 fi
 
+# Ensure isolated Compiz plugin & metadata dirs have Unity 7.8's own unityshell/mtgrabhandles
+# plus symlinks to base Compiz plugins/XMLs (never using host libunityshell.so!)
+mkdir -p "$STAGE/lib/compiz" "$STAGE/share/compiz"
+if [ ! -f "$STAGE/share/compiz/unityshell.xml" ]; then
+  intltool-merge -x -u --no-translations "$ROOT/unity/plugins/unityshell/unityshell.xml.in" "$STAGE/share/compiz/unityshell.xml" 2>/dev/null \
+    || sed -E 's|<_([a-zA-Z0-9_-]+)>|<\1>|g; s|</_([a-zA-Z0-9_-]+)>|</\1>|g' "$ROOT/unity/plugins/unityshell/unityshell.xml.in" > "$STAGE/share/compiz/unityshell.xml"
+fi
+if [ ! -f "$STAGE/share/compiz/unitymtgrabhandles.xml" ]; then
+  intltool-merge -x -u --no-translations "$ROOT/unity/plugins/unity-mt-grab-handles/unitymtgrabhandles.xml.in" "$STAGE/share/compiz/unitymtgrabhandles.xml" 2>/dev/null \
+    || sed -E 's|<_([a-zA-Z0-9_-]+)>|<\1>|g; s|</_([a-zA-Z0-9_-]+)>|</\1>|g' "$ROOT/unity/plugins/unity-mt-grab-handles/unitymtgrabhandles.xml.in" > "$STAGE/share/compiz/unitymtgrabhandles.xml"
+fi
+for p in /usr/lib/x86_64-linux-gnu/compiz/*.so; do
+  [ -e "$p" ] || continue
+  base="$(basename "$p")"
+  case "$base" in
+    libunityshell.so|libunitymtgrabhandles.so) continue ;;
+  esac
+  ln -sf "$p" "$STAGE/lib/compiz/$base"
+done
+for m in /usr/share/compiz/*; do
+  [ -e "$m" ] || continue
+  base="$(basename "$m")"
+  case "$base" in
+    unityshell.xml|unitymtgrabhandles.xml|unitymtgrabhandles) continue ;;
+  esac
+  ln -sf "$m" "$STAGE/share/compiz/$base"
+done
+
 echo "=== [2/5] Building Own Unity 7.8 Control Center (out-of-tree copy) ==="
 mkdir -p "$BUILD_DIR/src/unity-control-center"
 rsync -a --delete "$ROOT/unity-control-center/" "$BUILD_DIR/src/unity-control-center/"

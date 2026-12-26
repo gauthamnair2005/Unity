@@ -8,8 +8,8 @@ Wants=unity-78-indicator-application.service unity-78-indicator-bluetooth.servic
 Environment=PATH=/opt/unity-7.8/bin:/usr/local/bin:/usr/bin:/bin
 Environment=LD_LIBRARY_PATH=/opt/unity-7.8/lib
 Environment=XDG_DATA_DIRS=/opt/unity-7.8/share:/usr/share/ubuntu:/usr/local/share:/usr/share
-ExecStartPre=-/usr/bin/pkill -x appmenu-registrar
-ExecStartPre=-/usr/bin/pkill -x unity-panel-service
+ExecStartPre=-/usr/bin/pkill -f '/appmenu-registrar$'
+ExecStartPre=-/usr/bin/pkill -f '/unity-panel-service$'
 ExecStart=/opt/unity-7.8/lib/unity/unity-panel-service
 Restart=on-failure
 RestartSec=1
