@@ -17,11 +17,12 @@ if [ -d "$STAGE_DIR$PREFIX" ]; then
   rsync -a --delete "$STAGE_DIR$PREFIX/" "$PREFIX/"
 fi
 
-install -d "$PREFIX/bin" "$PREFIX/libexec" "$PREFIX/etc/compizconfig" "$PREFIX/lib/compiz" "$PREFIX/share/compiz"
+install -d "$PREFIX/bin" "$PREFIX/libexec" "$PREFIX/etc/compizconfig" "$PREFIX/etc/xdg/autostart" "$PREFIX/lib/compiz" "$PREFIX/share/compiz"
 install -m 755 "$ROOT/session/unity-7.8-session" "$PREFIX/bin/unity-7.8-session"
 install -m 755 "$ROOT/session/unity-7.8-compiz-launcher" "$PREFIX/libexec/unity-7.8-compiz-launcher"
 install -m 644 "$ROOT/session/unity-7.8.conf" "$PREFIX/etc/compizconfig/config"
 install -m 644 "$ROOT/session/unity-7.8.ini" "$PREFIX/etc/compizconfig/unity-7.8.ini"
+install -m 644 "$ROOT/session/autostart/nemo-unity-autostart.desktop" "$PREFIX/etc/xdg/autostart/nemo-unity-autostart.desktop"
 
 # Populate isolated Compiz plugin & metadata dirs inside /opt/unity-7.8
 # (keeps Unity 7.8's own libunityshell.so, libunitymtgrabhandles.so, and their XMLs!)

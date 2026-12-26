@@ -1,0 +1,29 @@
+[Desktop Entry]
+Type=Application
+Name=Files
+GenericName=Unity File Manager
+Comment=Access and organize files in Unity 7.8
+Exec=/opt/unity-7.8/bin/unity-files %U
+Icon=system-file-manager
+Terminal=false
+Categories=System;FileTools;FileManager;
+MimeType=inode/directory;
+StartupNotify=true
+StartupWMClass=unity-files
+Actions=Home;Downloads;Documents;Trash;
+
+[Desktop Action Home]
+Name=Open Home
+Exec=/opt/unity-7.8/bin/unity-files
+
+[Desktop Action Downloads]
+Name=Open Downloads
+Exec=/opt/unity-7.8/bin/unity-files --downloads
+
+[Desktop Action Documents]
+Name=Open Documents
+Exec=/opt/unity-7.8/bin/unity-files --documents
+
+[Desktop Action Trash]
+Name=Open Trash
+Exec=/opt/unity-7.8/bin/unity-files --trash

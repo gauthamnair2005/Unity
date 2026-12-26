@@ -1,0 +1,24 @@
+[Desktop Entry]
+Type=Application
+Name=Calculator
+GenericName=Unity Calculator
+Comment=Basic, scientific, and programmer calculator for Unity 7.8
+Exec=/opt/unity-7.8/bin/unity-calculator
+Icon=accessories-calculator
+Terminal=false
+Categories=Utility;Calculator;GTK;
+StartupNotify=true
+StartupWMClass=unity-calculator
+Actions=Basic;Scientific;Programmer;
+
+[Desktop Action Basic]
+Name=Basic Mode
+Exec=/opt/unity-7.8/bin/unity-calculator --mode basic
+
+[Desktop Action Scientific]
+Name=Scientific Mode
+Exec=/opt/unity-7.8/bin/unity-calculator --mode scientific
+
+[Desktop Action Programmer]
+Name=Programmer Mode
+Exec=/opt/unity-7.8/bin/unity-calculator --mode programmer

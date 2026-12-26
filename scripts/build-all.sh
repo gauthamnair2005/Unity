@@ -190,9 +190,32 @@ install -m 755 "$ROOT/scopes/unity-78-dash-cleaner" "$STAGE/libexec/unity-78-das
 install -m 755 "$ROOT/scopes/unity-78-bghash-sync" "$STAGE/libexec/unity-78-bghash-sync"
 install -m 755 "$ROOT/scopes/unity-78-dash-clean" "$STAGE/bin/unity-78-dash-clean"
 
-echo "=== [5/5] Installing Scope Definitions, Provider Icons & Desktop Files ==="
+echo "=== [5/6] Installing Scope Definitions, Provider Icons & Desktop Files ==="
 rsync -a "$ROOT/scopes/scope-definitions/" "$STAGE/share/unity/scopes/"
 install -m 644 "$ROOT/scopes/icons"/provider-*.svg "$STAGE/share/unity/icons/"
 install -m 644 "$ROOT/scopes/applications/unity-dash-music.desktop" "$STAGE/share/applications/unity-dash-music.desktop"
+
+echo "=== [6/6] Building Native Unity 7.8 Apps (Files, Desktop Backend, Clock, Calculator) ==="
+valac -X -w --pkg gtk+-3.0 --pkg gio-2.0 --pkg gio-unix-2.0 --pkg gdk-3.0 \
+  -o "$STAGE/bin/unity-files" \
+  "$ROOT/apps/unity-files/unity-files.vala"
+
+valac -X -w --pkg gtk+-3.0 --pkg gio-2.0 --pkg gio-unix-2.0 --pkg gdk-3.0 --pkg cairo --pkg gtk-layer-shell-0 \
+  -o "$STAGE/libexec/unity-desktop" \
+  "$ROOT/apps/unity-files/unity-desktop.vala"
+
+valac -X -w --pkg gtk+-3.0 --pkg gio-2.0 --pkg gdk-3.0 --pkg cairo --pkg json-glib-1.0 --pkg libnotify --pkg libcanberra --pkg libcanberra-gtk \
+  -X -lcanberra-gtk3 -X -lm \
+  -o "$STAGE/bin/unity-clock" \
+  "$ROOT/apps/unity-clock/unity-clock.vala"
+
+valac -X -w --pkg gtk+-3.0 --pkg gio-2.0 --pkg gdk-3.0 \
+  -X -lm \
+  -o "$STAGE/bin/unity-calculator" \
+  "$ROOT/apps/unity-calculator/unity-calculator.vala"
+
+install -m 644 "$ROOT/apps/applications"/unity-*.desktop "$STAGE/share/applications/"
+install -d "$STAGE/etc/xdg/autostart"
+install -m 644 "$ROOT/session/autostart/nemo-unity-autostart.desktop" "$STAGE/etc/xdg/autostart/nemo-unity-autostart.desktop"
 
 echo "ALL_UNITY_78_BUILT_OK -> $STAGE"

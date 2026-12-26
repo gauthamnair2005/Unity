@@ -1,0 +1,28 @@
+[Desktop Entry]
+Type=Application
+Name=Clock
+GenericName=Unity World Clock & Alarms
+Comment=World clocks, alarms, stopwatch, and timer for Unity 7.8
+Exec=/opt/unity-7.8/bin/unity-clock
+Icon=preferences-system-time
+Terminal=false
+Categories=Utility;Clock;GTK;
+StartupNotify=true
+StartupWMClass=unity-clock
+Actions=World;Alarm;Stopwatch;Timer;
+
+[Desktop Action World]
+Name=World Clocks
+Exec=/opt/unity-7.8/bin/unity-clock --tab world
+
+[Desktop Action Alarm]
+Name=Alarms
+Exec=/opt/unity-7.8/bin/unity-clock --tab alarm
+
+[Desktop Action Stopwatch]
+Name=Stopwatch
+Exec=/opt/unity-7.8/bin/unity-clock --tab stopwatch
+
+[Desktop Action Timer]
+Name=Timer
+Exec=/opt/unity-7.8/bin/unity-clock --tab timer
