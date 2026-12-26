@@ -1,0 +1,15 @@
+[Unit]
+Description=Unity 7.8 Clipboard Manager, Emoji Picker & Media/Fn-Lock Hotkey Applet
+PartOf=graphical-session.target
+After=unity-78-indicator-application.service unity-78-panel-service.service
+StartLimitIntervalSec=0
+
+[Service]
+Environment=PATH=/opt/unity-7.8/bin:/usr/local/bin:/usr/bin:/bin
+Environment=XDG_DATA_DIRS=/opt/unity-7.8/share:/usr/share/ubuntu:/usr/local/share:/usr/share
+ExecStart=/usr/bin/python3 /opt/unity-7.8/libexec/unity-78-clipboard-emoji
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=unity-78-session.target

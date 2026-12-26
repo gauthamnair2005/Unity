@@ -247,6 +247,8 @@ valac -X -w --pkg gtk+-3.0 --pkg gio-2.0 --pkg gdk-3.0 --pkg json-glib-1.0 \
 
 install -m 755 "$ROOT/apps/unity-gestures/unity-78-gestures" "$STAGE/libexec/unity-78-gestures"
 install -m 755 "$ROOT/session/unity-78-session-manager" "$STAGE/libexec/unity-78-session-manager"
+install -m 755 "$ROOT/session/unity-78-media-keys" "$STAGE/libexec/unity-78-media-keys"
+install -m 755 "$ROOT/apps/unity-clipboard-emoji/unity-clipboard-emoji" "$STAGE/libexec/unity-78-clipboard-emoji"
 
 echo "=== [7/7] Building Native Rust Wayland Compositor (unity-compositor, Smithay 0.7) ==="
 (

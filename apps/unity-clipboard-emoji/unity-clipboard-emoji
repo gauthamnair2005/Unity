@@ -1,0 +1,1084 @@
+#!/usr/bin/env python3
+"""
+Unity 7.8 Native Clipboard Manager, Emoji Picker & Global Hotkey / Fn-Lock Applet
+- Top panel indicator (AppIndicator3) with quick access to recent clips,
+  Clipboard Manager (Super+V), Emoji Picker (Super+.), and Fn-Lock mode.
+- Floating Ambiance-styled Clipboard History popup (Super+V) with search,
+  pinning, delete, clear, and auto-paste into the previously active window.
+- Floating Ambiance-styled Emoji Picker popup (Super+. or Super+;) with
+  300+ categorized searchable emojis, Recently Used bar, and auto-paste.
+- Fn-Lock-aware top-row function & media key handler:
+    * F2 / XF86MonBrightnessDown  -> Brightness Down
+    * F3 / XF86MonBrightnessUp    -> Brightness Up
+    * F4 / XF86Display            -> Display Settings
+    * F6 / XF86AudioMute          -> Audio Mute
+    * F7 / XF86AudioLowerVolume   -> Volume Down
+    * F8 / XF86AudioRaiseVolume   -> Volume Up
+    * F9 / XF86AudioPrev          -> Previous Track
+    * F10 / XF86AudioPlay         -> Play / Pause
+    * F11 / XF86AudioNext         -> Next Track
+    * F12 / XF86AudioMicMute      -> Mic Mute
+    * Super+Escape / Fn-Lock menu -> Toggle Function Lock (Media <-> F1-F12)
+  Never intercepts modified F-keys (Alt+F4, Ctrl+Alt+F*, Shift+F*, Super+F*).
+"""
+
+import ctypes
+import glob
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("AppIndicator3", "0.1")
+from gi.repository import AppIndicator3, Gdk, Gio, GLib, Gtk, Pango
+
+DATA_DIR = os.path.join(GLib.get_user_data_dir(), "unity-7.8")
+CONFIG_DIR = os.path.join(GLib.get_user_config_dir(), "unity-7.8")
+HIST_PATH = os.path.join(DATA_DIR, "clipboard-history.json")
+EMOJI_RECENT_PATH = os.path.join(DATA_DIR, "emoji-recent.json")
+FNLOCK_PATH = os.path.join(CONFIG_DIR, "fnlock.conf")
+MEDIA_HELPER = "/opt/unity-7.8/libexec/unity-78-media-keys"
+MAX_HISTORY = 60
+
+DBUS_NAME = "org.unity78.ClipboardEmoji"
+DBUS_PATH = "/org/unity78/ClipboardEmoji"
+DBUS_XML = """
+<node>
+  <interface name="org.unity78.ClipboardEmoji">
+    <method name="ToggleClipboard"/>
+    <method name="ToggleEmoji"/>
+    <method name="ToggleFnLock"/>
+  </interface>
+</node>
+"""
+
+# Curated categorized Unicode emoji catalog: (emoji, keywords)
+EMOJI_CATEGORIES = [
+    ("Smileys", "😀", [
+        ("😀", "grinning smile happy joy"), ("😃", "smiley happy grin"), ("😄", "smile laugh happy"),
+        ("😁", "beaming grin teeth"), ("😆", "laughing haha xd"), ("😅", "sweat smile nervous relief"),
+        ("🤣", "rofl rolling laughing"), ("😂", "joy tears laugh lol"), ("🙂", "slightly smiling"),
+        ("🙃", "upside down silly"), ("😉", "wink flirt"), ("😊", "blush warm happy"),
+        ("😇", "angel halo innocent"), ("🥰", "smiling hearts love adore"), ("😍", "heart eyes love crush"),
+        ("🤩", "star struck wow excited"), ("😘", "kiss blow heart"), ("😗", "kissing"),
+        ("😋", "yum delicious tongue food"), ("😛", "tongue playful"), ("😜", "wink tongue crazy"),
+        ("🤪", "zany goofy wild"), ("😝", "squinting tongue"), ("🤑", "money rich dollar"),
+        ("🤗", "hug warm hands"), ("🤭", "oops giggle hand mouth"), ("🤫", "shush quiet secret"),
+        ("🤔", "thinking hmm wonder"), ("🤐", "zipper quiet secret"), ("🤨", "raised eyebrow skeptical"),
+        ("😐", "neutral meh blank"), ("😑", "expressionless flat"), ("😶", "no mouth silent"),
+        ("😏", "smirk sly smug"), ("😒", "unamused annoyed"), ("🙄", "eye roll whatever"),
+        ("😬", "grimace awkward"), ("😮‍💨", "exhale sigh relief"), ("😌", "relieved peaceful calm"),
+        ("😔", "pensive sad down"), ("😪", "sleepy tired"), ("🤤", "drooling hungry"),
+        ("😴", "sleeping zzz tired"), ("😷", "mask sick medical"), ("🤒", "thermometer fever sick"),
+        ("🤕", "bandage hurt injured"), ("🤢", "nauseated sick green"), ("🤮", "vomit sick"),
+        ("🤧", "sneeze tissue cold"), ("🥵", "hot heat sweat"), ("🥶", "cold freezing ice"),
+        ("🥴", "woozy dizzy"), ("😵", "dizzy knocked out"), ("🤯", "exploding head mind blown"),
+        ("🤠", "cowboy hat yeehaw"), ("🥳", "party celebrate birthday"), ("🥸", "disguise glasses"),
+        ("😎", "cool sunglasses awesome"), ("🤓", "nerd glasses geek"), ("🧐", "monocle inspect"),
+        ("😕", "confused unsure"), ("😟", "worried anxious"), ("🙁", "slightly frowning sad"),
+        ("😮", "open mouth surprised"), ("😯", "hushed surprised"), ("😲", "astonished shocked"),
+        ("😳", "flushed embarrassed"), ("🥺", "pleading puppy eyes"), ("😦", "frowning open mouth"),
+        ("😨", "fearful scared"), ("😰", "anxious sweat nervous"), ("😥", "sad relieved"),
+        ("😢", "cry tear sad"), ("😭", "loudly crying sob"), ("😱", "scream fear omg"),
+        ("😖", "confounded frustrated"), ("😣", "persevere struggle"), ("😞", "disappointed sad"),
+        ("😓", "downcast sweat"), ("😩", "weary tired"), ("😫", "tired exhausted"),
+        ("🥱", "yawn bored sleepy"), ("😤", "triumph steam angry"), ("😡", "pouting mad angry red"),
+        ("😠", "angry mad grumpy"), ("🤬", "swearing cursing angry"), ("😈", "smiling imp devil"),
+        ("💀", "skull dead rip"), ("💩", "poop pile"), ("🤡", "clown silly"),
+        ("👻", "ghost spooky boo"), ("👽", "alien ufo space"), ("🤖", "robot bot ai"),
+    ]),
+    ("Gestures", "👋", [
+        ("👋", "wave hello bye hi"), ("🤚", "raised back hand"), ("🖐️", "hand fingers splayed"),
+        ("✋", "raised hand stop"), ("🖖", "vulcan spock trek"), ("👌", "ok okay perfect"),
+        ("🤌", "pinched fingers italian"), ("🤏", "pinching tiny small"), ("✌️", "victory peace two"),
+        ("🤞", "crossed fingers luck hope"), ("🤟", "love you gesture"), ("🤘", "rock on metal"),
+        ("🤙", "call me shaka"), ("👈", "point left"), ("👉", "point right"),
+        ("👆", "point up"), ("👇", "point down"), ("☝️", "index up one"),
+        ("👍", "thumbs up yes like approve"), ("👎", "thumbs down no dislike"), ("✊", "raised fist power"),
+        ("👊", "fist bump punch"), ("🤛", "left fist"), ("🤜", "right fist"),
+        ("👏", "clap applause bravo"), ("🙌", "raising hands hooray praise"), ("👐", "open hands"),
+        ("🤲", "palms up together"), ("🤝", "handshake deal agree"), ("🙏", "pray please thanks namaste"),
+        ("✍️", "writing hand pen"), ("💪", "muscle strong flex biceps"), ("🦾", "mechanical arm"),
+        ("🧠", "brain smart mind"), ("👀", "eyes look watch"), ("👁️", "eye see"),
+        ("🤷", "shrug dunno idk"), ("🤦", "facepalm doh"), ("🙋", "raising hand volunteer"),
+        ("💁", "tipping hand info"), ("🙇", "bowing sorry thanks"), ("🧑‍💻", "technologist coder developer"),
+        ("👨‍💻", "man technologist coder"), ("👩‍💻", "woman technologist coder"), ("🎉", "party popper tada"),
+    ]),
+    ("Hearts", "❤️", [
+        ("❤️", "red heart love"), ("🧡", "orange heart"), ("💛", "yellow heart"),
+        ("💚", "green heart"), ("💙", "blue heart"), ("💜", "purple heart ubuntu"),
+        ("🖤", "black heart"), ("🤍", "white heart"), ("🤎", "brown heart"),
+        ("💔", "broken heart sad"), ("❤️‍🔥", "heart on fire passion"), ("💕", "two hearts love"),
+        ("💞", "revolving hearts"), ("💓", "beating heart"), ("💗", "growing heart"),
+        ("💖", "sparkling heart"), ("💘", "heart arrow cupid"), ("💝", "heart ribbon gift"),
+        ("💟", "heart decoration"), ("💋", "kiss mark lips"), ("💯", "hundred 100 perfect"),
+        ("💢", "anger symbol"), ("💥", "collision boom explosion"), ("💫", "dizzy star"),
+        ("💦", "sweat droplets water"), ("💨", "dashing wind fast"), ("💬", "speech balloon chat"),
+        ("💭", "thought balloon think"), ("💤", "zzz sleep"), ("🔥", "fire flame hot lit"),
+        ("✨", "sparkles magic shine"), ("⭐", "star favorite"), ("🌟", "glowing star"),
+        ("⚡", "lightning zap fast"), ("☀️", "sun bright sunny"), ("🌈", "rainbow pride"),
+    ]),
+    ("Animals", "🐶", [
+        ("🐶", "dog puppy pet"), ("🐱", "cat kitty pet"), ("🐭", "mouse"),
+        ("🐹", "hamster"), ("🐰", "rabbit bunny"), ("🦊", "fox"),
+        ("🐻", "bear"), ("🐼", "panda"), ("🐨", "koala"),
+        ("🐯", "tiger"), ("🦁", "lion"), ("🐮", "cow"),
+        ("🐷", "pig"), ("🐸", "frog"), ("🐵", "monkey"),
+        ("🙈", "see no evil monkey"), ("🙉", "hear no evil"), ("🙊", "speak no evil"),
+        ("🐔", "chicken"), ("🐧", "penguin linux tux"), ("🐦", "bird"),
+        ("🦆", "duck"), ("🦅", "eagle"), ("🦉", "owl wise"),
+        ("🦇", "bat"), ("🐺", "wolf"), ("🐴", "horse"),
+        ("🦄", "unicorn magic"), ("🐝", "bee honey"), ("🦋", "butterfly"),
+        ("🐛", "bug insect"), ("🐞", "ladybug beetle"), ("🐢", "turtle slow"),
+        ("🐍", "snake python"), ("🐙", "octopus"), ("🐬", "dolphin"),
+        ("🐳", "whale docker"), ("🦈", "shark"), ("🌸", "cherry blossom flower"),
+        ("🌹", "rose flower"), ("🌻", "sunflower"), ("🌲", "evergreen tree"),
+        ("🍀", "four leaf clover luck"), ("🌍", "earth globe world"), ("🌙", "crescent moon night"),
+    ]),
+    ("Food", "🍕", [
+        ("🍎", "red apple fruit"), ("🍊", "orange tangerine"), ("🍋", "lemon"),
+        ("🍌", "banana"), ("🍉", "watermelon"), ("🍇", "grapes"),
+        ("🍓", "strawberry"), ("🍒", "cherries"), ("🍑", "peach"),
+        ("🥭", "mango"), ("🍍", "pineapple"), ("🥥", "coconut"),
+        ("🥑", "avocado"), ("🍅", "tomato"), ("🥕", "carrot"),
+        ("🌽", "corn"), ("🌶️", "hot pepper spicy"), ("🍞", "bread"),
+        ("🥐", "croissant"), ("🧀", "cheese"), ("🥚", "egg"),
+        ("🥞", "pancakes"), ("🥓", "bacon"), ("🍔", "burger hamburger"),
+        ("🍟", "fries french"), ("🍕", "pizza slice"), ("🌭", "hot dog"),
+        ("🥪", "sandwich"), ("🌮", "taco"), ("🌯", "burrito"),
+        ("🍜", "ramen noodles soup"), ("🍝", "spaghetti pasta"), ("🍣", "sushi"),
+        ("🍛", "curry rice"), ("🍦", "ice cream"), ("🍩", "donut doughnut"),
+        ("🍪", "cookie"), ("🎂", "birthday cake"), ("🍰", "shortcake"),
+        ("🍫", "chocolate bar"), ("🍿", "popcorn movie"), ("☕", "coffee hot cafe"),
+        ("🍵", "tea green"), ("🧃", "juice box"), ("🍺", "beer mug"),
+        ("🍷", "wine glass"), ("🥂", "clinking glasses cheers"), ("🧋", "bubble tea boba"),
+    ]),
+    ("Travel", "✈️", [
+        ("🚗", "car auto drive"), ("🚕", "taxi cab"), ("🚌", "bus"),
+        ("🚑", "ambulance"), ("🚒", "fire engine"), ("🚓", "police car"),
+        ("🚲", "bicycle bike"), ("🛵", "scooter"), ("🏍️", "motorcycle"),
+        ("🚆", "train rail"), ("✈️", "airplane flight travel"), ("🚀", "rocket launch space"),
+        ("🛸", "ufo flying saucer"), ("⛵", "sailboat"), ("🚢", "ship cruise"),
+        ("🏠", "house home"), ("🏢", "office building work"), ("🏥", "hospital"),
+        ("🏫", "school"), ("🏨", "hotel"), ("⛰️", "mountain"),
+        ("🏖️", "beach vacation"), ("🏕️", "camping tent"), ("🗺️", "world map"),
+        ("🧭", "compass navigate"), ("⌚", "watch time"), ("⏰", "alarm clock"),
+        ("⏱️", "stopwatch timer"), ("📅", "calendar date"), ("⛅", "partly cloudy weather"),
+        ("🌧️", "rain cloud weather"), ("❄️", "snowflake winter"), ("⛈️", "thunderstorm"),
+    ]),
+    ("Objects", "💡", [
+        ("💻", "laptop computer pc"), ("🖥️", "desktop computer monitor"), ("⌨️", "keyboard typing"),
+        ("🖱️", "mouse computer"), ("🖨️", "printer"), ("📱", "mobile phone smartphone"),
+        ("☎️", "telephone call"), ("🔋", "battery power"), ("🔌", "electric plug"),
+        ("💡", "light bulb idea"), ("🔦", "flashlight"), ("📷", "camera photo"),
+        ("🎥", "movie camera video"), ("🎧", "headphones audio music"), ("🎤", "microphone mic"),
+        ("🎵", "musical note music"), ("🎶", "musical notes"), ("🔊", "speaker loud volume"),
+        ("🔇", "muted speaker silent"), ("🔔", "bell notification"), ("🔕", "bell slash mute"),
+        ("📚", "books study library"), ("📖", "open book read"), ("📝", "memo note edit"),
+        ("📄", "page document file"), ("📁", "file folder directory"), ("📂", "open folder"),
+        ("📦", "package box archive"), ("✉️", "envelope mail email"), ("📧", "e-mail"),
+        ("📎", "paperclip attach"), ("📌", "pushpin pin"), ("✂️", "scissors cut"),
+        ("🗑️", "wastebasket trash delete"), ("🔒", "locked security"), ("🔓", "unlocked"),
+        ("🔑", "key password"), ("🔨", "hammer build"), ("🔧", "wrench tool fix"),
+        ("⚙️", "gear settings config"), ("🧪", "test tube science"), ("🎁", "wrapped gift present"),
+        ("🏆", "trophy winner award"), ("🎯", "bullseye target goal"), ("🎮", "video game controller"),
+    ]),
+    ("Symbols", "✅", [
+        ("✅", "check mark button yes done ok"), ("❌", "cross mark no error wrong"), ("⚠️", "warning alert caution"),
+        ("❗", "exclamation mark important"), ("❓", "question mark help"), ("ℹ️", "information info"),
+        ("⭕", "hollow red circle"), ("🚫", "prohibited forbidden"), ("⛔", "no entry stop"),
+        ("♻️", "recycling"), ("➕", "plus add"), ("➖", "minus subtract"),
+        ("➗", "divide"), ("✖️", "multiply"), ("♾️", "infinity"),
+        ("➡️", "right arrow next"), ("⬅️", "left arrow back"), ("⬆️", "up arrow"),
+        ("⬇️", "down arrow"), ("↩️", "return back arrow"), ("🔄", "refresh reload sync"),
+        ("▶️", "play button"), ("⏸️", "pause button"), ("⏹️", "stop button"),
+        ("⏭️", "next track"), ("⏮️", "previous track"), ("🔀", "shuffle"),
+        ("🔁", "repeat"), ("🔍", "magnifying glass search"), ("🔎", "search right"),
+        ("©️", "copyright"), ("®️", "registered"), ("™️", "trademark"),
+        ("🔴", "red circle"), ("🟠", "orange circle"), ("🟡", "yellow circle"),
+        ("🟢", "green circle"), ("🔵", "blue circle"), ("🟣", "purple circle"),
+        ("⚫", "black circle"), ("⚪", "white circle"), ("🏁", "checkered flag finish"),
+        ("🚩", "triangular flag"), ("🇮🇳", "india flag"), ("🇺🇸", "usa flag"),
+        ("🇬🇧", "uk flag"), ("🇪🇺", "eu flag"),
+    ]),
+]
+
+ALL_EMOJIS = []
+for _cat, _ic, _items in EMOJI_CATEGORIES:
+    for _em, _kw in _items:
+        ALL_EMOJIS.append((_em, _kw, _cat))
+
+
+# ---------------- X11 Global Key Grabber + Auto-Paste ----------------
+class XKeyEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("root", ctypes.c_ulong),
+        ("subwindow", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("x", ctypes.c_int),
+        ("y", ctypes.c_int),
+        ("x_root", ctypes.c_int),
+        ("y_root", ctypes.c_int),
+        ("state", ctypes.c_uint),
+        ("keycode", ctypes.c_uint),
+        ("same_screen", ctypes.c_int),
+    ]
+
+
+class XEvent(ctypes.Union):
+    _fields_ = [("type", ctypes.c_int), ("xkey", XKeyEvent), ("pad", ctypes.c_long * 24)]
+
+
+Mod4Mask = 1 << 6      # Super
+LockMask = 1 << 1      # CapsLock
+Mod2Mask = 1 << 4      # NumLock
+GrabModeAsync = 1
+KeyPress = 2
+
+# X11 KeySyms
+XK_v = 0x0076
+XK_period = 0x002E
+XK_semicolon = 0x003B
+XK_Escape = 0xFF1B
+XK_Control_L = 0xFFE3
+XK_F2 = 0xFFBF
+XK_F3 = 0xFFC0
+XK_F4 = 0xFFC1
+XK_F6 = 0xFFC3
+XK_F7 = 0xFFC4
+XK_F8 = 0xFFC5
+XK_F9 = 0xFFC6
+XK_F10 = 0xFFC7
+XK_F11 = 0xFFC8
+XK_F12 = 0xFFC9
+XF86_BrightnessDown = 0x1008FF03
+XF86_BrightnessUp = 0x1008FF02
+XF86_AudioMute = 0x1008FF12
+XF86_AudioLower = 0x1008FF11
+XF86_AudioRaise = 0x1008FF13
+XF86_AudioMicMute = 0x1008FFB2
+XF86_AudioPrev = 0x1008FF16
+XF86_AudioPlay = 0x1008FF14
+XF86_AudioPause = 0x1008FF31
+XF86_AudioNext = 0x1008FF17
+XF86_AudioStop = 0x1008FF15
+XF86_Display = 0x1008FF59
+XF86_WLAN = 0x1008FF95
+
+FROW_MAP = {
+    XK_F2: "brightness-down",
+    XK_F3: "brightness-up",
+    XK_F4: "display-switch",
+    XK_F6: "volume-mute",
+    XK_F7: "volume-down",
+    XK_F8: "volume-up",
+    XK_F9: "media-prev",
+    XK_F10: "media-play-pause",
+    XK_F11: "media-next",
+    XK_F12: "mic-mute",
+}
+
+XF86_MAP = {
+    XF86_BrightnessDown: "brightness-down",
+    XF86_BrightnessUp: "brightness-up",
+    XF86_AudioMute: "volume-mute",
+    XF86_AudioLower: "volume-down",
+    XF86_AudioRaise: "volume-up",
+    XF86_AudioMicMute: "mic-mute",
+    XF86_AudioPrev: "media-prev",
+    XF86_AudioPlay: "media-play-pause",
+    XF86_AudioPause: "media-play-pause",
+    XF86_AudioNext: "media-next",
+    XF86_AudioStop: "media-stop",
+    XF86_Display: "display-switch",
+    XF86_WLAN: "wifi-toggle",
+}
+
+
+def read_hw_fnlock():
+    for pat in (
+        "/sys/devices/platform/*/fn_lock",
+        "/sys/devices/platform/*/fnlock_state",
+        "/sys/class/leds/*fnlock*/brightness",
+    ):
+        for p in glob.glob(pat):
+            try:
+                v = open(p).read().strip()
+                if v in ("0", "1"):
+                    return v == "1"
+            except Exception:
+                pass
+    return None
+
+
+def load_fnlock():
+    st = {"fn_lock": False, "hw_media_seen": False}
+    hw = read_hw_fnlock()
+    if hw is not None:
+        st["fn_lock"] = hw
+    if os.path.exists(FNLOCK_PATH):
+        try:
+            for ln in open(FNLOCK_PATH, encoding="utf-8"):
+                ln = ln.strip()
+                if ln.startswith("fn_lock=") and hw is None:
+                    st["fn_lock"] = ln.split("=", 1)[1].lower() in ("1", "true", "yes")
+                elif ln.startswith("hw_media_seen="):
+                    st["hw_media_seen"] = ln.split("=", 1)[1].lower() in ("1", "true", "yes")
+        except Exception:
+            pass
+    return st
+
+
+def save_fnlock(fn_lock, hw_media_seen=False):
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        with open(FNLOCK_PATH, "w", encoding="utf-8") as f:
+            f.write(f"fn_lock={'true' if fn_lock else 'false'}\n")
+            f.write(f"hw_media_seen={'true' if hw_media_seen else 'false'}\n")
+    except Exception:
+        pass
+
+
+def run_media_action(act):
+    try:
+        subprocess.Popen([MEDIA_HELPER, act], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+def send_paste_ctrl_v():
+    """Send synthetic Ctrl+V via XTest into the previously focused X11 window."""
+    try:
+        x11 = ctypes.CDLL("libX11.so.6")
+        xtst = ctypes.CDLL("libXtst.so.6")
+        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        x11.XKeysymToKeycode.restype = ctypes.c_uint
+        xtst.XTestFakeKeyEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+        dpy = x11.XOpenDisplay(None)
+        if not dpy:
+            return False
+        kc_ctrl = x11.XKeysymToKeycode(dpy, XK_Control_L)
+        kc_v = x11.XKeysymToKeycode(dpy, XK_v)
+        if kc_ctrl and kc_v:
+            xtst.XTestFakeKeyEvent(dpy, kc_ctrl, 1, 0)
+            xtst.XTestFakeKeyEvent(dpy, kc_v, 1, 0)
+            xtst.XTestFakeKeyEvent(dpy, kc_v, 0, 0)
+            xtst.XTestFakeKeyEvent(dpy, kc_ctrl, 0, 0)
+            x11.XFlush(dpy)
+        x11.XCloseDisplay(dpy)
+        return True
+    except Exception:
+        return False
+
+
+class X11HotkeyListener:
+    """Dedicated X11 passive key grabber (works immediately in live Unity 7.8 Xwayland)."""
+
+    def __init__(self, app):
+        self.app = app
+        self.running = True
+        self.x11 = None
+        self.dpy = None
+        self.root = None
+        self.frow_grabbed = False
+        self.need_regrab = False
+        self.code_map = {}  # (keycode, has_super) -> callback_tag
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def request_regrab(self):
+        self.need_regrab = True
+
+    def _grab_combo(self, keysym, mod_mask, tag):
+        kc = self.x11.XKeysymToKeycode(self.dpy, keysym)
+        if not kc:
+            return
+        for extra in (0, LockMask, Mod2Mask, LockMask | Mod2Mask):
+            self.x11.XGrabKey(self.dpy, kc, mod_mask | extra, self.root, 1, GrabModeAsync, GrabModeAsync)
+        self.code_map[(kc, bool(mod_mask & Mod4Mask))] = tag
+
+    def _ungrab_frow(self):
+        if not self.frow_grabbed:
+            return
+        for ks in FROW_MAP:
+            kc = self.x11.XKeysymToKeycode(self.dpy, ks)
+            if kc:
+                for extra in (0, LockMask, Mod2Mask, LockMask | Mod2Mask):
+                    self.x11.XUngrabKey(self.dpy, kc, extra, self.root)
+                self.code_map.pop((kc, False), None)
+        self.frow_grabbed = False
+        self.x11.XFlush(self.dpy)
+
+    def _apply_frow_grabs(self):
+        st = load_fnlock()
+        should_grab = (not st["fn_lock"]) and (not st["hw_media_seen"])
+        if should_grab and not self.frow_grabbed:
+            for ks, act in FROW_MAP.items():
+                self._grab_combo(ks, 0, f"frow:{act}")
+            self.frow_grabbed = True
+            self.x11.XFlush(self.dpy)
+        elif not should_grab and self.frow_grabbed:
+            self._ungrab_frow()
+
+    def _run(self):
+        try:
+            self.x11 = ctypes.CDLL("libX11.so.6")
+            self.x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+            self.x11.XOpenDisplay.restype = ctypes.c_void_p
+            self.x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+            self.x11.XDefaultRootWindow.restype = ctypes.c_ulong
+            self.x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+            self.x11.XKeysymToKeycode.restype = ctypes.c_uint
+            self.x11.XGrabKey.argtypes = [
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_uint, ctypes.c_ulong,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ]
+            self.x11.XUngrabKey.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint, ctypes.c_ulong]
+            self.x11.XPending.argtypes = [ctypes.c_void_p]
+            self.x11.XPending.restype = ctypes.c_int
+            self.x11.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.POINTER(XEvent)]
+            self.x11.XFlush.argtypes = [ctypes.c_void_p]
+
+            # Ignore BadAccess X11 errors if another client already grabbed a media key
+            ERR_CB = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+            self._err_handler = ERR_CB(lambda _d, _e: 0)
+            self.x11.XSetErrorHandler(self._err_handler)
+
+            self.dpy = self.x11.XOpenDisplay(None)
+            if not self.dpy:
+                return
+            self.root = self.x11.XDefaultRootWindow(self.dpy)
+
+            # Always grab Super+V, Super+., Super+;, Super+Escape
+            self._grab_combo(XK_v, Mod4Mask, "clipboard")
+            self._grab_combo(XK_period, Mod4Mask, "emoji")
+            self._grab_combo(XK_semicolon, Mod4Mask, "emoji")
+            self._grab_combo(XK_Escape, Mod4Mask, "fnlock")
+
+            # Grab hardware XF86* media/brightness/audio keys
+            for ks, act in XF86_MAP.items():
+                self._grab_combo(ks, 0, f"hw:{act}")
+
+            # Dynamically grab F2..F12 when Fn-Lock is OFF (Media Mode)
+            self._apply_frow_grabs()
+            self.x11.XFlush(self.dpy)
+
+            ev = XEvent()
+            while self.running:
+                if self.need_regrab:
+                    self.need_regrab = False
+                    self._apply_frow_grabs()
+                if self.x11.XPending(self.dpy) > 0:
+                    self.x11.XNextEvent(self.dpy, ctypes.byref(ev))
+                    if ev.type == KeyPress:
+                        kc = ev.xkey.keycode
+                        has_super = bool(ev.xkey.state & Mod4Mask)
+                        tag = self.code_map.get((kc, has_super))
+                        if tag == "clipboard":
+                            GLib.idle_add(self.app.toggle_clipboard_popup)
+                        elif tag == "emoji":
+                            GLib.idle_add(self.app.toggle_emoji_popup)
+                        elif tag == "fnlock":
+                            GLib.idle_add(self.app.toggle_fnlock)
+                        elif tag and tag.startswith("hw:"):
+                            act = tag[3:]
+                            # Hardware EC emitted a real XF86* key: sense Action-Keys mode so Fn+F* stays real F*
+                            st = load_fnlock()
+                            if not st["hw_media_seen"]:
+                                save_fnlock(st["fn_lock"], hw_media_seen=True)
+                                self._ungrab_frow()
+                            run_media_action(act)
+                        elif tag and tag.startswith("frow:"):
+                            run_media_action(tag[5:])
+                else:
+                    time.sleep(0.025)
+        except Exception as e:
+            sys.stderr.write(f"X11HotkeyListener warning: {e}\n")
+
+
+def install_css():
+    css = b"""
+    window.ce-popup {
+        background-color: #2C2B29;
+        color: #F2F1F0;
+        border: 1px solid #55524D;
+    }
+    window.ce-popup entry {
+        background-color: #3B3A37;
+        color: #FFFFFF;
+        border: 1px solid #605D58;
+        caret-color: #FFFFFF;
+    }
+    window.ce-popup list {
+        background-color: #262523;
+        color: #F2F1F0;
+    }
+    window.ce-popup list row {
+        padding: 6px 8px;
+        border-bottom: 1px solid #353431;
+    }
+    window.ce-popup list row:selected,
+    window.ce-popup list row:hover {
+        background-color: #E95420;
+        color: #FFFFFF;
+    }
+    button.emoji-tile {
+        font-size: 20px;
+        padding: 4px;
+        min-width: 38px;
+        min-height: 38px;
+        background: transparent;
+        border: none;
+        box-shadow: none;
+        border-radius: 5px;
+    }
+    button.emoji-tile:hover {
+        background-color: rgba(233, 84, 32, 0.35);
+    }
+    button.cat-btn {
+        padding: 3px 6px;
+        min-width: 28px;
+    }
+    button.cat-btn-active {
+        background-color: #E95420;
+        color: #FFFFFF;
+    }
+    """
+    prov = Gtk.CssProvider()
+    prov.load_from_data(css)
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+    )
+
+
+class ClipboardPopup(Gtk.Window):
+    def __init__(self, app):
+        super().__init__(type=Gtk.WindowType.TOPLEVEL, title="Clipboard Manager")
+        self.app = app
+        self.set_default_size(460, 470)
+        self.set_position(Gtk.WindowPosition.CENTER)
+        self.set_keep_above(True)
+        self.set_skip_taskbar_hint(True)
+        self.set_skip_pager_hint(True)
+        self.set_decorated(True)
+        self.set_icon_name("edit-paste")
+        self.get_style_context().add_class("ce-popup")
+
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        vbox.set_border_width(10)
+        self.add(vbox)
+
+        # Header + Search
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        lbl = Gtk.Label()
+        lbl.set_markup("<b>Clipboard History</b>  <small>(Super+V)</small>")
+        lbl.set_xalign(0)
+        hdr.pack_start(lbl, True, True, 0)
+        btn_em = Gtk.Button(label="😀 Emojis")
+        btn_em.set_tooltip_text("Switch to Emoji Picker (Super+.)")
+        btn_em.connect("clicked", lambda *_: (self.hide(), self.app.show_emoji_popup()))
+        hdr.pack_end(btn_em, False, False, 0)
+        vbox.pack_start(hdr, False, False, 0)
+
+        self.search = Gtk.SearchEntry()
+        self.search.set_placeholder_text("Search clipboard history…")
+        self.search.connect("search-changed", lambda *_: self.refresh())
+        self.search.connect("activate", lambda *_: self._activate_selected())
+        vbox.pack_start(self.search, False, False, 0)
+
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.listbox = Gtk.ListBox()
+        self.listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.listbox.connect("row-activated", self._on_row_activated)
+        sw.add(self.listbox)
+        vbox.pack_start(sw, True, True, 0)
+
+        bot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.lbl_count = Gtk.Label(xalign=0)
+        bot.pack_start(self.lbl_count, True, True, 0)
+        btn_clr = Gtk.Button(label="Clear Unpinned")
+        btn_clr.connect("clicked", lambda *_: self.app.clear_history(keep_pinned=True))
+        bot.pack_end(btn_clr, False, False, 0)
+        vbox.pack_start(bot, False, False, 0)
+
+        self.connect("key-press-event", self._on_key)
+        self.connect("delete-event", lambda *_: (self.hide(), True)[1])
+
+    def refresh(self):
+        for c in self.listbox.get_children():
+            self.listbox.remove(c)
+        q = self.search.get_text().strip().lower()
+        items = self.app.sorted_history()
+        shown = 0
+        for item in items:
+            txt = item["text"]
+            if q and q not in txt.lower():
+                continue
+            shown += 1
+            row = Gtk.ListBoxRow()
+            row._clip_item = item
+            hb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+
+            preview = " ".join(txt.splitlines()).strip()
+            if len(preview) > 120:
+                preview = preview[:117] + "…"
+            vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            l_txt = Gtk.Label(label=preview, xalign=0)
+            l_txt.set_ellipsize(Pango.EllipsizeMode.END)
+            l_txt.set_max_width_chars(46)
+            meta = f"{'★ Pinned • ' if item.get('pinned') else ''}{len(txt)} chars"
+            l_meta = Gtk.Label(xalign=0)
+            l_meta.set_markup(f"<small>{GLib.markup_escape_text(meta)}</small>")
+            vb.pack_start(l_txt, False, False, 0)
+            vb.pack_start(l_meta, False, False, 0)
+            hb.pack_start(vb, True, True, 0)
+
+            btn_pin = Gtk.Button(label="★" if item.get("pinned") else "☆")
+            btn_pin.set_relief(Gtk.ReliefStyle.NONE)
+            btn_pin.set_tooltip_text("Pin / Unpin")
+            btn_pin.connect("clicked", lambda _b, it=item: self.app.toggle_pin(it))
+            hb.pack_end(btn_pin, False, False, 0)
+
+            btn_del = Gtk.Button(label="✕")
+            btn_del.set_relief(Gtk.ReliefStyle.NONE)
+            btn_del.set_tooltip_text("Remove")
+            btn_del.connect("clicked", lambda _b, it=item: self.app.delete_item(it))
+            hb.pack_end(btn_del, False, False, 0)
+
+            row.add(hb)
+            self.listbox.add(row)
+
+        if shown == 0:
+            row = Gtk.ListBoxRow()
+            row.set_selectable(False)
+            row.add(Gtk.Label(label="No clipboard items yet. Copy text with Ctrl+C!"))
+            self.listbox.add(row)
+        else:
+            first = self.listbox.get_row_at_index(0)
+            if first:
+                self.listbox.select_row(first)
+
+        self.lbl_count.set_text(f"{shown} item{'s' if shown != 1 else ''} • Enter to paste")
+        self.listbox.show_all()
+
+    def _on_row_activated(self, _lb, row):
+        item = getattr(row, "_clip_item", None)
+        if item:
+            self.hide()
+            self.app.select_and_paste(item["text"])
+
+    def _activate_selected(self):
+        row = self.listbox.get_selected_row()
+        if row:
+            self._on_row_activated(self.listbox, row)
+
+    def _on_key(self, _w, ev):
+        if ev.keyval == Gdk.KEY_Escape:
+            self.hide()
+            return True
+        if ev.keyval == Gdk.KEY_Down:
+            row = self.listbox.get_selected_row()
+            idx = (row.get_index() + 1) if row else 0
+            nxt = self.listbox.get_row_at_index(idx)
+            if nxt and nxt.get_selectable():
+                self.listbox.select_row(nxt)
+            return True
+        if ev.keyval == Gdk.KEY_Up:
+            row = self.listbox.get_selected_row()
+            idx = max(0, (row.get_index() - 1)) if row else 0
+            prv = self.listbox.get_row_at_index(idx)
+            if prv and prv.get_selectable():
+                self.listbox.select_row(prv)
+            return True
+        if ev.keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            self._activate_selected()
+            return True
+        return False
+
+    def open_popup(self):
+        self.search.set_text("")
+        self.refresh()
+        self.show_all()
+        self.present_with_time(Gdk.CURRENT_TIME)
+        self.search.grab_focus()
+
+
+class EmojiPopup(Gtk.Window):
+    def __init__(self, app):
+        super().__init__(type=Gtk.WindowType.TOPLEVEL, title="Emoji Picker")
+        self.app = app
+        self.current_cat = "Smileys"
+        self.cat_buttons = {}
+        self.set_default_size(480, 460)
+        self.set_position(Gtk.WindowPosition.CENTER)
+        self.set_keep_above(True)
+        self.set_skip_taskbar_hint(True)
+        self.set_skip_pager_hint(True)
+        self.set_decorated(True)
+        self.set_icon_name("face-smile")
+        self.get_style_context().add_class("ce-popup")
+
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        vbox.set_border_width(10)
+        self.add(vbox)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        lbl = Gtk.Label()
+        lbl.set_markup("<b>Emoji Picker</b>  <small>(Super+.)</small>")
+        lbl.set_xalign(0)
+        hdr.pack_start(lbl, True, True, 0)
+        btn_cb = Gtk.Button(label="📋 Clipboard")
+        btn_cb.set_tooltip_text("Switch to Clipboard Manager (Super+V)")
+        btn_cb.connect("clicked", lambda *_: (self.hide(), self.app.show_clipboard_popup()))
+        hdr.pack_end(btn_cb, False, False, 0)
+        vbox.pack_start(hdr, False, False, 0)
+
+        self.search = Gtk.SearchEntry()
+        self.search.set_placeholder_text("Search emojis… (e.g. fire, heart, smile, check, rocket)")
+        self.search.connect("search-changed", lambda *_: self.refresh_grid())
+        self.search.connect("activate", lambda *_: self._pick_first())
+        vbox.pack_start(self.search, False, False, 0)
+
+        # Category strip
+        cat_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3)
+        for cname, cicon in [("Recent", "🕒")] + [(c, ic) for c, ic, _ in EMOJI_CATEGORIES]:
+            b = Gtk.Button(label=cicon)
+            b.set_tooltip_text(cname)
+            b.get_style_context().add_class("cat-btn")
+            b.connect("clicked", lambda _w, n=cname: self._select_cat(n))
+            cat_bar.pack_start(b, True, True, 0)
+            self.cat_buttons[cname] = b
+        vbox.pack_start(cat_bar, False, False, 0)
+
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.flow = Gtk.FlowBox()
+        self.flow.set_valign(Gtk.Align.START)
+        self.flow.set_max_children_per_line(9)
+        self.flow.set_min_children_per_line(8)
+        self.flow.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.flow.set_row_spacing(3)
+        self.flow.set_column_spacing(3)
+        sw.add(self.flow)
+        vbox.pack_start(sw, True, True, 0)
+
+        self.lbl_hint = Gtk.Label(label="Click an emoji (or press Enter) to insert", xalign=0)
+        vbox.pack_start(self.lbl_hint, False, False, 0)
+
+        self.connect("key-press-event", self._on_key)
+        self.connect("delete-event", lambda *_: (self.hide(), True)[1])
+
+    def _select_cat(self, name):
+        self.current_cat = name
+        self.search.set_text("")
+        self.refresh_grid()
+
+    def _update_cat_highlight(self):
+        for n, b in self.cat_buttons.items():
+            sc = b.get_style_context()
+            if n == self.current_cat and not self.search.get_text().strip():
+                sc.add_class("cat-btn-active")
+            else:
+                sc.remove_class("cat-btn-active")
+
+    def refresh_grid(self):
+        for c in self.flow.get_children():
+            self.flow.remove(c)
+        self._update_cat_highlight()
+        q = self.search.get_text().strip().lower()
+        entries = []
+        if q:
+            for em, kw, cat in ALL_EMOJIS:
+                if q in kw or q in cat.lower() or q == em:
+                    entries.append((em, kw))
+        elif self.current_cat == "Recent":
+            for em in self.app.recent_emojis:
+                entries.append((em, "Recently used"))
+            if not entries:
+                entries = EMOJI_CATEGORIES[0][2][:18]
+        else:
+            for cname, _ic, items in EMOJI_CATEGORIES:
+                if cname == self.current_cat:
+                    entries = items
+                    break
+
+        self._visible_emojis = [em for em, _ in entries]
+        for em, kw in entries:
+            b = Gtk.Button(label=em)
+            b.get_style_context().add_class("emoji-tile")
+            b.set_tooltip_text(kw)
+            b.connect("clicked", lambda _w, e=em: self._pick_emoji(e))
+            self.flow.add(b)
+        self.flow.show_all()
+
+    def _pick_first(self):
+        if getattr(self, "_visible_emojis", None):
+            self._pick_emoji(self._visible_emojis[0])
+
+    def _pick_emoji(self, emoji_str):
+        self.hide()
+        self.app.record_recent_emoji(emoji_str)
+        self.app.select_and_paste(emoji_str)
+
+    def _on_key(self, _w, ev):
+        if ev.keyval == Gdk.KEY_Escape:
+            self.hide()
+            return True
+        return False
+
+    def open_popup(self):
+        self.search.set_text("")
+        self.current_cat = "Recent" if self.app.recent_emojis else "Smileys"
+        self.refresh_grid()
+        self.show_all()
+        self.present_with_time(Gdk.CURRENT_TIME)
+        self.search.grab_focus()
+
+
+class ClipboardEmojiApplet:
+    def __init__(self):
+        install_css()
+        self.history = self._load_json(HIST_PATH, [])
+        self.recent_emojis = self._load_json(EMOJI_RECENT_PATH, [])
+        self._ignore_next_clip = None
+
+        self.clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        self.clipboard.connect("owner-change", self._on_clipboard_change)
+
+        self.clip_popup = ClipboardPopup(self)
+        self.emoji_popup = EmojiPopup(self)
+
+        # Panel Indicator (AppIndicator3)
+        self.indicator = AppIndicator3.Indicator.new(
+            "unity-78-clipboard-emoji",
+            "edit-paste-symbolic",
+            AppIndicator3.IndicatorCategory.APPLICATION_STATUS,
+        )
+        self.indicator.set_status(AppIndicator3.IndicatorStatus.ACTIVE)
+        self.indicator.set_title("Clipboard & Emojis")
+        self._rebuild_panel_menu()
+
+        # Session D-Bus control interface
+        self._setup_dbus()
+
+        # Global X11 hotkeys (Super+V, Super+., Super+Esc Fn-Lock, F2..F12 & XF86* media keys)
+        self.hotkeys = X11HotkeyListener(self)
+
+    def _setup_dbus(self):
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            node = Gio.DBusNodeInfo.new_for_xml(DBUS_XML)
+            bus.register_object(DBUS_PATH, node.interfaces[0], self._on_dbus_call, None, None)
+            Gio.bus_own_name_on_connection(bus, DBUS_NAME, Gio.BusNameOwnerFlags.REPLACE, None, None)
+        except Exception as e:
+            sys.stderr.write(f"ClipboardEmoji D-Bus warning: {e}\n")
+
+    def _on_dbus_call(self, _conn, _sender, _path, _iface, method, _params, invocation):
+        if method == "ToggleClipboard":
+            GLib.idle_add(self.toggle_clipboard_popup)
+        elif method == "ToggleEmoji":
+            GLib.idle_add(self.toggle_emoji_popup)
+        elif method == "ToggleFnLock":
+            GLib.idle_add(self.toggle_fnlock)
+        invocation.return_value(None)
+
+    def _load_json(self, path, default):
+        try:
+            if os.path.exists(path):
+                return json.load(open(path, "r", encoding="utf-8"))
+        except Exception:
+            pass
+        return default
+
+    def _save_json(self, path, data):
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=1)
+        except Exception:
+            pass
+
+    def sorted_history(self):
+        return sorted(self.history, key=lambda x: (0 if x.get("pinned") else 1, -x.get("ts", 0)))
+
+    def _on_clipboard_change(self, _cb, _ev):
+        self.clipboard.request_text(self._on_clip_text)
+
+    def _on_clip_text(self, _cb, text):
+        if not text or not text.strip():
+            return
+        if self._ignore_next_clip == text:
+            self._ignore_next_clip = None
+            return
+        now = time.time()
+        pinned = False
+        for it in list(self.history):
+            if it.get("text") == text:
+                pinned = bool(it.get("pinned"))
+                self.history.remove(it)
+        self.history.insert(0, {"text": text, "ts": now, "pinned": pinned})
+        # Trim unpinned items beyond MAX_HISTORY
+        pinned_items = [x for x in self.history if x.get("pinned")]
+        unpinned = [x for x in self.history if not x.get("pinned")][: max(10, MAX_HISTORY - len(pinned_items))]
+        self.history = pinned_items + unpinned
+        self._save_json(HIST_PATH, self.history)
+        self._rebuild_panel_menu()
+        if self.clip_popup.get_visible():
+            self.clip_popup.refresh()
+
+    def toggle_pin(self, item):
+        item["pinned"] = not item.get("pinned", False)
+        self._save_json(HIST_PATH, self.history)
+        self._rebuild_panel_menu()
+        self.clip_popup.refresh()
+
+    def delete_item(self, item):
+        if item in self.history:
+            self.history.remove(item)
+        self._save_json(HIST_PATH, self.history)
+        self._rebuild_panel_menu()
+        self.clip_popup.refresh()
+
+    def clear_history(self, keep_pinned=True):
+        if keep_pinned:
+            self.history = [x for x in self.history if x.get("pinned")]
+        else:
+            self.history = []
+        self._save_json(HIST_PATH, self.history)
+        self._rebuild_panel_menu()
+        if self.clip_popup.get_visible():
+            self.clip_popup.refresh()
+
+    def record_recent_emoji(self, em):
+        if em in self.recent_emojis:
+            self.recent_emojis.remove(em)
+        self.recent_emojis.insert(0, em)
+        self.recent_emojis = self.recent_emojis[:36]
+        self._save_json(EMOJI_RECENT_PATH, self.recent_emojis)
+
+    def select_and_paste(self, text):
+        self._ignore_next_clip = text
+        self.clipboard.set_text(text, -1)
+        self.clipboard.store()
+        Gtk.Clipboard.get(Gdk.SELECTION_PRIMARY).set_text(text, -1)
+        # Wait briefly for popup to unmap and previous window to regain focus, then send Ctrl+V
+        GLib.timeout_add(140, lambda: (send_paste_ctrl_v(), False)[1])
+
+    def show_clipboard_popup(self):
+        self.emoji_popup.hide()
+        self.clip_popup.open_popup()
+
+    def toggle_clipboard_popup(self):
+        if self.clip_popup.get_visible():
+            self.clip_popup.hide()
+        else:
+            self.show_clipboard_popup()
+        return False
+
+    def show_emoji_popup(self):
+        self.clip_popup.hide()
+        self.emoji_popup.open_popup()
+
+    def toggle_emoji_popup(self):
+        if self.emoji_popup.get_visible():
+            self.emoji_popup.hide()
+        else:
+            self.show_emoji_popup()
+        return False
+
+    def toggle_fnlock(self):
+        run_media_action("fnlock-toggle")
+        GLib.timeout_add(120, self._after_fnlock_toggle)
+        return False
+
+    def _after_fnlock_toggle(self):
+        self.hotkeys.request_regrab()
+        self._rebuild_panel_menu()
+        return False
+
+    def _rebuild_panel_menu(self):
+        menu = Gtk.Menu()
+
+        mi_cb = Gtk.MenuItem(label="Clipboard Manager…   (Super+V)")
+        mi_cb.connect("activate", lambda *_: self.show_clipboard_popup())
+        menu.append(mi_cb)
+
+        mi_em = Gtk.MenuItem(label="Emoji Picker…   (Super+.)")
+        mi_em.connect("activate", lambda *_: self.show_emoji_popup())
+        menu.append(mi_em)
+
+        menu.append(Gtk.SeparatorMenuItem())
+
+        recent = self.sorted_history()[:8]
+        if recent:
+            for it in recent:
+                txt = " ".join(it["text"].splitlines()).strip()
+                if len(txt) > 42:
+                    txt = txt[:39] + "…"
+                prefix = "★ " if it.get("pinned") else ""
+                mi = Gtk.MenuItem(label=f"{prefix}{txt}")
+                mi.connect("activate", lambda _w, t=it["text"]: self.select_and_paste(t))
+                menu.append(mi)
+        else:
+            mi_empty = Gtk.MenuItem(label="(Clipboard history is empty)")
+            mi_empty.set_sensitive(False)
+            menu.append(mi_empty)
+
+        menu.append(Gtk.SeparatorMenuItem())
+
+        mi_clr = Gtk.MenuItem(label="Clear Clipboard History")
+        mi_clr.connect("activate", lambda *_: self.clear_history(keep_pinned=False))
+        menu.append(mi_clr)
+
+        menu.append(Gtk.SeparatorMenuItem())
+
+        st = load_fnlock()
+        fn_lbl = "Fn-Lock: ON (Standard F1–F12)   [Super+Esc]" if st["fn_lock"] else "Fn-Lock: OFF (F2–F12 Media Keys)   [Super+Esc]"
+        mi_fn = Gtk.MenuItem(label=fn_lbl)
+        mi_fn.connect("activate", lambda *_: self.toggle_fnlock())
+        menu.append(mi_fn)
+
+        menu.show_all()
+        self.indicator.set_menu(menu)
+
+
+def main():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    if "--clipboard" in sys.argv:
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            bus.call_sync(DBUS_NAME, DBUS_PATH, DBUS_NAME, "ToggleClipboard", None, None, Gio.DBusCallFlags.NONE, 2000, None)
+            return 0
+        except Exception:
+            pass
+    if "--emoji" in sys.argv:
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            bus.call_sync(DBUS_NAME, DBUS_PATH, DBUS_NAME, "ToggleEmoji", None, None, Gio.DBusCallFlags.NONE, 2000, None)
+            return 0
+        except Exception:
+            pass
+
+    Gtk.init(sys.argv)
+    ClipboardEmojiApplet()
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

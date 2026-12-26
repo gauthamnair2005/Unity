@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+"""
+Unity 7.8 Media, Brightness, Audio & Fn-Lock Controller
+Handles hardware XF86* media keys and Fn-Lock-aware top-row function keys:
+  F2 / XF86MonBrightnessDown -> Brightness -5%
+  F3 / XF86MonBrightnessUp   -> Brightness +5%
+  F4 / XF86Display           -> Display Settings / Switch Output
+  F6 / XF86AudioMute         -> Toggle Audio Mute
+  F7 / XF86AudioLowerVolume  -> Volume -5%
+  F8 / XF86AudioRaiseVolume  -> Volume +5%
+  F9 / XF86AudioPrev         -> Previous Media Track (MPRIS2)
+  F10 / XF86AudioPlay        -> Play / Pause Media (MPRIS2)
+  F11 / XF86AudioNext        -> Next Media Track (MPRIS2)
+  F12 / XF86AudioMicMute     -> Toggle Microphone Mute
+"""
+
+import glob
+import os
+import re
+import subprocess
+import sys
+
+import gi
+from gi.repository import Gio, GLib
+
+CONFIG_DIR = os.path.join(GLib.get_user_config_dir(), "unity-7.8")
+FNLOCK_FILE = os.path.join(CONFIG_DIR, "fnlock.conf")
+
+
+def osd_notify(sync_key, icon, title, body="", value=None):
+    cmd = [
+        "notify-send",
+        "-i", icon,
+        "-h", f"string:x-canonical-private-synchronous:{sync_key}",
+    ]
+    if value is not None:
+        v = max(0, min(100, int(round(value))))
+        cmd += ["-h", f"int:value:{v}"]
+    cmd += [title, body]
+    try:
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+def read_hw_fnlock():
+    """Sense hardware Fn-Lock from kernel sysfs if exposed by laptop driver."""
+    candidates = [
+        "/sys/devices/platform/*/fn_lock",
+        "/sys/devices/platform/*/fnlock_state",
+        "/sys/bus/platform/devices/*/fn_lock",
+        "/sys/class/leds/*fnlock*/brightness",
+    ]
+    for pat in candidates:
+        for path in glob.glob(pat):
+            try:
+                val = open(path, "r").read().strip()
+                if val in ("0", "1"):
+                    return val == "1"
+            except Exception:
+                pass
+    return None
+
+
+def get_fnlock_state():
+    """Returns dict: fn_lock (bool: True=F1-F12, False=Media), hw_media_seen (bool)."""
+    state = {"fn_lock": False, "hw_media_seen": False}
+    hw = read_hw_fnlock()
+    if hw is not None:
+        state["fn_lock"] = hw
+    if os.path.exists(FNLOCK_FILE):
+        try:
+            for line in open(FNLOCK_FILE, "r", encoding="utf-8"):
+                line = line.strip()
+                if line.startswith("fn_lock=") and hw is None:
+                    state["fn_lock"] = line.split("=", 1)[1].lower() in ("1", "true", "yes")
+                elif line.startswith("hw_media_seen="):
+                    state["hw_media_seen"] = line.split("=", 1)[1].lower() in ("1", "true", "yes")
+        except Exception:
+            pass
+    return state
+
+
+def save_fnlock_state(fn_lock, hw_media_seen=False):
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        with open(FNLOCK_FILE, "w", encoding="utf-8") as f:
+            f.write(f"fn_lock={'true' if fn_lock else 'false'}\n")
+            f.write(f"hw_media_seen={'true' if hw_media_seen else 'false'}\n")
+    except Exception:
+        pass
+
+
+def step_brightness(direction):
+    pct = None
+    # Prefer systemd-logind SetBrightness (works natively without root or usd-backlight-helper)
+    for bdir in sorted(glob.glob("/sys/class/backlight/*")):
+        dev = os.path.basename(bdir)
+        try:
+            cur = int(open(os.path.join(bdir, "brightness")).read().strip())
+            mx = int(open(os.path.join(bdir, "max_brightness")).read().strip())
+            if mx <= 0:
+                continue
+            step = max(1, int(round(mx * 0.05)))
+            min_v = max(1, int(round(mx * 0.05)))
+            nxt = max(min_v, min(mx, cur + (step if direction > 0 else -step)))
+            sysbus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+            sysbus.call_sync(
+                "org.freedesktop.login1",
+                "/org/freedesktop/login1/session/auto",
+                "org.freedesktop.login1.Session",
+                "SetBrightness",
+                GLib.Variant("(ssu)", ("backlight", dev, nxt)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                2000,
+                None,
+            )
+            pct = int(round(nxt * 100.0 / mx))
+            # Sync indicator-power slider action state if running
+            try:
+                sess = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+                sess.call_sync(
+                    "com.canonical.indicator.power",
+                    "/com/canonical/indicator/power",
+                    "org.gtk.Actions",
+                    "SetState",
+                    GLib.Variant("(sva{sv})", ("brightness", GLib.Variant("d", nxt / float(mx)), {})),
+                    None,
+                    Gio.DBusCallFlags.NONE,
+                    500,
+                    None,
+                )
+            except Exception:
+                pass
+            break
+        except Exception:
+            pass
+
+    if pct is None:
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            method = "StepUp" if direction > 0 else "StepDown"
+            res = bus.call_sync(
+                "org.gnome.SettingsDaemon.Power",
+                "/org/gnome/SettingsDaemon/Power",
+                "org.gnome.SettingsDaemon.Power.Screen",
+                method,
+                None, None, Gio.DBusCallFlags.NONE, 2000, None,
+            )
+            pct = int(res.unpack()[0])
+        except Exception:
+            pass
+
+    if pct is not None:
+        icon = (
+            "notification-display-brightness-low" if pct < 35
+            else ("notification-display-brightness-medium" if pct < 70 else "notification-display-brightness-high")
+        )
+        osd_notify("brightness", icon, "Brightness", "", value=pct)
+
+
+def _get_wpctl_volume(target="@DEFAULT_AUDIO_SINK@"):
+    try:
+        out = subprocess.check_output(["wpctl", "get-volume", target], text=True).strip()
+        m = re.search(r"([0-9]+\.[0-9]+)", out)
+        vol = int(round(float(m.group(1)) * 100)) if m else 50
+        muted = "[MUTED]" in out
+        return vol, muted
+    except Exception:
+        return 50, False
+
+
+def volume_action(kind):
+    if kind == "mute":
+        subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    elif kind == "up":
+        subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", "5%+"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    elif kind == "down":
+        subprocess.run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "5%-"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    vol, muted = _get_wpctl_volume("@DEFAULT_AUDIO_SINK@")
+    if muted or vol == 0:
+        osd_notify("volume", "notification-audio-volume-muted", "Volume", "Muted", value=0)
+    else:
+        icon = (
+            "notification-audio-volume-low" if vol < 35
+            else ("notification-audio-volume-medium" if vol < 70 else "notification-audio-volume-high")
+        )
+        osd_notify("volume", icon, "Volume", "", value=vol)
+
+
+def mic_mute_toggle():
+    subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    vol, muted = _get_wpctl_volume("@DEFAULT_AUDIO_SOURCE@")
+    if muted:
+        osd_notify("mic", "microphone-sensitivity-muted-symbolic", "Microphone", "Muted")
+    else:
+        osd_notify("mic", "microphone-sensitivity-high-symbolic", "Microphone", f"Active ({vol}%)")
+
+
+def mpris_action(method):
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        names = bus.call_sync(
+            "org.freedesktop.DBus", "/org/freedesktop/DBus",
+            "org.freedesktop.DBus", "ListNames",
+            None, None, Gio.DBusCallFlags.NONE, 2000, None,
+        ).unpack()[0]
+        players = [n for n in names if n.startswith("org.mpris.MediaPlayer2.")]
+        if not players:
+            osd_notify("media", "media-playback-start-symbolic", "Media", "No active media player")
+            return
+        # Prefer currently Playing player, otherwise first available
+        chosen = players[0]
+        for p in players:
+            try:
+                st = bus.call_sync(
+                    p, "/org/mpris/MediaPlayer2",
+                    "org.freedesktop.DBus.Properties", "Get",
+                    GLib.Variant("(ss)", ("org.mpris.MediaPlayer2.Player", "PlaybackStatus")),
+                    None, Gio.DBusCallFlags.NONE, 800, None,
+                ).unpack()[0]
+                if st == "Playing":
+                    chosen = p
+                    break
+            except Exception:
+                pass
+        bus.call_sync(
+            chosen, "/org/mpris/MediaPlayer2",
+            "org.mpris.MediaPlayer2.Player", method,
+            None, None, Gio.DBusCallFlags.NONE, 2000, None,
+        )
+        labels = {
+            "PlayPause": ("media-playback-start-symbolic", "Media", "Play / Pause"),
+            "Previous": ("media-skip-backward-symbolic", "Media", "Previous Track"),
+            "Next": ("media-skip-forward-symbolic", "Media", "Next Track"),
+            "Stop": ("media-playback-stop-symbolic", "Media", "Stopped"),
+        }
+        ic, t, b = labels.get(method, ("media-playback-start-symbolic", "Media", method))
+        osd_notify("media", ic, t, b)
+    except Exception:
+        pass
+
+
+def wifi_toggle():
+    try:
+        cur = subprocess.check_output(["nmcli", "radio", "wifi"], text=True).strip().lower()
+        nxt = "off" if cur == "enabled" else "on"
+        subprocess.run(["nmcli", "radio", "wifi", nxt], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        osd_notify(
+            "wifi",
+            "network-wireless-signal-excellent-symbolic" if nxt == "on" else "network-wireless-offline-symbolic",
+            "Wi-Fi",
+            "Enabled" if nxt == "on" else "Disabled",
+        )
+    except Exception:
+        pass
+
+
+def main():
+    if len(sys.argv) < 2:
+        print("Usage: unity-78-media-keys <action>")
+        return 1
+    act = sys.argv[1]
+    if act == "brightness-down":
+        step_brightness(-1)
+    elif act == "brightness-up":
+        step_brightness(+1)
+    elif act == "volume-mute":
+        volume_action("mute")
+    elif act == "volume-down":
+        volume_action("down")
+    elif act == "volume-up":
+        volume_action("up")
+    elif act == "mic-mute":
+        mic_mute_toggle()
+    elif act == "media-prev":
+        mpris_action("Previous")
+    elif act == "media-play-pause":
+        mpris_action("PlayPause")
+    elif act == "media-next":
+        mpris_action("Next")
+    elif act == "media-stop":
+        mpris_action("Stop")
+    elif act == "display-switch":
+        subprocess.Popen(["/opt/unity-7.8/bin/unity-control-center", "display"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    elif act == "wifi-toggle":
+        wifi_toggle()
+    elif act == "fnlock-toggle":
+        st = get_fnlock_state()
+        new_val = not st["fn_lock"]
+        save_fnlock_state(new_val, hw_media_seen=False)
+        if new_val:
+            osd_notify("fnlock", "input-keyboard-symbolic", "Function Lock: ON", "Top row acts as standard F1–F12 keys")
+        else:
+            osd_notify("fnlock", "input-keyboard-symbolic", "Function Lock: OFF", "Top row acts as Brightness, Volume & Media keys")
+    elif act == "fnlock-status":
+        st = get_fnlock_state()
+        print("locked" if st["fn_lock"] else "media")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

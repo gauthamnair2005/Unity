@@ -581,11 +581,8 @@ create_phone_devices_section (IndicatorPowerService * self G_GNUC_UNUSED)
 static GMenuItem *
 create_brightness_menu_item(void)
 {
-  static const char * const min_names[] = {
-    "display-brightness-low-symbolic", "display-brightness-min", "display-brightness-symbolic", NULL
-  };
-  static const char * const max_names[] = {
-    "display-brightness-high-symbolic", "display-brightness-max", "display-brightness-symbolic", NULL
+  static const char * const brightness_names[] = {
+    "display-brightness-symbolic", "display-brightness-high-symbolic", "display-brightness-max", NULL
   };
   GIcon * icon;
   GMenuItem * item;
@@ -596,12 +593,9 @@ create_brightness_menu_item(void)
   g_menu_item_set_attribute(item, "max-value", "d", 1.0);
   g_menu_item_set_attribute(item, "step", "d", 0.05);
 
-  icon = g_themed_icon_new_from_names((char **) min_names, -1);
+  /* Single sun/brightness icon on the slider (avoid duplicate icons on both ends) */
+  icon = g_themed_icon_new_from_names((char **) brightness_names, -1);
   g_menu_item_set_attribute_value(item, "min-icon", g_icon_serialize(icon));
-  g_clear_object(&icon);
-
-  icon = g_themed_icon_new_from_names((char **) max_names, -1);
-  g_menu_item_set_attribute_value(item, "max-icon", g_icon_serialize(icon));
   g_clear_object(&icon);
 
   return item;

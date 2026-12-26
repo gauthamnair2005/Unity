@@ -136,6 +136,8 @@ pub struct UnityState {
     pub led_num: bool,
     pub leds_dirty: bool,
     pub pending_vt: Option<i32>,
+    pub fn_lock_active: bool,
+    pub hw_media_keys_seen: bool,
 
     pub space: Space<Window>,
     pub seat: Seat<Self>,
@@ -242,6 +244,8 @@ impl UnityState {
             led_num: false,
             leds_dirty: false,
             pending_vt: None,
+            fn_lock_active: false,
+            hw_media_keys_seen: false,
             space: Space::default(),
             seat,
             output: None,
@@ -872,7 +876,37 @@ impl UnityState {
                                 intercept_action = Some("logout".into());
                                 return FilterResult::Intercept(());
                             }
-                            // In --host-unity mode, forward ALL other keys (Super, Alt, HUD, Dash, shortcuts)
+                            // Hardware Fn-Lock toggle (KEY_FN_ESC = evdev 465, XKB raw 473)
+                            let ev_code = code.raw().saturating_sub(8);
+                            if ev_code == 465 {
+                                st.fn_lock_active = !st.fn_lock_active;
+                                st.hw_media_keys_seen = false;
+                                spawn_detached("/opt/unity-7.8/libexec/unity-78-media-keys fnlock-toggle");
+                                return FilterResult::Intercept(());
+                            }
+                            // Hardware multimedia/brightness/audio keys (XF86*)
+                            let hw_media_act: Option<&str> = match raw_sym {
+                                0x1008_FF03 => Some("brightness-down"), // XF86MonBrightnessDown
+                                0x1008_FF02 => Some("brightness-up"),   // XF86MonBrightnessUp
+                                0x1008_FF12 => Some("volume-mute"),     // XF86AudioMute
+                                0x1008_FF11 => Some("volume-down"),     // XF86AudioLowerVolume
+                                0x1008_FF13 => Some("volume-up"),       // XF86AudioRaiseVolume
+                                0x1008_FFB2 => Some("mic-mute"),        // XF86AudioMicMute
+                                0x1008_FF16 => Some("media-prev"),      // XF86AudioPrev
+                                0x1008_FF14 | 0x1008_FF31 => Some("media-play-pause"), // XF86AudioPlay/Pause
+                                0x1008_FF17 => Some("media-next"),      // XF86AudioNext
+                                0x1008_FF15 => Some("media-stop"),      // XF86AudioStop
+                                0x1008_FF59 => Some("display-switch"),  // XF86Display
+                                0x1008_FF95 => Some("wifi-toggle"),     // XF86WLAN
+                                _ => None,
+                            };
+                            if let Some(mact) = hw_media_act {
+                                st.hw_media_keys_seen = true;
+                                spawn_detached(&format!("/opt/unity-7.8/libexec/unity-78-media-keys {}", mact));
+                                return FilterResult::Intercept(());
+                            }
+                            // In --host-unity mode, forward ALL other keys (Super, Alt, HUD, Dash, shortcuts,
+                            // plus Super+V / Super+. / Fn-Lock F-row handled cleanly inside X11)
                             // directly to the real Unity 7.8 Compiz + Nux session!
                             if host_mode {
                                 return FilterResult::Forward;
