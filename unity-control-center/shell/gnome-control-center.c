@@ -50,8 +50,8 @@ G_DEFINE_TYPE (GnomeControlCenter, gnome_control_center, CC_TYPE_SHELL)
 /* Use a fixed width for the shell, since resizing horizontally is more awkward
  * for the user than resizing vertically
  * Both sizes are defined in https://live.gnome.org/Design/SystemSettings/ */
-#define FIXED_WIDTH 850
-#define FIXED_HEIGHT 650
+#define FIXED_WIDTH 780
+#define FIXED_HEIGHT 600
 #define SMALL_SCREEN_FIXED_HEIGHT 400
 
 #define MIN_ICON_VIEW_HEIGHT 300
@@ -1100,25 +1100,62 @@ home_button_clicked_cb (GtkButton *button,
   shell_show_overview_page (shell);
 }
 
+static gint
+get_max_content_height (GnomeControlCenterPrivate *priv)
+{
+  GdkScreen *screen = NULL;
+  GdkRectangle wa = { 0, 0, 1366, 768 };
+  int monitor = 0;
+
+  if (priv->window != NULL)
+    {
+      screen = gtk_widget_get_screen (priv->window);
+      if (gtk_widget_get_window (priv->window) != NULL)
+        monitor = gdk_screen_get_monitor_at_window (screen, gtk_widget_get_window (priv->window));
+      else if (priv->monitor_num >= 0)
+        monitor = priv->monitor_num;
+      else if (screen != NULL)
+        monitor = gdk_screen_get_primary_monitor (screen);
+    }
+
+  if (screen != NULL)
+    gdk_screen_get_monitor_workarea (screen, monitor, &wa);
+
+  /* Leave room for titlebar, header navbar, and visual breathing room */
+  return MAX (360, wa.height - 130);
+}
+
 static void
 notebook_page_notify_cb (GtkNotebook              *notebook,
 			 GParamSpec               *spec,
                          GnomeControlCenterPrivate *priv)
 {
   int nat_height;
+  int max_content_h;
   GtkWidget *child;
 
   child = notebook_get_selected_page (GTK_WIDGET (notebook));
+  max_content_h = get_max_content_height (priv);
 
   if (child == priv->scrolled_window || child == priv->search_scrolled)
     {
+      int target_h;
+
       gtk_widget_show (W (priv->builder, "search-entry"));
       gtk_widget_hide (W (priv->builder, "lock-button"));
 
+      gtk_scrolled_window_set_policy (GTK_SCROLLED_WINDOW (priv->scrolled_window),
+                                      GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
       gtk_widget_get_preferred_height_for_width (GTK_WIDGET (priv->main_vbox),
                                                  FIXED_WIDTH, NULL, &nat_height);
+      target_h = priv->small_screen == SMALL_SCREEN_TRUE
+                   ? MIN (SMALL_SCREEN_FIXED_HEIGHT, max_content_h)
+                   : MIN (nat_height, max_content_h);
       gtk_scrolled_window_set_min_content_height (GTK_SCROLLED_WINDOW (priv->scrolled_window),
-                                                  priv->small_screen == SMALL_SCREEN_TRUE ? SMALL_SCREEN_FIXED_HEIGHT : nat_height);
+                                                  MIN (target_h, 420));
+      gtk_window_resize (GTK_WINDOW (priv->window),
+                         FIXED_WIDTH,
+                         target_h + 60);
     }
   else
     {
@@ -1130,7 +1167,7 @@ notebook_page_notify_cb (GtkNotebook              *notebook,
       gtk_scrolled_window_set_min_content_height (GTK_SCROLLED_WINDOW (priv->scrolled_window), MIN_ICON_VIEW_HEIGHT);
       gtk_window_resize (GTK_WINDOW (priv->window),
                          FIXED_WIDTH,
-                         nat_height);
+                         MIN (nat_height, max_content_h + 60));
     }
 }
 
@@ -1483,29 +1520,33 @@ static void
 update_small_screen_settings (GnomeControlCenter *self)
 {
   CcSmallScreen small;
+  gboolean monitor_changed;
+  gboolean state_changed;
 
-  update_monitor_number (self);
+  monitor_changed = update_monitor_number (self);
   small = is_small (self);
+  state_changed = (self->priv->small_screen != small);
 
   if (small == SMALL_SCREEN_TRUE)
     {
       gtk_window_set_resizable (GTK_WINDOW (self->priv->window), TRUE);
 
-      if (self->priv->small_screen != small)
+      if (state_changed)
         gtk_window_maximize (GTK_WINDOW (self->priv->window));
     }
   else
     {
-      if (self->priv->small_screen != small)
+      if (state_changed)
         gtk_window_unmaximize (GTK_WINDOW (self->priv->window));
 
-      gtk_window_set_resizable (GTK_WINDOW (self->priv->window), FALSE);
+      gtk_window_set_resizable (GTK_WINDOW (self->priv->window), TRUE);
     }
 
   self->priv->small_screen = small;
 
-  /* And update the minimum sizes */
-  notebook_page_notify_cb (GTK_NOTEBOOK (self->priv->notebook), NULL, self->priv);
+  /* Only re-apply auto-sizing on initial realize, monitor change, or small-screen transition */
+  if (monitor_changed || state_changed)
+    notebook_page_notify_cb (GTK_NOTEBOOK (self->priv->notebook), NULL, self->priv);
 }
 
 static gboolean

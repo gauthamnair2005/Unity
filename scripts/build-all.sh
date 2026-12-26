@@ -83,8 +83,8 @@ mkdir -p "$BUILD_DIR/src/unity-control-center"
 rsync -a --delete "$ROOT/unity-control-center/" "$BUILD_DIR/src/unity-control-center/"
 (
   cd "$BUILD_DIR/src/unity-control-center"
-  if [ ! -x ./configure ]; then
-    NOCONFIGURE=1 ./autogen.sh || autoreconf -fi
+  if [ ! -x ./configure ] || [ ./configure.ac -nt ./configure ]; then
+    autoreconf -fi || NOCONFIGURE=1 ./autogen.sh
   fi
   CFLAGS="$CFLAGS_SAFE" CXXFLAGS="$CXXFLAGS_SAFE" LDFLAGS="$LDFLAGS_SAFE" \
     ./configure \
