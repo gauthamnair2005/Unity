@@ -467,6 +467,7 @@ class UnityWaylandShell:
         self.dash_visible = False
         self.hud_visible = False
         self.overview_visible = False
+        self.active_dropdown = None
 
         # Load REAL Unity 7.8 artwork surfaces once
         self.sq_shadow = load_surface(f"{UNITY_ICONS}/squircle_shadow_62.png", 62, 62)
@@ -484,6 +485,7 @@ class UnityWaylandShell:
 
         self.prepare_launcher_tiles()
         self.apply_css()
+        self.build_dropdown_host()
         self.build_panel()
         self.build_launcher()
         self.build_tooltip()
@@ -732,30 +734,30 @@ class UnityWaylandShell:
         bar.pack_start(self.panel_title_lbl, False, False, 0)
 
         # Right: Exact Unity 7 Ambiance indicator order (right-to-left: Session, Clock, Sound, Battery, BT, En, Net, A11y)
-        sess_btn = Gtk.MenuButton()
+        sess_btn = Gtk.Button()
         sess_btn.set_image(Gtk.Image.new_from_icon_name("system-devices-panel", Gtk.IconSize.MENU))
-        sess_btn.set_popover(self.build_session_popover(sess_btn))
+        sess_btn.connect("clicked", lambda *_: self.toggle_dropdown("session", 4))
         bar.pack_end(sess_btn, False, False, 2)
 
         self.clock_lbl = Gtk.Label(label="5:42 PM")
-        clk_btn = Gtk.MenuButton()
+        clk_btn = Gtk.Button()
         clk_btn.add(self.clock_lbl)
-        clk_btn.set_popover(self.build_clock_popover(clk_btn))
+        clk_btn.connect("clicked", lambda *_: self.toggle_dropdown("clock", 26))
         bar.pack_end(clk_btn, False, False, 2)
 
-        snd_btn = Gtk.MenuButton()
+        snd_btn = Gtk.Button()
         snd_btn.set_image(Gtk.Image.new_from_icon_name("audio-volume-high-panel", Gtk.IconSize.MENU))
-        snd_btn.set_popover(self.build_sound_popover(snd_btn))
+        snd_btn.connect("clicked", lambda *_: self.toggle_dropdown("sound", 96))
         bar.pack_end(snd_btn, False, False, 1)
 
-        pwr_btn = Gtk.MenuButton()
+        pwr_btn = Gtk.Button()
         self.pwr_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
         self.pwr_icon = Gtk.Image.new_from_icon_name("battery-good-symbolic", Gtk.IconSize.MENU)
         self.pwr_lbl = Gtk.Label(label="")
         self.pwr_box.pack_start(self.pwr_icon, False, False, 0)
         self.pwr_box.pack_start(self.pwr_lbl, False, False, 0)
         pwr_btn.add(self.pwr_box)
-        pwr_btn.set_popover(self.build_power_popover(pwr_btn))
+        pwr_btn.connect("clicked", lambda *_: self.toggle_dropdown("power", 122))
         bar.pack_end(pwr_btn, False, False, 1)
 
         bt_btn = Gtk.Button()
@@ -770,9 +772,9 @@ class UnityWaylandShell:
         kbd_btn.connect("clicked", lambda *_: spawn_detached([f"{PREFIX}/bin/unity-control-center", "region"]))
         bar.pack_end(kbd_btn, False, False, 2)
 
-        net_btn = Gtk.MenuButton()
+        net_btn = Gtk.Button()
         net_btn.set_image(Gtk.Image.new_from_icon_name("network-wireless-signal-excellent-symbolic", Gtk.IconSize.MENU))
-        net_btn.set_popover(self.build_network_popover(net_btn))
+        net_btn.connect("clicked", lambda *_: self.toggle_dropdown("network", 190))
         bar.pack_end(net_btn, False, False, 1)
 
         a11y_btn = Gtk.Button()
@@ -782,25 +784,55 @@ class UnityWaylandShell:
 
         self.panel_win.show_all()
 
-    def _styled_popover(self, parent):
-        pop = Gtk.Popover.new(parent)
-        pop.get_style_context().add_class("unity-popover")
-        return pop
+    def build_dropdown_host(self):
+        """Dedicated LAYER_OVERLAY dropdown anchored strictly BELOW the 24px top panel (never clips above screen!)."""
+        self.dd_win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
+        self.dd_win.get_style_context().add_class("unity-popover")
+        self.dd_win.set_decorated(False)
+        GtkLayerShell.init_for_window(self.dd_win)
+        GtkLayerShell.set_layer(self.dd_win, GtkLayerShell.Layer.OVERLAY)
+        GtkLayerShell.set_anchor(self.dd_win, GtkLayerShell.Edge.TOP, True)
+        GtkLayerShell.set_anchor(self.dd_win, GtkLayerShell.Edge.RIGHT, True)
+        GtkLayerShell.set_margin(self.dd_win, GtkLayerShell.Edge.TOP, 25)
+        GtkLayerShell.set_margin(self.dd_win, GtkLayerShell.Edge.RIGHT, 4)
+        GtkLayerShell.set_keyboard_mode(self.dd_win, GtkLayerShell.KeyboardMode.EXCLUSIVE)
+        GtkLayerShell.set_namespace(self.dd_win, "unity-78-indicator-menu")
+        self.dd_win.connect("key-press-event", lambda _, ev: (self.hide_dropdown(), True)[1] if ev.keyval == Gdk.Key.Escape else False)
 
-    def build_network_popover(self, parent):
-        pop = self._styled_popover(parent)
+        self.dd_stack = Gtk.Stack()
+        self.dd_stack.add_named(self.build_network_box(), "network")
+        self.dd_stack.add_named(self.build_sound_box(), "sound")
+        self.dd_stack.add_named(self.build_power_box(), "power")
+        self.dd_stack.add_named(self.build_clock_box(), "clock")
+        self.dd_stack.add_named(self.build_session_box(), "session")
+        self.dd_win.add(self.dd_stack)
+
+    def toggle_dropdown(self, name: str, right_margin: int = 4):
+        if self.active_dropdown == name:
+            self.hide_dropdown()
+            return
+        self.hide_dash(); self.hide_hud(); self.hide_overview()
+        self.active_dropdown = name
+        GtkLayerShell.set_margin(self.dd_win, GtkLayerShell.Edge.RIGHT, right_margin)
+        self.dd_stack.set_visible_child_name(name)
+        self.dd_win.show_all()
+
+    def hide_dropdown(self):
+        if self.active_dropdown is not None:
+            self.active_dropdown = None
+            self.dd_win.hide()
+
+    def build_network_box(self):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         box.set_margin_top(10); box.set_margin_bottom(10); box.set_margin_start(12); box.set_margin_end(12)
         self.net_status_lbl = Gtk.Label(label="Network Connected", xalign=0)
         box.pack_start(self.net_status_lbl, False, False, 0)
         btn = Gtk.Button(label="Network Settings…")
-        btn.connect("clicked", lambda *_: (pop.popdown(), spawn_detached([f"{PREFIX}/bin/unity-control-center", "network"])))
+        btn.connect("clicked", lambda *_: (self.hide_dropdown(), spawn_detached([f"{PREFIX}/bin/unity-control-center", "network"])))
         box.pack_start(btn, False, False, 0)
-        box.show_all(); pop.add(box)
-        return pop
+        return box
 
-    def build_sound_popover(self, parent):
-        pop = self._styled_popover(parent)
+    def build_sound_box(self):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         box.set_margin_top(10); box.set_margin_bottom(10); box.set_margin_start(12); box.set_margin_end(12)
         box.pack_start(Gtk.Label(label="Output Volume", xalign=0), False, False, 0)
@@ -825,13 +857,11 @@ class UnityWaylandShell:
         box.pack_start(m_row, False, False, 0)
 
         b_set = Gtk.Button(label="Sound Settings…")
-        b_set.connect("clicked", lambda *_: (pop.popdown(), spawn_detached([f"{PREFIX}/bin/unity-control-center", "sound"])))
+        b_set.connect("clicked", lambda *_: (self.hide_dropdown(), spawn_detached([f"{PREFIX}/bin/unity-control-center", "sound"])))
         box.pack_start(b_set, False, False, 0)
-        box.show_all(); pop.add(box)
-        return pop
+        return box
 
-    def build_power_popover(self, parent):
-        pop = self._styled_popover(parent)
+    def build_power_box(self):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         box.set_margin_top(10); box.set_margin_bottom(10); box.set_margin_start(12); box.set_margin_end(12)
         self.bat_detail_lbl = Gtk.Label(label="Battery Status", xalign=0)
@@ -848,27 +878,23 @@ class UnityWaylandShell:
             box.pack_start(sc_b, False, False, 0)
 
         b_set = Gtk.Button(label="Power Settings…")
-        b_set.connect("clicked", lambda *_: (pop.popdown(), spawn_detached([f"{PREFIX}/bin/unity-control-center", "power"])))
+        b_set.connect("clicked", lambda *_: (self.hide_dropdown(), spawn_detached([f"{PREFIX}/bin/unity-control-center", "power"])))
         box.pack_start(b_set, False, False, 0)
-        box.show_all(); pop.add(box)
-        return pop
+        return box
 
-    def build_clock_popover(self, parent):
-        pop = self._styled_popover(parent)
+    def build_clock_box(self):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         box.set_margin_top(10); box.set_margin_bottom(10); box.set_margin_start(12); box.set_margin_end(12)
         box.pack_start(Gtk.Calendar(), False, False, 0)
         b_clk = Gtk.Button(label="Open Unity Clock…")
-        b_clk.connect("clicked", lambda *_: (pop.popdown(), spawn_detached([f"{PREFIX}/bin/unity-clock"])))
+        b_clk.connect("clicked", lambda *_: (self.hide_dropdown(), spawn_detached([f"{PREFIX}/bin/unity-clock"])))
         box.pack_start(b_clk, False, False, 0)
         b_dt = Gtk.Button(label="Time & Date Settings…")
-        b_dt.connect("clicked", lambda *_: (pop.popdown(), spawn_detached([f"{PREFIX}/bin/unity-control-center", "datetime"])))
+        b_dt.connect("clicked", lambda *_: (self.hide_dropdown(), spawn_detached([f"{PREFIX}/bin/unity-control-center", "datetime"])))
         box.pack_start(b_dt, False, False, 0)
-        box.show_all(); pop.add(box)
-        return pop
+        return box
 
-    def build_session_popover(self, parent):
-        pop = self._styled_popover(parent)
+    def build_session_box(self):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         box.set_margin_top(8); box.set_margin_bottom(8); box.set_margin_start(10); box.set_margin_end(10)
         items = [
@@ -888,10 +914,9 @@ class UnityWaylandShell:
             b = Gtk.Button(label=lbl)
             b.set_relief(Gtk.ReliefStyle.NONE)
             b.get_child().set_xalign(0)
-            b.connect("clicked", lambda _, f=fn: (pop.popdown(), f()))
+            b.connect("clicked", lambda _, f=fn: (self.hide_dropdown(), f()))
             box.pack_start(b, False, False, 0)
-        box.show_all(); pop.add(box)
-        return pop
+        return box
 
     def logout_session(self):
         spawn_detached(["labwc", "--exit"])
