@@ -345,14 +345,17 @@ pub fn run_drm(host_unity: bool) -> anyhow::Result<()> {
                 let target_mode = format!("{w}x{h}");
                 tracing::info!("Launching REAL Unity 7.8 session on hosted GLAMOR Xwayland {disp} (native mode {target_mode})");
                 let mut cmd = Command::new("/opt/unity-7.8/bin/unity-7.8-session");
-                // Keep WAYLAND_DISPLAY private to Xwayland so Electron/GTK/Qt apps (e.g. Antigravity,
-                // Chrome, Firefox) render inside Compiz + Unity 7.8 with Launcher, Top Panel,
-                // Global Menu, and HUD instead of opening fullscreen native Wayland surfaces on top!
+                // Keep WAYLAND_DISPLAY private to Xwayland and set XDG_SESSION_TYPE=x11 +
+                // libgtk-nocsd for hosted apps so Electron/Chromium (Antigravity, Chrome, VS Code),
+                // GTK, and Qt render inside Compiz + Unity 7.8 with classic decorations & menus!
                 cmd.env("DISPLAY", &disp)
                     .env_remove("WAYLAND_DISPLAY")
+                    .env("XDG_SESSION_TYPE", "x11")
                     .env("GDK_BACKEND", "x11")
                     .env("QT_QPA_PLATFORM", "xcb")
                     .env("ELECTRON_OZONE_PLATFORM_HINT", "x11")
+                    .env("GTK_CSD", "0")
+                    .env("LD_PRELOAD", "libgtk-nocsd.so.0")
                     .env("UNITY_78_WAYLAND_HOSTED", "1")
                     .env("UNITY_78_TARGET_MODE", &target_mode);
                 if let Some(ref xp) = xauth_path {

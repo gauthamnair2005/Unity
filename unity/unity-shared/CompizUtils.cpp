@@ -21,6 +21,8 @@
 #include <cairo-xlib.h>
 #include <cairo-xlib-xrender.h>
 #include <core/screen.h>
+#include <cstdlib>
+#include <cstring>
 #include <iostream>
 
 namespace unity
@@ -118,10 +120,25 @@ bool SimpleTextureQuad::SetY(int y)
 
 //
 
+namespace
+{
+bool UseImageBackedDecorations()
+{
+  static int cached = -1;
+  if (cached < 0)
+  {
+    const char* env = std::getenv("UNITY_78_WAYLAND_HOSTED");
+    cached = (env && std::strcmp(env, "1") == 0) ? 1 : 0;
+  }
+  return cached == 1;
+}
+} // namespace
+
 PixmapTexture::PixmapTexture(int w, int h)
  : pixmap_(0)
+ , image_backed_(UseImageBackedDecorations())
 {
-  if (w > 0 && h > 0)
+  if (w > 0 && h > 0 && !image_backed_)
   {
     pixmap_ = XCreatePixmap(screen->dpy(), screen->root(), w, h, PIXMAP_DEPTH);
     texture_ = GLTexture::bindPixmapToTexture(pixmap_, w, h, PIXMAP_DEPTH);
@@ -136,17 +153,37 @@ PixmapTexture::~PixmapTexture()
     XFreePixmap(screen->dpy(), pixmap_);
 }
 
+void PixmapTexture::UploadImageData(const unsigned char* data, int w, int h)
+{
+  if (!data || w <= 0 || h <= 0)
+    return;
+  texture_.clear();
+  texture_ = GLTexture::imageDataToTexture(reinterpret_cast<const char*>(data),
+                                           CompSize(w, h),
+                                           GL_BGRA,
+                                           GL_UNSIGNED_BYTE);
+}
+
 //
 
 CairoContext::CairoContext(int w, int h, double scale)
   : pixmap_texture_(std::make_shared<PixmapTexture>(w, h))
   , surface_(nullptr)
   , cr_(nullptr)
+  , img_width_(w)
+  , img_height_(h)
 {
-  Screen *xscreen = ScreenOfDisplay(screen->dpy(), screen->screenNum());
-  XRenderPictFormat* format = XRenderFindStandardFormat(screen->dpy(), PictStandardARGB32);
-  surface_ = cairo_xlib_surface_create_with_xrender_format(screen->dpy(), pixmap_texture_->pixmap(),
-                                                           xscreen, format, w, h);
+  if (pixmap_texture_->is_image_backed())
+  {
+    surface_ = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+  }
+  else
+  {
+    Screen *xscreen = ScreenOfDisplay(screen->dpy(), screen->screenNum());
+    XRenderPictFormat* format = XRenderFindStandardFormat(screen->dpy(), PictStandardARGB32);
+    surface_ = cairo_xlib_surface_create_with_xrender_format(screen->dpy(), pixmap_texture_->pixmap(),
+                                                             xscreen, format, w, h);
+  }
   cairo_surface_set_device_scale(surface_, scale, scale);
 
   cr_ = cairo_create(surface_);
@@ -156,8 +193,19 @@ CairoContext::CairoContext(int w, int h, double scale)
   cairo_restore(cr_);
 }
 
+void CairoContext::SyncToTexture() const
+{
+  if (!pixmap_texture_ || !pixmap_texture_->is_image_backed() || !surface_)
+    return;
+  cairo_surface_flush(surface_);
+  const unsigned char* data = cairo_image_surface_get_data(surface_);
+  pixmap_texture_->UploadImageData(data, img_width_, img_height_);
+}
+
 CairoContext::~CairoContext()
 {
+  SyncToTexture();
+
   if (cr_)
     cairo_destroy(cr_);
 
@@ -167,11 +215,15 @@ CairoContext::~CairoContext()
 
 int CairoContext::width() const
 {
+  if (pixmap_texture_ && pixmap_texture_->is_image_backed())
+    return cairo_image_surface_get_width(surface_);
   return cairo_xlib_surface_get_width(surface_);
 }
 
 int CairoContext::height() const
 {
+  if (pixmap_texture_ && pixmap_texture_->is_image_backed())
+    return cairo_image_surface_get_height(surface_);
   return cairo_xlib_surface_get_height(surface_);
 }
 

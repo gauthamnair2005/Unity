@@ -93,9 +93,12 @@ struct PixmapTexture : SimpleTexture
   ~PixmapTexture();
 
   Pixmap pixmap() const { return pixmap_; }
+  bool is_image_backed() const { return image_backed_; }
+  void UploadImageData(const unsigned char* data, int width, int height);
 
 private:
   Pixmap pixmap_;
+  bool image_backed_;
 };
 
 struct CairoContext
@@ -106,17 +109,21 @@ struct CairoContext
   int width() const;
   int height() const;
 
-  PixmapTexture::Ptr const& texture() const { return pixmap_texture_; }
+  PixmapTexture::Ptr const& texture() const { SyncToTexture(); return pixmap_texture_; }
   cairo_t* context() const { return cr_; }
 
   operator cairo_t*() const { return cr_; }
-  operator PixmapTexture::Ptr() const { return pixmap_texture_; }
-  operator SimpleTexture::Ptr() const { return pixmap_texture_; }
+  operator PixmapTexture::Ptr() const { SyncToTexture(); return pixmap_texture_; }
+  operator SimpleTexture::Ptr() const { SyncToTexture(); return pixmap_texture_; }
 
 private:
+  void SyncToTexture() const;
+
   PixmapTexture::Ptr pixmap_texture_;
   cairo_surface_t* surface_;
   cairo_t *cr_;
+  int img_width_;
+  int img_height_;
 };
 
 enum class WindowFilter

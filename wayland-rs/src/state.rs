@@ -129,6 +129,8 @@ pub struct UnityState {
     pub host_unity_mode: bool,
     pub hosted_x_display: Option<String>,
     pub hosted_x_auth: Option<String>,
+    pub host_xwl_has_pointer: bool,
+    pub host_pointer_reenter: bool,
     pub cursor_status: CursorImageStatus,
     pub led_caps: bool,
     pub led_num: bool,
@@ -231,6 +233,8 @@ impl UnityState {
             host_unity_mode: false,
             hosted_x_display: None,
             hosted_x_auth: None,
+            host_xwl_has_pointer: false,
+            host_pointer_reenter: true,
             cursor_status: CursorImageStatus::default_named(),
             led_caps: false,
             led_num: false,
@@ -298,6 +302,15 @@ impl UnityState {
                     self.ui.dash_preview = Some(prev);
                     self.overlay_dirty = true;
                 }
+            }
+        }
+
+        if self.host_unity_mode && !self.host_xwl_has_pointer && self.start_time.elapsed() >= Duration::from_millis(800) {
+            if !self.space.elements().next().is_none() {
+                self.host_xwl_has_pointer = true;
+                self.host_pointer_reenter = true;
+                let t = self.start_time.elapsed().as_millis() as u32;
+                self.update_pointer(self.pointer_pos.x, self.pointer_pos.y, t);
             }
         }
 
@@ -1005,12 +1018,13 @@ impl UnityState {
                 }
 
                 if self.host_unity_mode {
-                    // Ensure Xwayland has pointer focus even if user clicks before moving mouse
-                    let need_focus = self
-                        .seat
-                        .get_pointer()
-                        .map(|p| p.current_focus().is_none())
-                        .unwrap_or(false);
+                    // Ensure Xwayland has received a real wl_pointer.enter BEFORE forwarding clicks!
+                    let need_focus = self.host_pointer_reenter
+                        || self
+                            .seat
+                            .get_pointer()
+                            .map(|p| p.current_focus().is_none())
+                            .unwrap_or(false);
                     if need_focus {
                         self.update_pointer(self.pointer_pos.x, self.pointer_pos.y, time);
                     }
@@ -1104,6 +1118,13 @@ impl UnityState {
                     .map(|t| (t.wl_surface().clone(), Point::<f64, Logical>::from((0.0, 0.0))))
             });
             if let Some(ptr) = self.seat.get_pointer() {
+                // If Xwayland bound wl_pointer AFTER initial focus was set, force a clean leave+enter
+                // so wl_pointer.enter is guaranteed to be sent over the wire to Xwayland!
+                if self.host_pointer_reenter && under.is_some() {
+                    self.host_pointer_reenter = false;
+                    ptr.motion(self, None, &MotionEvent { location: self.pointer_pos, serial: SERIAL_COUNTER.next_serial(), time });
+                    ptr.frame(self);
+                }
                 ptr.motion(self, under, &MotionEvent { location: self.pointer_pos, serial, time });
                 ptr.frame(self);
             }
@@ -1518,10 +1539,6 @@ impl CompositorHandler for UnityState {
                         kb.set_focus(self, Some(surface.clone()), serial);
                     }
                 }
-                if self.seat.get_pointer().map(|p| p.current_focus().is_none()).unwrap_or(false) {
-                    let t = self.start_time.elapsed().as_millis() as u32;
-                    self.update_pointer(self.pointer_pos.x, self.pointer_pos.y, t);
-                }
             }
             self.update_active_title();
             self.overlay_dirty = true;
@@ -1547,6 +1564,12 @@ impl SeatHandler for UnityState {
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
         self.cursor_status = image;
+        // Xwayland calls wl_pointer.set_cursor immediately after binding wl_pointer;
+        // trigger a fresh wl_pointer.enter on the next motion/click so xwl_seat->focus_window is set!
+        if self.host_unity_mode && !self.host_xwl_has_pointer {
+            self.host_xwl_has_pointer = true;
+            self.host_pointer_reenter = true;
+        }
     }
 }
 
@@ -1584,16 +1607,9 @@ impl XdgShellHandler for UnityState {
             if let Some(kb) = self.seat.get_keyboard() {
                 kb.set_focus(self, Some(surface.wl_surface().clone()), serial);
             }
-            if let Some(ptr) = self.seat.get_pointer() {
-                let loc = self.pointer_pos;
-                let t = self.start_time.elapsed().as_millis() as u32;
-                ptr.motion(
-                    self,
-                    Some((surface.wl_surface().clone(), (0.0, 0.0).into())),
-                    &MotionEvent { location: loc, serial, time: t },
-                );
-                ptr.frame(self);
-            }
+            // Do NOT prematurely call ptr.motion() here before Xwayland binds wl_seat.get_pointer(),
+            // otherwise Smithay caches current_focus=Some(...) without sending wl_pointer.enter!
+            self.host_pointer_reenter = true;
             return;
         }
         surface.with_pending_state(|s| {

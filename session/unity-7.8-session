@@ -29,15 +29,18 @@ export UNITY_DEFAULT_PROFILE="unity-7.8"
 export UNITY_78_SESSION="1"
 
 # When hosted inside our Rust Wayland DRM compositor (--host-unity), keep WAYLAND_DISPLAY
-# private to Xwayland so Electron/GTK/Qt apps render inside Compiz + Unity 7.8 (keeping
-# Launcher, Top Panel, Global Menu, and HUD intact).
+# private to Xwayland and advertise XDG_SESSION_TYPE=x11 + libgtk-nocsd so Electron/GTK/Qt apps
+# (Antigravity, Chrome, Files, Terminal) render cleanly inside Compiz + Unity 7.8!
 if [[ "${UNITY_78_WAYLAND_HOSTED:-}" == "1" ]]; then
   unset WAYLAND_DISPLAY
+  export XDG_SESSION_TYPE="x11"
   export ELECTRON_OZONE_PLATFORM_HINT="x11"
-  dbus-update-activation-environment --systemd WAYLAND_DISPLAY= ELECTRON_OZONE_PLATFORM_HINT 2>/dev/null || true
+  export GTK_CSD="0"
+  export LD_PRELOAD="libgtk-nocsd.so.0"
+  dbus-update-activation-environment --systemd WAYLAND_DISPLAY= XDG_SESSION_TYPE ELECTRON_OZONE_PLATFORM_HINT GTK_CSD LD_PRELOAD 2>/dev/null || true
 fi
 
-dbus-update-activation-environment --systemd   PATH LD_LIBRARY_PATH XDG_DATA_DIRS XDG_CONFIG_DIRS   XDG_CURRENT_DESKTOP DESKTOP_SESSION GDMSESSION   UBUNTU_MENUPROXY APPMENU_DISPLAY_BOTH GTK_MODULES QT_QPA_PLATFORMTHEME   GDK_BACKEND QT_QPA_PLATFORM ELECTRON_OZONE_PLATFORM_HINT UNITY_78_WAYLAND_HOSTED UNITY_78_TARGET_MODE   GNOME_DESKTOP_SESSION_ID   COMPIZ_CONFIG_PROFILE COMPIZ_PLUGIN_DIR COMPIZ_METADATA_PATH   UNITY_DEFAULT_PROFILE UNITY_78_SESSION DISPLAY XAUTHORITY
+dbus-update-activation-environment --systemd   PATH LD_LIBRARY_PATH XDG_DATA_DIRS XDG_CONFIG_DIRS   XDG_CURRENT_DESKTOP DESKTOP_SESSION GDMSESSION XDG_SESSION_TYPE   UBUNTU_MENUPROXY APPMENU_DISPLAY_BOTH GTK_MODULES QT_QPA_PLATFORMTHEME   GDK_BACKEND QT_QPA_PLATFORM ELECTRON_OZONE_PLATFORM_HINT GTK_CSD LD_PRELOAD UNITY_78_WAYLAND_HOSTED UNITY_78_TARGET_MODE   GNOME_DESKTOP_SESSION_ID   COMPIZ_CONFIG_PROFILE COMPIZ_PLUGIN_DIR COMPIZ_METADATA_PATH   UNITY_DEFAULT_PROFILE UNITY_78_SESSION DISPLAY XAUTHORITY
 
 # Under Rust Wayland DRM host mode, Xwayland advertises a synthetic 5120x2880 (+) preferred mode
 # which causes unity-settings-daemon to shrink the UI by ~3.75x. Lock XWAYLAND0 to the native DRM
