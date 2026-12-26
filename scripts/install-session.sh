@@ -78,6 +78,24 @@ install -m 755 "$ROOT/wayland/unity-78-wl-apply-config" "$PREFIX/libexec/unity-7
 install -m 755 "$ROOT/apps/unity-gestures/unity-78-gestures" "$PREFIX/libexec/unity-78-gestures"
 install -d "$PREFIX/share/themes/Unity-7.8-Ambiance/openbox-3"
 install -m 644 "$ROOT/wayland/theme/openbox-3/themerc" "$PREFIX/share/themes/Unity-7.8-Ambiance/openbox-3/themerc"
+# Bundle real Ambiance Metacity PNG titlebar buttons for pixel-exact Unity 7.5 Wayland window borders
+if [ -d /usr/share/themes/Ambiance/metacity-1 ]; then
+  AMB=/usr/share/themes/Ambiance/metacity-1
+  TDIR="$PREFIX/share/themes/Unity-7.8-Ambiance/openbox-3"
+  install -m 644 "$AMB/close_focused_normal.png" "$TDIR/close-active.png"
+  install -m 644 "$AMB/close_focused_prelight.png" "$TDIR/close_hover-active.png"
+  install -m 644 "$AMB/close_unfocused.png" "$TDIR/close-inactive.png"
+  install -m 644 "$AMB/close_unfocused_prelight.png" "$TDIR/close_hover-inactive.png"
+  install -m 644 "$AMB/minimize_focused_normal.png" "$TDIR/iconify-active.png"
+  install -m 644 "$AMB/minimize_focused_prelight.png" "$TDIR/iconify_hover-active.png"
+  install -m 644 "$AMB/minimize_unfocused.png" "$TDIR/iconify-inactive.png"
+  install -m 644 "$AMB/maximize_focused_normal.png" "$TDIR/max-active.png"
+  install -m 644 "$AMB/maximize_focused_prelight.png" "$TDIR/max_hover-active.png"
+  install -m 644 "$AMB/maximize_unfocused.png" "$TDIR/max-inactive.png"
+  install -m 644 "$AMB/unmaximize_focused_normal.png" "$TDIR/max_toggled-active.png"
+  install -m 644 "$AMB/unmaximize_focused_prelight.png" "$TDIR/max_toggled_hover-active.png"
+  install -m 644 "$AMB/unmaximize_unfocused.png" "$TDIR/max_toggled-inactive.png"
+fi
 
 # Dedicated unity-78-* systemd user units
 install -d /usr/lib/systemd/user /usr/lib/systemd/user/unity-78-scope-home.service.d

@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
 """
-Unity 7.8.1 Native Wayland Shell (Pure GTK3 + libgtk-layer-shell — Zero X11, Zero Lomiri)
-100% faithful Unity 7.5/7.8 UI on Wayland:
-  - 24px Ambiance Top Panel (Global Menu, HUD, Workspace pill, Network, Sound+Music, Power+Brightness, Clock, Session)
-  - 58px Chameleon Left Launcher (Dynamic Host OS Logo BFB, Squircle Tiles, Expo, Trash)
-  - Translucent Frosted Unity Dash (Connected to unity-78-scopes.sock, full hierarchy, on-demand hydration, zero disk cache)
-  - Classic Unity HUD Overlay & 4-Desktop Expo Overview
+Unity 7.8.1 Native Wayland Shell — Pixel-Faithful Unity 7.5/7.8 UI on Pure Wayland
+Uses the REAL Unity 7.8 artwork assets (/opt/unity-7.8/share/unity/icons/) via Cairo + GTK3 + libgtk-layer-shell:
+  - 24px Ambiance Top Panel (exact #565550 -> #3D3C38 gradient, active title, authentic Ambiance monochrome indicators)
+  - 66px Chameleon Left Launcher (exact squircle_shadow/base/shine/edge/glow PNGs, icon-color tinting, GSettings favorites,
+    dynamic Host OS Logo BFB, live running white triangle pips, Unity-style dark pointer tooltip)
+  - Translucent Chameleon Unity Dash (real dash_sheen.png + dash_noise.png + border tiles, search_magnify.svg,
+    borderless vertical icon-over-label grid, real monochrome lens-nav SVG bottom bar, on-demand hydration preview)
+  - Classic Unity 7 HUD Overlay & 4-Desktop Expo Grid
+Zero X11, Zero Lomiri.
 """
 
 import configparser
 import gc
 import glob
 import json
+import math
 import os
 import re
 import signal
@@ -20,7 +24,9 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 
+import cairo
 import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
@@ -29,31 +35,33 @@ gi.require_version("GtkLayerShell", "0.1")
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, GtkLayerShell, Pango
 
 PREFIX = "/opt/unity-7.8"
+UNITY_ICONS = f"{PREFIX}/share/unity/icons"
+PLACES_ICONS = "/usr/share/icons/unity-icon-theme/places/svg"
 RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
 WL_SOCK = os.path.join(RUNTIME_DIR, "unity-78-wl.sock")
 SCOPE_SOCK = os.path.join(RUNTIME_DIR, "unity-78-scopes.sock")
 CFG_DIR = os.path.expanduser("~/.config/unity-7.8")
 TWEAK_PATH = os.path.join(CFG_DIR, "tweak.json")
 
-ALL_SCOPES = [
-    ("home", "Home", "go-home-symbolic"),
-    ("applications", "Apps", "view-app-grid-symbolic"),
-    ("files", "Files", "folder-symbolic"),
-    ("knowledge", "Wiki", "accessories-dictionary-symbolic"),
-    ("photos", "Photos", "camera-photo-symbolic"),
-    ("news", "News", "emblem-documents-symbolic"),
-    ("chat", "AI Chat", "user-available-symbolic"),
-    ("weather", "Weather", "weather-clear-symbolic"),
-    ("video", "Video", "video-x-generic-symbolic"),
-    ("music", "Music", "audio-x-generic-symbolic"),
-    ("amazon", "Shop", "emblem-favorite-symbolic"),
-    ("books", "Books", "accessories-text-editor-symbolic"),
-    ("recipes", "Recipes", "applications-other-symbolic"),
+LENS_DEFS = [
+    ("home", "Home", f"{UNITY_ICONS}/lens-nav-home.svg"),
+    ("applications", "Applications", f"{UNITY_ICONS}/lens-nav-app.svg"),
+    ("files", "Files & Folders", f"{UNITY_ICONS}/lens-nav-file.svg"),
+    ("knowledge", "Wikipedia", f"{PLACES_ICONS}/service-wikipedia.svg"),
+    ("photos", "Photos", f"{UNITY_ICONS}/lens-nav-photo.svg"),
+    ("news", "News", f"{PLACES_ICONS}/group-news.svg"),
+    ("chat", "AI Chat", f"{UNITY_ICONS}/lens-nav-people.svg"),
+    ("weather", "Weather", f"{PLACES_ICONS}/service-openweathermap.svg"),
+    ("video", "Videos", f"{UNITY_ICONS}/lens-nav-video.svg"),
+    ("music", "Music", f"{UNITY_ICONS}/lens-nav-music.svg"),
+    ("amazon", "Shopping", f"{PLACES_ICONS}/service-amazon.svg"),
+    ("books", "Books", f"{PLACES_ICONS}/group-books.svg"),
+    ("recipes", "Recipes", f"{PLACES_ICONS}/group-recipes.svg"),
 ]
 
 REMOTE_PRIORITY = [
-    ("knowledge", "Reference — Wikipedia"),
-    ("photos", "Photos & Pictures"),
+    ("knowledge", "Reference"),
+    ("photos", "Photos"),
     ("news", "News"),
     ("chat", "AI Chat"),
     ("weather", "Weather"),
@@ -65,12 +73,19 @@ REMOTE_PRIORITY = [
 ]
 
 
+def enable_rgba(win: Gtk.Window):
+    screen = win.get_screen()
+    visual = screen.get_rgba_visual()
+    if visual is not None and screen.is_composited():
+        win.set_visual(visual)
+    win.set_app_paintable(True)
+
+
 def load_tweak() -> dict:
     d = {
         "launcher_size": "48",
-        "launcher_opacity": "0.86",
-        "launcher_position": "Left",
-        "panel_opacity": "0.94",
+        "launcher_opacity": "0.78",
+        "panel_opacity": "0.96",
         "desktops_count": "4",
     }
     try:
@@ -83,8 +98,63 @@ def load_tweak() -> dict:
     return d
 
 
-def resolve_host_os_logo(size: int = 34) -> GdkPixbuf.Pixbuf:
-    """Dynamic Host OS Logo resolver matching Unity 7.8 HostLogoResolver.h."""
+def load_surface(path: str, w: int = 0, h: int = 0):
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        if w > 0 and h > 0:
+            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, w, h, True)
+        else:
+            pb = GdkPixbuf.Pixbuf.new_from_file(path)
+        return Gdk.cairo_surface_create_from_pixbuf(pb, 1, None)
+    except Exception:
+        return None
+
+
+def compute_pixbuf_avg_color(pb: GdkPixbuf.Pixbuf, default=(0.45, 0.25, 0.35)):
+    """Computes average saturated RGB for Unity 7 squircle tile backdrop tinting."""
+    try:
+        tiny = pb.scale_simple(16, 16, GdkPixbuf.InterpType.BILINEAR)
+        pixels = tiny.get_pixels()
+        n_ch = tiny.get_n_channels()
+        rowstride = tiny.get_rowstride()
+        r_sum = g_sum = b_sum = cnt = 0.0
+        for y in range(16):
+            off = y * rowstride
+            for x in range(16):
+                idx = off + x * n_ch
+                a = pixels[idx + 3] if n_ch == 4 else 255
+                if a < 80:
+                    continue
+                r, g, b = pixels[idx], pixels[idx + 1], pixels[idx + 2]
+                # Skip near-black / near-white pixels to get vibrant Unity tile color
+                if (r + g + b) < 40 or (r + g + b) > 720:
+                    continue
+                r_sum += r; g_sum += g; b_sum += b; cnt += 1.0
+        if cnt > 0:
+            return (r_sum / (cnt * 255.0), g_sum / (cnt * 255.0), b_sum / (cnt * 255.0))
+    except Exception:
+        pass
+    return default
+
+
+def compute_wallpaper_chameleon():
+    """Exact Unity 7 wallpaper-adaptive dark chameleon tint from org.gnome.desktop.background."""
+    try:
+        s = Gio.Settings.new("org.gnome.desktop.background")
+        uri = s.get_string("picture-uri") or ""
+        path = urllib.parse.unquote(uri[7:]) if uri.startswith("file://") else uri
+        if path and os.path.isfile(path):
+            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, 64, 64, False)
+            r, g, b = compute_pixbuf_avg_color(pb, (0.28, 0.12, 0.24))
+            # Unity 7 darkens average wallpaper color into rich dark frosted tint
+            return (r * 0.42 + 0.05, g * 0.42 + 0.04, b * 0.42 + 0.06)
+    except Exception:
+        pass
+    return (0.17, 0.07, 0.15)
+
+
+def resolve_host_os_logo(size: int = 38) -> GdkPixbuf.Pixbuf:
     candidates = []
     try:
         with open("/etc/os-release", "r", encoding="utf-8") as f:
@@ -99,7 +169,7 @@ def resolve_host_os_logo(size: int = 34) -> GdkPixbuf.Pixbuf:
                         candidates.extend([f"distributor-logo-{val}", f"{val}-logo", val])
     except Exception:
         pass
-    candidates.extend(["distributor-logo", "start-here", "start-here-symbolic"])
+    candidates.extend(["distributor-logo", "start-here", f"{UNITY_ICONS}/launcher_bfb.png"])
 
     theme = Gtk.IconTheme.get_default()
     for name in candidates:
@@ -113,10 +183,10 @@ def resolve_host_os_logo(size: int = 34) -> GdkPixbuf.Pixbuf:
                 return theme.load_icon(name, size, Gtk.IconLookupFlags.FORCE_SIZE)
             except Exception:
                 continue
-    return theme.load_icon("start-here-symbolic", size, Gtk.IconLookupFlags.FORCE_SIZE)
+    return GdkPixbuf.Pixbuf.new_from_file_at_scale(f"{UNITY_ICONS}/launcher_bfb.png", size, size, True)
 
 
-def load_icon_pixbuf(name: str, size: int = 38) -> GdkPixbuf.Pixbuf:
+def load_icon_pixbuf(name: str, size: int = 42) -> GdkPixbuf.Pixbuf:
     theme = Gtk.IconTheme.get_default()
     if name and name.startswith("/") and os.path.isfile(name):
         try:
@@ -134,37 +204,106 @@ def load_icon_pixbuf(name: str, size: int = 38) -> GdkPixbuf.Pixbuf:
         return GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8, size, size)
 
 
-def query_scope_daemon(payload: dict, timeout: float = 3.5) -> dict:
-    if not os.path.exists(SCOPE_SOCK):
-        return {}
+def find_desktop_file(desktop_id: str):
+    for d in (
+        f"{PREFIX}/share/applications",
+        os.path.expanduser("~/.local/share/applications"),
+        "/usr/share/applications",
+        "/var/lib/snapd/desktop/applications",
+    ):
+        fp = os.path.join(d, desktop_id)
+        if os.path.isfile(fp):
+            return fp
+    return None
+
+
+def parse_desktop_entry(fp: str):
+    cp = configparser.ConfigParser(interpolation=None)
     try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.settimeout(timeout)
-            s.connect(SCOPE_SOCK)
-            s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
-            chunks = []
-            while True:
-                buf = s.recv(65536)
-                if not buf:
-                    break
-                chunks.append(buf)
-                if b"\n" in buf:
-                    break
-            raw = b"".join(chunks).decode("utf-8", errors="ignore").strip()
-            return json.loads(raw) if raw else {}
+        cp.read(fp, encoding="utf-8")
+        if not cp.has_section("Desktop Entry"):
+            return None
+        sec = cp["Desktop Entry"]
+        name = sec.get("Name", "").strip()
+        exec_cmd = sec.get("Exec", "").strip()
+        if not name or not exec_cmd:
+            return None
+        clean_exec = re.sub(r"%[fFuUdDnNickvm]", "", exec_cmd).strip()
+        return {
+            "id": os.path.basename(fp),
+            "name": name,
+            "comment": sec.get("Comment", ""),
+            "icon": sec.get("Icon", "application-x-executable"),
+            "exec": clean_exec,
+            "bin": os.path.basename(clean_exec.split()[0]) if clean_exec.split() else "",
+            "keywords": (name + " " + sec.get("Comment", "") + " " + sec.get("Keywords", "")).lower(),
+        }
     except Exception:
-        return {}
+        return None
+
+
+def load_launcher_favorites():
+    """Reads the user's ACTUAL Unity GSettings favorites so Wayland Launcher matches X11 1:1."""
+    favs = []
+    try:
+        src = Gio.SettingsSchemaSource.get_default()
+        if src and src.lookup("com.canonical.Unity.Launcher", True):
+            s = Gio.Settings.new("com.canonical.Unity.Launcher")
+            favs = list(s.get_strv("favorites"))
+    except Exception:
+        pass
+
+    items = []
+    seen = set()
+    # Map host nemo/nautilus/control-center to Unity 7.8 native binaries!
+    remaps = {
+        "nemo.desktop": "unity-files.desktop",
+        "org.gnome.Nemo.desktop": "unity-files.desktop",
+        "org.gnome.Nautilus.desktop": "unity-files.desktop",
+        "unity-control-center.desktop": "unity-control-center.desktop",
+    }
+
+    for entry in favs:
+        if entry.startswith("application://"):
+            did = entry[len("application://"):]
+            did = remaps.get(did, did)
+            if did in seen:
+                continue
+            fp = find_desktop_file(did)
+            if fp:
+                info = parse_desktop_entry(fp)
+                if info:
+                    seen.add(did)
+                    items.append(info)
+        elif entry == "unity://expo-icon":
+            items.append({"id": "unity://expo-icon", "name": "Workspace Switcher", "icon": "workspace-switcher-top-left", "exec": "__EXPO__", "bin": ""})
+
+    if not items:
+        for did in (
+            "unity-files.desktop",
+            "firefox.desktop",
+            "org.gnome.Terminal.desktop",
+            "unity-clock.desktop",
+            "unity-calculator.desktop",
+            "unity-control-center.desktop",
+            "unity-tweak-tool.desktop",
+        ):
+            fp = find_desktop_file(did)
+            if fp:
+                info = parse_desktop_entry(fp)
+                if info:
+                    items.append(info)
+    return items
 
 
 def index_local_apps() -> list:
     apps = []
     seen = set()
-    dirs = [
+    for d in (
         f"{PREFIX}/share/applications",
         os.path.expanduser("~/.local/share/applications"),
         "/usr/share/applications",
-    ]
-    for d in dirs:
+    ):
         if not os.path.isdir(d):
             continue
         for fp in sorted(glob.glob(os.path.join(d, "*.desktop"))):
@@ -181,18 +320,10 @@ def index_local_apps() -> list:
                     continue
                 if sec.get("Type", "") != "Application":
                     continue
-                name = sec.get("Name", "").strip()
-                exec_cmd = sec.get("Exec", "").strip()
-                if not name or not exec_cmd:
-                    continue
-                seen.add(base)
-                apps.append({
-                    "name": name,
-                    "comment": sec.get("Comment", ""),
-                    "icon": sec.get("Icon", "application-x-executable"),
-                    "exec": re.sub(r"%[fFuUdDnNickvm]", "", exec_cmd).strip(),
-                    "keywords": (name + " " + sec.get("Comment", "") + " " + sec.get("Keywords", "")).lower(),
-                })
+                info = parse_desktop_entry(fp)
+                if info:
+                    seen.add(base)
+                    apps.append(info)
             except Exception:
                 continue
     return apps
@@ -227,6 +358,28 @@ def find_local_files(query: str, limit: int = 8) -> list:
     return hits
 
 
+def query_scope_daemon(payload: dict, timeout: float = 3.0) -> dict:
+    if not os.path.exists(SCOPE_SOCK):
+        return {}
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(SCOPE_SOCK)
+            s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+            chunks = []
+            while True:
+                buf = s.recv(65536)
+                if not buf:
+                    break
+                chunks.append(buf)
+                if b"\n" in buf:
+                    break
+            raw = b"".join(chunks).decode("utf-8", errors="ignore").strip()
+            return json.loads(raw) if raw else {}
+    except Exception:
+        return {}
+
+
 def read_backlight():
     for d in sorted(glob.glob("/sys/class/backlight/*")):
         try:
@@ -246,7 +399,6 @@ def set_backlight_pct(dev_dir: str, pct: int, mx: int):
         with open(os.path.join(dev_dir, "brightness"), "w") as f:
             f.write(str(val))
     except Exception:
-        # Fallback via brightnessctl or gdbus if present
         subprocess.Popen(["brightnessctl", "set", f"{pct}%"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
@@ -277,6 +429,17 @@ def set_volume_pct(pct: int):
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def running_process_names() -> set:
+    names = set()
+    try:
+        out = subprocess.check_output(["ps", "-u", str(os.getuid()), "-o", "comm="], text=True, stderr=subprocess.DEVNULL)
+        for line in out.splitlines():
+            names.add(line.strip().lower())
+    except Exception:
+        pass
+    return names
+
+
 def spawn_detached(cmd):
     try:
         if isinstance(cmd, str):
@@ -292,7 +455,11 @@ def spawn_detached(cmd):
 class UnityWaylandShell:
     def __init__(self):
         self.tweak = load_tweak()
+        self.chameleon = compute_wallpaper_chameleon()
         self.apps_index = index_local_apps()
+        self.launcher_items = []
+        self.hover_idx = -1
+        self.running_bins = set()
         self.current_desktop = 1
         self.desktops_total = max(1, int(self.tweak.get("desktops_count", "4")))
         self.active_lens = "home"
@@ -301,156 +468,247 @@ class UnityWaylandShell:
         self.hud_visible = False
         self.overview_visible = False
 
+        # Load REAL Unity 7.8 artwork surfaces once
+        self.sq_shadow = load_surface(f"{UNITY_ICONS}/squircle_shadow_62.png", 62, 62)
+        self.sq_base = load_surface(f"{UNITY_ICONS}/squircle_base_54.png", 54, 54)
+        self.sq_shine = load_surface(f"{UNITY_ICONS}/squircle_shine_54.png", 54, 54)
+        self.sq_edge = load_surface(f"{UNITY_ICONS}/squircle_edge_54.png", 54, 54)
+        self.sq_glow = load_surface(f"{UNITY_ICONS}/squircle_glow_62.png", 62, 62)
+        self.pip_running = load_surface(f"{UNITY_ICONS}/launcher_pip_ltr_19.svg", 7, 16)
+        self.arrow_active = load_surface(f"{UNITY_ICONS}/launcher_arrow_ltr_19.svg", 7, 16)
+        self.dash_sheen = load_surface(f"{UNITY_ICONS}/dash_sheen.png")
+        self.dash_noise = load_surface(f"{UNITY_ICONS}/dash_noise.png")
+
+        self.bg_settings = Gio.Settings.new("org.gnome.desktop.background")
+        self.bg_settings.connect("changed::picture-uri", lambda *_: self.refresh_chameleon())
+
+        self.prepare_launcher_tiles()
         self.apply_css()
         self.build_panel()
         self.build_launcher()
+        self.build_tooltip()
         self.build_dash()
         self.build_hud()
         self.build_overview()
         self.start_ipc_server()
 
         GLib.timeout_add_seconds(1, self.tick_clock)
-        GLib.timeout_add_seconds(5, self.tick_indicators)
+        GLib.timeout_add_seconds(3, self.tick_status)
         self.tick_clock()
-        self.tick_indicators()
+        self.tick_status()
+
+    def refresh_chameleon(self):
+        self.chameleon = compute_wallpaper_chameleon()
+        self.apply_css()
+        self.launcher_da.queue_draw()
+        if self.dash_visible:
+            self.dash_win.queue_draw()
+
+    def prepare_launcher_tiles(self):
+        self.launcher_items = []
+        # 1. Top BFB tile with Dynamic Host OS Logo (exact Unity 7.8 orange/chameleon squircle)
+        bfb_pb = resolve_host_os_logo(38)
+        self.launcher_items.append({
+            "kind": "bfb",
+            "name": "Search your computer",
+            "exec": "__DASH__",
+            "bin": "",
+            "pixbuf": bfb_pb,
+            "color": (0.88, 0.32, 0.12),
+        })
+        # 2. User's ACTUAL Unity Launcher favorites from GSettings!
+        for fav in load_launcher_favorites():
+            pb = load_icon_pixbuf(fav["icon"], 40)
+            self.launcher_items.append({
+                "kind": "app",
+                "name": fav["name"],
+                "exec": fav["exec"],
+                "bin": fav["bin"].lower(),
+                "pixbuf": pb,
+                "color": compute_pixbuf_avg_color(pb),
+            })
+        # 3. Trash pinned at bottom
+        trash_pb = load_icon_pixbuf("user-trash", 40)
+        self.trash_tile = {
+            "kind": "trash",
+            "name": "Trash",
+            "exec": [f"{PREFIX}/bin/unity-files", "--trash"],
+            "bin": "",
+            "pixbuf": trash_pb,
+            "color": (0.38, 0.38, 0.40),
+        }
 
     def apply_css(self):
-        p_op = self.tweak.get("panel_opacity", "0.94")
-        l_op = self.tweak.get("launcher_opacity", "0.86")
+        r, g, b = self.chameleon
+        ri, gi_, bi = int(r * 255), int(g * 255), int(b * 255)
         css = Gtk.CssProvider()
         css.load_from_data(f"""
             window.unity-panel {{
-                background: linear-gradient(to bottom, rgba(84, 83, 79, {p_op}), rgba(58, 57, 53, {p_op}));
-                color: #EEEEEC;
-                border-bottom: 1px solid rgba(0, 0, 0, 0.55);
-                font-size: 12px;
+                background: linear-gradient(to bottom, #575652 0%, #3E3D39 100%);
+                color: #DFDBD2;
+                border-bottom: 1px solid #22211E;
+                font-family: Ubuntu, Sans;
+                font-size: 13px;
             }}
-            .unity-panel button {{
+            window.unity-panel button,
+            window.unity-panel menubutton,
+            window.unity-panel menubutton > button {{
                 background: transparent;
+                background-image: none;
                 border: none;
                 box-shadow: none;
-                color: #EEEEEC;
-                padding: 0 7px;
-                min-height: 22px;
-                border-radius: 3px;
+                color: #DFDBD2;
+                padding: 0 5px;
+                margin: 0;
+                min-height: 24px;
+                min-width: 18px;
+                border-radius: 0;
             }}
-            .unity-panel button:hover {{
-                background-color: rgba(233, 84, 32, 0.72);
+            window.unity-panel button:hover,
+            window.unity-panel menubutton > button:hover,
+            window.unity-panel menubutton > button:checked {{
+                background-color: rgba(233, 84, 32, 0.85);
                 color: #FFFFFF;
             }}
             .unity-panel-title {{
                 font-weight: 700;
-                padding: 0 8px;
+                color: #DFDBD2;
+                padding: 0 10px 0 8px;
             }}
-            window.unity-launcher {{
-                background: linear-gradient(to right, rgba(44, 18, 38, {l_op}), rgba(30, 12, 26, {l_op}));
-                border-right: 1px solid rgba(255, 255, 255, 0.14);
-            }}
-            button.unity-bfb {{
-                background: linear-gradient(to bottom, rgba(255, 255, 255, 0.18), rgba(255, 255, 255, 0.05));
-                border: 1px solid rgba(255, 255, 255, 0.25);
-                border-radius: 8px;
-                padding: 4px;
-                margin: 4px 5px;
-            }}
-            button.unity-bfb:hover {{
-                background: rgba(233, 84, 32, 0.75);
-                border-color: rgba(255, 255, 255, 0.55);
-            }}
-            button.unity-tile {{
-                background: linear-gradient(to bottom, rgba(255, 255, 255, 0.14), rgba(0, 0, 0, 0.16));
-                border: 1px solid rgba(255, 255, 255, 0.20);
-                border-radius: 8px;
-                padding: 4px;
-                margin: 3px 5px;
-            }}
-            button.unity-tile:hover {{
-                background: rgba(233, 84, 32, 0.55);
-                border-color: rgba(255, 255, 255, 0.45);
-            }}
-            window.unity-dash {{
-                background-color: rgba(34, 14, 29, 0.92);
-                color: #F2F2F2;
-                border-right: 1px solid rgba(255, 255, 255, 0.18);
-                border-bottom: 1px solid rgba(255, 255, 255, 0.18);
-                border-radius: 0 0 8px 0;
-            }}
-            entry.unity-dash-entry {{
-                background-color: rgba(0, 0, 0, 0.42);
-                color: #FFFFFF;
-                border: 1px solid rgba(255, 255, 255, 0.35);
-                border-radius: 5px;
-                font-size: 17px;
-                padding: 8px 12px;
-            }}
-            entry.unity-dash-entry:focus {{
-                border-color: #E95420;
-                box-shadow: 0 0 0 1px #E95420;
-            }}
-            .unity-dash-cat {{
-                font-size: 13px;
+            .unity-kbd-pill {{
+                border: 1px solid rgba(223, 219, 210, 0.72);
+                border-radius: 2px;
+                padding: 0 3px;
+                font-size: 10px;
                 font-weight: 700;
-                color: #E8D5E2;
-                margin-top: 8px;
-                margin-bottom: 4px;
+                color: #DFDBD2;
             }}
-            button.unity-card {{
-                background-color: rgba(255, 255, 255, 0.06);
-                border: 1px solid rgba(255, 255, 255, 0.10);
-                border-radius: 6px;
-                color: #F5F5F5;
-                padding: 6px 8px;
-            }}
-            button.unity-card:hover {{
-                background-color: rgba(233, 84, 32, 0.48);
-                border-color: rgba(255, 255, 255, 0.40);
-            }}
-            .unity-lens-bar {{
-                background-color: rgba(0, 0, 0, 0.34);
-                border-top: 1px solid rgba(255, 255, 255, 0.12);
-                padding: 4px 8px;
-            }}
-            button.unity-lens-btn {{
-                background: transparent;
-                border: none;
-                color: rgba(255, 255, 255, 0.72);
-                padding: 4px 8px;
-                border-radius: 4px;
-                font-size: 11px;
-            }}
-            button.unity-lens-btn.active,
-            button.unity-lens-btn:hover {{
-                background-color: rgba(233, 84, 32, 0.75);
-                color: #FFFFFF;
-            }}
-            window.unity-hud {{
-                background-color: rgba(36, 16, 30, 0.94);
-                color: #FFFFFF;
-                border: 1px solid rgba(255, 255, 255, 0.22);
-                border-radius: 0 0 8px 8px;
-            }}
+            window.unity-launcher,
+            window.unity-dash,
+            window.unity-hud,
+            window.unity-tooltip,
             window.unity-overview {{
-                background-color: rgba(20, 10, 18, 0.88);
+                background-color: transparent;
+                background-image: none;
+            }}
+            entry.unity-dash-search {{
+                background-color: rgba(0, 0, 0, 0.28);
+                background-image: none;
                 color: #FFFFFF;
+                caret-color: #FFFFFF;
+                border: 1px solid rgba(255, 255, 255, 0.42);
+                border-radius: 4px;
+                font-family: Ubuntu, Sans;
+                font-size: 18px;
+                font-weight: 300;
+                padding: 7px 12px 7px 38px;
+                box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.45);
+            }}
+            entry.unity-dash-search:focus {{
+                border-color: rgba(255, 255, 255, 0.75);
+            }}
+            .unity-dash-cat-hdr {{
+                font-family: Ubuntu, Sans;
+                font-size: 14px;
+                font-weight: 400;
+                color: #FFFFFF;
+                padding: 4px 0 2px 2px;
+            }}
+            button.unity-dash-tile {{
+                background: transparent;
+                background-image: none;
+                border: 1px solid transparent;
+                box-shadow: none;
+                border-radius: 5px;
+                color: #FFFFFF;
+                padding: 6px 4px;
+            }}
+            button.unity-dash-tile:hover {{
+                background-color: rgba(255, 255, 255, 0.14);
+                border-color: rgba(255, 255, 255, 0.30);
+            }}
+            .unity-dash-tile-lbl {{
+                color: #FFFFFF;
+                font-family: Ubuntu, Sans;
+                font-size: 11px;
+                text-shadow: 0 1px 2px rgba(0, 0, 0, 0.85);
+            }}
+            .unity-dash-lens-strip {{
+                background-color: rgba(0, 0, 0, 0.28);
+                border-top: 1px solid rgba(255, 255, 255, 0.14);
+                padding: 4px 12px;
+            }}
+            button.unity-lens-ic {{
+                background: transparent;
+                background-image: none;
+                border: none;
+                border-bottom: 2px solid transparent;
+                box-shadow: none;
+                padding: 5px 10px;
+                border-radius: 0;
+                opacity: 0.58;
+            }}
+            button.unity-lens-ic:hover {{
+                opacity: 0.90;
+                background-color: rgba(255, 255, 255, 0.08);
+            }}
+            button.unity-lens-ic.active {{
+                opacity: 1.0;
+                border-bottom: 2px solid #FFFFFF;
+            }}
+            button.unity-preview-btn {{
+                background-color: rgba(255, 255, 255, 0.12);
+                background-image: none;
+                border: 1px solid rgba(255, 255, 255, 0.35);
+                border-radius: 4px;
+                color: #FFFFFF;
+                padding: 6px 16px;
+            }}
+            button.unity-preview-btn:hover {{
+                background-color: rgba(233, 84, 32, 0.80);
+                border-color: #FFFFFF;
+            }}
+            button.unity-hud-row {{
+                background: transparent;
+                background-image: none;
+                border: none;
+                border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+                color: #FFFFFF;
+                padding: 7px 10px;
+                font-family: Ubuntu, Sans;
+                font-size: 13px;
+            }}
+            button.unity-hud-row:hover {{
+                background-color: rgba(233, 84, 32, 0.65);
+            }}
+            .unity-popover {{
+                background-color: #3C3B37;
+                color: #DFDBD2;
+                border: 1px solid #22211E;
+            }}
+            .unity-popover button {{
+                color: #DFDBD2;
             }}
             button.desktop-tile {{
-                background: linear-gradient(135deg, rgba(84, 28, 66, 0.85), rgba(44, 14, 36, 0.85));
-                border: 2px solid rgba(255, 255, 255, 0.24);
-                border-radius: 10px;
+                background-color: rgba({ri}, {gi_}, {bi}, 0.88);
+                background-image: none;
+                border: 2px solid rgba(255, 255, 255, 0.25);
+                border-radius: 6px;
                 color: #FFFFFF;
-                font-size: 18px;
+                font-size: 16px;
                 font-weight: 600;
             }}
             button.desktop-tile.active {{
                 border-color: #E95420;
-                box-shadow: 0 0 12px rgba(233, 84, 32, 0.7);
             }}
         """.encode("utf-8"))
         Gtk.StyleContext.add_provider_for_screen(
             Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         )
 
-    # ---------------- 1. TOP PANEL ----------------
+    # ================================================================
+    # 1. AUTHENTIC 24PX UNITY 7 AMBIANCE TOP PANEL
+    # ================================================================
     def build_panel(self):
         self.panel_win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
         self.panel_win.get_style_context().add_class("unity-panel")
@@ -465,97 +723,95 @@ class UnityWaylandShell:
         GtkLayerShell.set_exclusive_zone(self.panel_win, 24)
         GtkLayerShell.set_namespace(self.panel_win, "unity-78-panel")
 
-        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
         self.panel_win.add(bar)
 
-        title_lbl = Gtk.Label(label="Unity 7.8.1 Desktop")
-        title_lbl.get_style_context().add_class("unity-panel-title")
-        bar.pack_start(title_lbl, False, False, 4)
+        # Left: Exact Unity 7 active title (no fake GTK toolbar buttons!)
+        self.panel_title_lbl = Gtk.Label(label="Ubuntu Desktop")
+        self.panel_title_lbl.get_style_context().add_class("unity-panel-title")
+        bar.pack_start(self.panel_title_lbl, False, False, 0)
 
-        # Classic Top-Bar Global Actions + HUD
-        for label, cb in [
-            ("Files", lambda *_: spawn_detached([f"{PREFIX}/bin/unity-files"])),
-            ("Desktops", lambda *_: self.toggle_overview()),
-            ("Tweaks", lambda *_: spawn_detached([f"{PREFIX}/bin/unity-tweak-tool"])),
-            ("HUD", lambda *_: self.toggle_hud()),
-        ]:
-            b = Gtk.Button(label=label)
-            b.connect("clicked", cb)
-            bar.pack_start(b, False, False, 0)
-
-        # Right side indicators
-        # Session gear
+        # Right: Exact Unity 7 Ambiance indicator order (right-to-left: Session, Clock, Sound, Battery, BT, En, Net, A11y)
         sess_btn = Gtk.MenuButton()
-        sess_btn.set_image(Gtk.Image.new_from_icon_name("system-shutdown-symbolic", Gtk.IconSize.MENU))
+        sess_btn.set_image(Gtk.Image.new_from_icon_name("system-devices-panel", Gtk.IconSize.MENU))
         sess_btn.set_popover(self.build_session_popover(sess_btn))
         bar.pack_end(sess_btn, False, False, 2)
 
-        # Clock + Calendar
-        self.clock_lbl = Gtk.Label(label="12:00 PM")
+        self.clock_lbl = Gtk.Label(label="5:42 PM")
         clk_btn = Gtk.MenuButton()
         clk_btn.add(self.clock_lbl)
         clk_btn.set_popover(self.build_clock_popover(clk_btn))
         bar.pack_end(clk_btn, False, False, 2)
 
-        # Power + Brightness
-        self.pwr_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3)
+        snd_btn = Gtk.MenuButton()
+        snd_btn.set_image(Gtk.Image.new_from_icon_name("audio-volume-high-panel", Gtk.IconSize.MENU))
+        snd_btn.set_popover(self.build_sound_popover(snd_btn))
+        bar.pack_end(snd_btn, False, False, 1)
+
+        pwr_btn = Gtk.MenuButton()
+        self.pwr_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
         self.pwr_icon = Gtk.Image.new_from_icon_name("battery-good-symbolic", Gtk.IconSize.MENU)
         self.pwr_lbl = Gtk.Label(label="")
         self.pwr_box.pack_start(self.pwr_icon, False, False, 0)
         self.pwr_box.pack_start(self.pwr_lbl, False, False, 0)
-        pwr_btn = Gtk.MenuButton()
         pwr_btn.add(self.pwr_box)
         pwr_btn.set_popover(self.build_power_popover(pwr_btn))
-        bar.pack_end(pwr_btn, False, False, 2)
+        bar.pack_end(pwr_btn, False, False, 1)
 
-        # Sound + Dash Music
-        self.snd_icon = Gtk.Image.new_from_icon_name("audio-volume-high-symbolic", Gtk.IconSize.MENU)
-        snd_btn = Gtk.MenuButton()
-        snd_btn.set_image(self.snd_icon)
-        snd_btn.set_popover(self.build_sound_popover(snd_btn))
-        bar.pack_end(snd_btn, False, False, 2)
+        bt_btn = Gtk.Button()
+        bt_btn.set_image(Gtk.Image.new_from_icon_name("bluetooth-active-symbolic", Gtk.IconSize.MENU))
+        bt_btn.connect("clicked", lambda *_: spawn_detached([f"{PREFIX}/bin/unity-control-center", "bluetooth"]))
+        bar.pack_end(bt_btn, False, False, 1)
 
-        # Network
-        self.net_icon = Gtk.Image.new_from_icon_name("network-wireless-signal-excellent-symbolic", Gtk.IconSize.MENU)
+        kbd_btn = Gtk.Button()
+        kbd_lbl = Gtk.Label(label="En")
+        kbd_lbl.get_style_context().add_class("unity-kbd-pill")
+        kbd_btn.add(kbd_lbl)
+        kbd_btn.connect("clicked", lambda *_: spawn_detached([f"{PREFIX}/bin/unity-control-center", "region"]))
+        bar.pack_end(kbd_btn, False, False, 2)
+
         net_btn = Gtk.MenuButton()
-        net_btn.set_image(self.net_icon)
+        net_btn.set_image(Gtk.Image.new_from_icon_name("network-wireless-signal-excellent-symbolic", Gtk.IconSize.MENU))
         net_btn.set_popover(self.build_network_popover(net_btn))
-        bar.pack_end(net_btn, False, False, 2)
+        bar.pack_end(net_btn, False, False, 1)
 
-        # Workspace pill
-        self.ws_btn = Gtk.Button(label=f"Desktop 1/{self.desktops_total}")
-        self.ws_btn.connect("clicked", lambda *_: self.toggle_overview())
-        bar.pack_end(self.ws_btn, False, False, 4)
+        a11y_btn = Gtk.Button()
+        a11y_btn.set_image(Gtk.Image.new_from_icon_name("preferences-desktop-accessibility-symbolic", Gtk.IconSize.MENU))
+        a11y_btn.connect("clicked", lambda *_: spawn_detached([f"{PREFIX}/bin/unity-control-center", "universal-access"]))
+        bar.pack_end(a11y_btn, False, False, 1)
 
         self.panel_win.show_all()
 
-    def build_network_popover(self, parent):
+    def _styled_popover(self, parent):
         pop = Gtk.Popover.new(parent)
+        pop.get_style_context().add_class("unity-popover")
+        return pop
+
+    def build_network_popover(self, parent):
+        pop = self._styled_popover(parent)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         box.set_margin_top(10); box.set_margin_bottom(10); box.set_margin_start(12); box.set_margin_end(12)
-        self.net_status_lbl = Gtk.Label(label="Checking network…")
-        self.net_status_lbl.set_xalign(0)
+        self.net_status_lbl = Gtk.Label(label="Network Connected", xalign=0)
         box.pack_start(self.net_status_lbl, False, False, 0)
         btn = Gtk.Button(label="Network Settings…")
         btn.connect("clicked", lambda *_: (pop.popdown(), spawn_detached([f"{PREFIX}/bin/unity-control-center", "network"])))
         box.pack_start(btn, False, False, 0)
-        box.show_all()
-        pop.add(box)
+        box.show_all(); pop.add(box)
         return pop
 
     def build_sound_popover(self, parent):
-        pop = Gtk.Popover.new(parent)
+        pop = self._styled_popover(parent)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         box.set_margin_top(10); box.set_margin_bottom(10); box.set_margin_start(12); box.set_margin_end(12)
-        box.pack_start(Gtk.Label(label="Volume", xalign=0), False, False, 0)
+        box.pack_start(Gtk.Label(label="Output Volume", xalign=0), False, False, 0)
         sc = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 120, 5)
-        sc.set_size_request(200, -1)
+        sc.set_size_request(210, -1)
         sc.set_value(get_volume_pct())
         sc.connect("value-changed", lambda w: set_volume_pct(int(w.get_value())))
         box.pack_start(sc, False, False, 0)
 
         box.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 2)
-        box.pack_start(Gtk.Label(label="Dash Music Player", xalign=0), False, False, 0)
+        box.pack_start(Gtk.Label(label="Dash Music", xalign=0), False, False, 0)
         m_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         for lbl, method in [("Play / Pause", "PlayPause"), ("Stop", "Stop")]:
             b = Gtk.Button(label=lbl)
@@ -571,24 +827,22 @@ class UnityWaylandShell:
         b_set = Gtk.Button(label="Sound Settings…")
         b_set.connect("clicked", lambda *_: (pop.popdown(), spawn_detached([f"{PREFIX}/bin/unity-control-center", "sound"])))
         box.pack_start(b_set, False, False, 0)
-        box.show_all()
-        pop.add(box)
+        box.show_all(); pop.add(box)
         return pop
 
     def build_power_popover(self, parent):
-        pop = Gtk.Popover.new(parent)
+        pop = self._styled_popover(parent)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         box.set_margin_top(10); box.set_margin_bottom(10); box.set_margin_start(12); box.set_margin_end(12)
-        self.bat_detail_lbl = Gtk.Label(label="Power Status")
-        self.bat_detail_lbl.set_xalign(0)
+        self.bat_detail_lbl = Gtk.Label(label="Battery Status", xalign=0)
         box.pack_start(self.bat_detail_lbl, False, False, 0)
 
         dev, pct, mx = read_backlight()
         if dev:
             box.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 2)
-            box.pack_start(Gtk.Label(label="Screen Brightness", xalign=0), False, False, 0)
+            box.pack_start(Gtk.Label(label="Brightness", xalign=0), False, False, 0)
             sc_b = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 5, 100, 5)
-            sc_b.set_size_request(200, -1)
+            sc_b.set_size_request(210, -1)
             sc_b.set_value(pct)
             sc_b.connect("value-changed", lambda w, d=dev, m=mx: set_backlight_pct(d, int(w.get_value()), m))
             box.pack_start(sc_b, False, False, 0)
@@ -596,41 +850,39 @@ class UnityWaylandShell:
         b_set = Gtk.Button(label="Power Settings…")
         b_set.connect("clicked", lambda *_: (pop.popdown(), spawn_detached([f"{PREFIX}/bin/unity-control-center", "power"])))
         box.pack_start(b_set, False, False, 0)
-        box.show_all()
-        pop.add(box)
+        box.show_all(); pop.add(box)
         return pop
 
     def build_clock_popover(self, parent):
-        pop = Gtk.Popover.new(parent)
+        pop = self._styled_popover(parent)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         box.set_margin_top(10); box.set_margin_bottom(10); box.set_margin_start(12); box.set_margin_end(12)
         box.pack_start(Gtk.Calendar(), False, False, 0)
-        b_clk = Gtk.Button(label="Open Unity Clock")
+        b_clk = Gtk.Button(label="Open Unity Clock…")
         b_clk.connect("clicked", lambda *_: (pop.popdown(), spawn_detached([f"{PREFIX}/bin/unity-clock"])))
         box.pack_start(b_clk, False, False, 0)
         b_dt = Gtk.Button(label="Time & Date Settings…")
         b_dt.connect("clicked", lambda *_: (pop.popdown(), spawn_detached([f"{PREFIX}/bin/unity-control-center", "datetime"])))
         box.pack_start(b_dt, False, False, 0)
-        box.show_all()
-        pop.add(box)
+        box.show_all(); pop.add(box)
         return pop
 
     def build_session_popover(self, parent):
-        pop = Gtk.Popover.new(parent)
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        pop = self._styled_popover(parent)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         box.set_margin_top(8); box.set_margin_bottom(8); box.set_margin_start(10); box.set_margin_end(10)
         items = [
-            ("About Unity 7.8.1 (Wayland)", lambda: spawn_detached([f"{PREFIX}/bin/unity-control-center", "info"])),
+            ("About This Computer", lambda: spawn_detached([f"{PREFIX}/bin/unity-control-center", "info"])),
             ("System Settings…", lambda: spawn_detached([f"{PREFIX}/bin/unity-control-center"])),
             ("Unity Tweak Tool…", lambda: spawn_detached([f"{PREFIX}/bin/unity-tweak-tool"])),
             None,
-            ("Log Out", lambda: self.logout_session()),
-            ("Restart", lambda: spawn_detached(["systemctl", "reboot"])),
-            ("Shut Down", lambda: spawn_detached(["systemctl", "poweroff"])),
+            ("Log Out…", lambda: self.logout_session()),
+            ("Restart…", lambda: spawn_detached(["systemctl", "reboot"])),
+            ("Shut Down…", lambda: spawn_detached(["systemctl", "poweroff"])),
         ]
         for entry in items:
             if entry is None:
-                box.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 2)
+                box.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 3)
                 continue
             lbl, fn = entry
             b = Gtk.Button(label=lbl)
@@ -638,8 +890,7 @@ class UnityWaylandShell:
             b.get_child().set_xalign(0)
             b.connect("clicked", lambda _, f=fn: (pop.popdown(), f()))
             box.pack_start(b, False, False, 0)
-        box.show_all()
-        pop.add(box)
+        box.show_all(); pop.add(box)
         return pop
 
     def logout_session(self):
@@ -650,158 +901,328 @@ class UnityWaylandShell:
         Gtk.main_quit()
 
     def tick_clock(self):
-        self.clock_lbl.set_text(time.strftime("%a %b %d  %I:%M %p"))
+        self.clock_lbl.set_text(time.strftime("%l:%M %p").strip())
         return True
 
-    def tick_indicators(self):
+    def tick_status(self):
         cap, st = read_battery()
         if cap is not None:
-            self.pwr_lbl.set_text(f"{cap}%")
             self.bat_detail_lbl.set_text(f"Battery: {cap}% ({st})")
         else:
-            self.pwr_lbl.set_text("")
             self.bat_detail_lbl.set_text("AC Power")
         try:
-            out = subprocess.check_output(["nmcli", "-t", "-f", "NAME,TYPE,STATE", "con", "show", "--active"],
+            out = subprocess.check_output(["nmcli", "-t", "-f", "NAME,STATE", "con", "show", "--active"],
                                           text=True, stderr=subprocess.DEVNULL).strip()
             self.net_status_lbl.set_text(f"Connected: {out.splitlines()[0].split(':')[0]}" if out else "Disconnected")
         except Exception:
-            self.net_status_lbl.set_text("NetworkManager Active")
+            pass
+        self.running_bins = running_process_names()
+        self.launcher_da.queue_draw()
         return True
 
-    # ---------------- 2. LEFT LAUNCHER ----------------
+    # ================================================================
+    # 2. PIXEL-FAITHFUL 66PX UNITY 7 CAIRO LAUNCHER (REAL SQUIRCLES!)
+    # ================================================================
     def build_launcher(self):
         self.launcher_win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
         self.launcher_win.get_style_context().add_class("unity-launcher")
         self.launcher_win.set_decorated(False)
-        self.launcher_win.set_size_request(58, -1)
+        enable_rgba(self.launcher_win)
+        self.launcher_win.set_size_request(66, -1)
 
         GtkLayerShell.init_for_window(self.launcher_win)
         GtkLayerShell.set_layer(self.launcher_win, GtkLayerShell.Layer.TOP)
         GtkLayerShell.set_anchor(self.launcher_win, GtkLayerShell.Edge.LEFT, True)
         GtkLayerShell.set_anchor(self.launcher_win, GtkLayerShell.Edge.TOP, True)
         GtkLayerShell.set_anchor(self.launcher_win, GtkLayerShell.Edge.BOTTOM, True)
-        GtkLayerShell.set_exclusive_zone(self.launcher_win, 58)
+        GtkLayerShell.set_exclusive_zone(self.launcher_win, 66)
         GtkLayerShell.set_namespace(self.launcher_win, "unity-78-launcher")
 
-        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        vbox.set_margin_top(2)
-        vbox.set_margin_bottom(4)
-        self.launcher_win.add(vbox)
-
-        # Dynamic Host OS Logo BFB
-        bfb = Gtk.Button()
-        bfb.get_style_context().add_class("unity-bfb")
-        bfb.set_tooltip_text("Unity 7.8.1 Dash (Super)")
-        bfb.set_image(Gtk.Image.new_from_pixbuf(resolve_host_os_logo(36)))
-        bfb.connect("clicked", lambda *_: self.toggle_dash())
-        vbox.pack_start(bfb, False, False, 0)
-
-        pinned = [
-            ("Files", "system-file-manager", [f"{PREFIX}/bin/unity-files"]),
-            ("Firefox", "firefox", ["firefox"]),
-            ("Terminal", "utilities-terminal", ["gnome-terminal"]),
-            ("Clock", "preferences-system-time", [f"{PREFIX}/bin/unity-clock"]),
-            ("Calculator", "accessories-calculator", [f"{PREFIX}/bin/unity-calculator"]),
-            ("System Settings", "preferences-system", [f"{PREFIX}/bin/unity-control-center"]),
-            ("Unity Tweak Tool", "preferences-desktop", [f"{PREFIX}/bin/unity-tweak-tool"]),
-        ]
-        for name, icon, cmd in pinned:
-            b = Gtk.Button()
-            b.get_style_context().add_class("unity-tile")
-            b.set_tooltip_text(name)
-            b.set_image(Gtk.Image.new_from_pixbuf(load_icon_pixbuf(icon, 34)))
-            b.connect("clicked", lambda _, c=cmd: spawn_detached(c))
-            vbox.pack_start(b, False, False, 0)
-
-        # Workspace Switcher (Expo)
-        ws_tile = Gtk.Button()
-        ws_tile.get_style_context().add_class("unity-tile")
-        ws_tile.set_tooltip_text("Virtual Desktops Overview (Super+S)")
-        ws_tile.set_image(Gtk.Image.new_from_pixbuf(load_icon_pixbuf("view-grid-symbolic", 30)))
-        ws_tile.connect("clicked", lambda *_: self.toggle_overview())
-        vbox.pack_start(ws_tile, False, False, 0)
-
-        # Trash pinned at bottom
-        trash_btn = Gtk.Button()
-        trash_btn.get_style_context().add_class("unity-tile")
-        trash_btn.set_tooltip_text("Trash")
-        trash_btn.set_image(Gtk.Image.new_from_pixbuf(load_icon_pixbuf("user-trash", 34)))
-        trash_btn.connect("clicked", lambda *_: spawn_detached([f"{PREFIX}/bin/unity-files", "--trash"]))
-        vbox.pack_end(trash_btn, False, False, 0)
-
+        self.launcher_da = Gtk.DrawingArea()
+        self.launcher_da.add_events(
+            Gdk.EventMask.POINTER_MOTION_MASK
+            | Gdk.EventMask.LEAVE_NOTIFY_MASK
+            | Gdk.EventMask.BUTTON_PRESS_MASK
+        )
+        self.launcher_da.connect("draw", self.draw_launcher)
+        self.launcher_da.connect("motion-notify-event", self.on_launcher_motion)
+        self.launcher_da.connect("leave-notify-event", self.on_launcher_leave)
+        self.launcher_da.connect("button-press-event", self.on_launcher_click)
+        self.launcher_win.add(self.launcher_da)
         self.launcher_win.show_all()
 
-    # ---------------- 3. TRANSLUCENT UNITY DASH ----------------
+    def build_tooltip(self):
+        """Classic Unity 7 dark rounded floating tooltip to the right of hovered Launcher icon."""
+        self.tip_win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
+        self.tip_win.get_style_context().add_class("unity-tooltip")
+        self.tip_win.set_decorated(False)
+        enable_rgba(self.tip_win)
+        GtkLayerShell.init_for_window(self.tip_win)
+        GtkLayerShell.set_layer(self.tip_win, GtkLayerShell.Layer.OVERLAY)
+        GtkLayerShell.set_anchor(self.tip_win, GtkLayerShell.Edge.LEFT, True)
+        GtkLayerShell.set_anchor(self.tip_win, GtkLayerShell.Edge.TOP, True)
+        GtkLayerShell.set_margin(self.tip_win, GtkLayerShell.Edge.LEFT, 72)
+        GtkLayerShell.set_namespace(self.tip_win, "unity-78-tooltip")
+
+        self.tip_lbl = Gtk.Label(label="")
+        self.tip_lbl.set_margin_top(5); self.tip_lbl.set_margin_bottom(5)
+        self.tip_lbl.set_margin_start(12); self.tip_lbl.set_margin_end(12)
+        self.tip_win.connect("draw", self.draw_tooltip_bg)
+        self.tip_win.add(self.tip_lbl)
+
+    def draw_tooltip_bg(self, widget, cr):
+        w, h = widget.get_allocated_width(), widget.get_allocated_height()
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.set_source_rgba(0, 0, 0, 0)
+        cr.paint()
+        cr.set_operator(cairo.OPERATOR_OVER)
+        r = 5.0
+        cr.new_sub_path()
+        cr.arc(w - r, r, r, -math.pi / 2, 0)
+        cr.arc(w - r, h - r, r, 0, math.pi / 2)
+        cr.arc(r, h - r, r, math.pi / 2, math.pi)
+        cr.arc(r, r, r, math.pi, 3 * math.pi / 2)
+        cr.close_path()
+        cr.set_source_rgba(0.12, 0.11, 0.11, 0.90)
+        cr.fill_preserve()
+        cr.set_source_rgba(1, 1, 1, 0.22)
+        cr.set_line_width(1.0)
+        cr.stroke()
+        return False
+
+    def _tile_rects(self, alloc_h: int):
+        rects = []
+        step = 58
+        y = 6
+        max_y = alloc_h - 68
+        for idx, item in enumerate(self.launcher_items):
+            if y + 54 > max_y:
+                break
+            rects.append((idx, y, item))
+            y += step
+        # Trash pinned at bottom
+        rects.append((-2, alloc_h - 62, self.trash_tile))
+        return rects
+
+    def draw_squircle_tile(self, cr, x: float, y: float, tile: dict, hovered: bool, running: bool):
+        r, g, b = tile["color"]
+
+        # 1. Real Unity squircle drop shadow
+        if self.sq_shadow:
+            cr.set_source_surface(self.sq_shadow, x - 4, y - 4)
+            cr.paint_with_alpha(0.75)
+
+        # 2. Hover halo (real squircle_glow_62.png)
+        if hovered and self.sq_glow:
+            cr.set_source_surface(self.sq_glow, x - 4, y - 4)
+            cr.paint_with_alpha(0.95)
+
+        # 3. Color-tinted real squircle_base_54.png (exact Nux LauncherIcon tint!)
+        if self.sq_base:
+            cr.save()
+            cr.set_source_rgba(r, g, b, 0.88 if hovered else 0.72)
+            cr.mask_surface(self.sq_base, x, y)
+            cr.restore()
+
+        # 4. Crisp app icon centered inside 54x54 tile
+        pb = tile["pixbuf"]
+        if pb:
+            iw, ih = pb.get_width(), pb.get_height()
+            Gdk.cairo_set_source_pixbuf(cr, pb, x + (54 - iw) / 2.0, y + (54 - ih) / 2.0)
+            cr.paint()
+
+        # 5. Real Unity diagonal glass shine & crisp glossy edge
+        if self.sq_shine:
+            cr.set_source_surface(self.sq_shine, x, y)
+            cr.paint_with_alpha(0.65)
+        if self.sq_edge:
+            cr.set_source_surface(self.sq_edge, x, y)
+            cr.paint_with_alpha(0.95 if hovered else 0.78)
+
+        # 6. Running indicator pip (real launcher_pip_ltr_19.svg on left edge)
+        if running and self.pip_running:
+            cr.set_source_surface(self.pip_running, 0, y + 19)
+            cr.paint()
+
+    def draw_launcher(self, widget, cr):
+        w, h = widget.get_allocated_width(), widget.get_allocated_height()
+        r, g, b = self.chameleon
+        alpha = float(self.tweak.get("launcher_opacity", "0.78"))
+
+        # Translucent wallpaper-chameleon Launcher bar
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.set_source_rgba(r, g, b, alpha)
+        cr.paint()
+        cr.set_operator(cairo.OPERATOR_OVER)
+
+        # Subtle vertical glass highlight & 1px right bevel (exact Unity 7 Launcher border)
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.16)
+        cr.rectangle(w - 2, 0, 1, h)
+        cr.fill()
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.45)
+        cr.rectangle(w - 1, 0, 1, h)
+        cr.fill()
+
+        # Subtle BFB divider line below top Host OS Logo tile (classic Unity 7 detail!)
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.14)
+        cr.rectangle(8, 62, w - 16, 1)
+        cr.fill()
+
+        for idx, ty, tile in self._tile_rects(h):
+            is_running = bool(tile["bin"] and tile["bin"] in self.running_bins)
+            if tile["kind"] == "bfb" and self.dash_visible:
+                is_running = True
+            self.draw_squircle_tile(cr, 6.0, float(ty), tile, hovered=(self.hover_idx == idx), running=is_running)
+        return False
+
+    def on_launcher_motion(self, widget, ev):
+        h = widget.get_allocated_height()
+        hit = -1
+        hit_tile = None
+        hit_y = 0
+        for idx, ty, tile in self._tile_rects(h):
+            if ty <= ev.y <= ty + 54:
+                hit = idx
+                hit_tile = tile
+                hit_y = ty
+                break
+        if hit != self.hover_idx:
+            self.hover_idx = hit
+            widget.queue_draw()
+            if hit_tile is not None:
+                self.tip_lbl.set_markup(f"<span foreground='#FFFFFF' font='Ubuntu 10'>{GLib.markup_escape_text(hit_tile['name'])}</span>")
+                GtkLayerShell.set_margin(self.tip_win, GtkLayerShell.Edge.TOP, 24 + hit_y + 13)
+                self.tip_win.show_all()
+            else:
+                self.tip_win.hide()
+        return False
+
+    def on_launcher_leave(self, widget, _ev):
+        self.hover_idx = -1
+        self.tip_win.hide()
+        widget.queue_draw()
+        return False
+
+    def on_launcher_click(self, widget, ev):
+        if ev.button != 1:
+            return False
+        h = widget.get_allocated_height()
+        for idx, ty, tile in self._tile_rects(h):
+            if ty <= ev.y <= ty + 54:
+                self.tip_win.hide()
+                cmd = tile["exec"]
+                if cmd == "__DASH__":
+                    self.toggle_dash()
+                elif cmd == "__EXPO__":
+                    self.toggle_overview()
+                else:
+                    spawn_detached(cmd)
+                return True
+        return False
+
+    # ================================================================
+    # 3. PIXEL-FAITHFUL FROSTED UNITY 7 DASH (REAL SHEEN & LENS BAR!)
+    # ================================================================
     def build_dash(self):
         self.dash_win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
         self.dash_win.get_style_context().add_class("unity-dash")
         self.dash_win.set_decorated(False)
-        self.dash_win.set_size_request(940, 620)
+        enable_rgba(self.dash_win)
+        self.dash_win.set_size_request(960, 610)
 
         GtkLayerShell.init_for_window(self.dash_win)
         GtkLayerShell.set_layer(self.dash_win, GtkLayerShell.Layer.OVERLAY)
         GtkLayerShell.set_anchor(self.dash_win, GtkLayerShell.Edge.TOP, True)
         GtkLayerShell.set_anchor(self.dash_win, GtkLayerShell.Edge.LEFT, True)
         GtkLayerShell.set_margin(self.dash_win, GtkLayerShell.Edge.TOP, 24)
-        GtkLayerShell.set_margin(self.dash_win, GtkLayerShell.Edge.LEFT, 58)
+        GtkLayerShell.set_margin(self.dash_win, GtkLayerShell.Edge.LEFT, 66)
         GtkLayerShell.set_keyboard_mode(self.dash_win, GtkLayerShell.KeyboardMode.EXCLUSIVE)
         GtkLayerShell.set_namespace(self.dash_win, "unity-78-dash")
 
+        self.dash_win.connect("draw", self.draw_dash_glass)
         self.dash_win.connect("key-press-event", self.on_dash_key)
 
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self.dash_win.add(root)
 
-        # Search Header
-        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        hdr.set_margin_top(14); hdr.set_margin_bottom(10); hdr.set_margin_start(16); hdr.set_margin_end(16)
+        # Classic Unity 7 Search Box with embedded search_magnify.svg
+        search_overlay = Gtk.Overlay()
+        search_overlay.set_margin_top(16); search_overlay.set_margin_bottom(10)
+        search_overlay.set_margin_start(18); search_overlay.set_margin_end(18)
+
         self.dash_entry = Gtk.Entry()
-        self.dash_entry.get_style_context().add_class("unity-dash-entry")
-        self.dash_entry.set_placeholder_text("Search applications, files, Wikipedia, weather:city, shop:item, chat:prompt…")
+        self.dash_entry.get_style_context().add_class("unity-dash-search")
+        self.dash_entry.set_placeholder_text("Search your computer")
         self.dash_entry.connect("changed", self.on_dash_search_changed)
         self.dash_entry.connect("activate", lambda *_: self.run_dash_search(self.dash_entry.get_text()))
-        hdr.pack_start(self.dash_entry, True, True, 0)
+        search_overlay.add(self.dash_entry)
 
-        close_b = Gtk.Button.new_from_icon_name("window-close-symbolic", Gtk.IconSize.BUTTON)
-        close_b.set_relief(Gtk.ReliefStyle.NONE)
-        close_b.connect("clicked", lambda *_: self.hide_dash())
-        hdr.pack_end(close_b, False, False, 0)
-        root.pack_start(hdr, False, False, 0)
+        mag_pb = load_icon_pixbuf(f"{UNITY_ICONS}/search_magnify.svg", 22)
+        mag_img = Gtk.Image.new_from_pixbuf(mag_pb)
+        mag_img.set_halign(Gtk.Align.START)
+        mag_img.set_valign(Gtk.Align.CENTER)
+        mag_img.set_margin_start(10)
+        search_overlay.add_overlay(mag_img)
+        search_overlay.set_overlay_pass_through(mag_img, True)
+        root.pack_start(search_overlay, False, False, 0)
 
-        # Stack: Results vs On-Demand Preview
+        # Results vs On-Demand Preview stack
         self.dash_stack = Gtk.Stack()
-        self.dash_results_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        self.dash_results_box.set_margin_start(16); self.dash_results_box.set_margin_end(16); self.dash_results_box.set_margin_bottom(12)
+        self.dash_results_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.dash_results_box.set_margin_start(18); self.dash_results_box.set_margin_end(18); self.dash_results_box.set_margin_bottom(10)
         sw = Gtk.ScrolledWindow()
         sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         sw.add(self.dash_results_box)
         self.dash_stack.add_named(sw, "results")
 
-        self.preview_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        self.preview_box.set_margin_top(12); self.preview_box.set_margin_bottom(12)
-        self.preview_box.set_margin_start(20); self.preview_box.set_margin_end(20)
+        self.preview_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        self.preview_box.set_margin_top(14); self.preview_box.set_margin_bottom(14)
+        self.preview_box.set_margin_start(22); self.preview_box.set_margin_end(22)
         self.dash_stack.add_named(self.preview_box, "preview")
-
         root.pack_start(self.dash_stack, True, True, 0)
 
-        # Classic Unity 7 Bottom Lens Ribbon
-        lens_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-        lens_bar.get_style_context().add_class("unity-lens-bar")
-        lens_bar.set_halign(Gtk.Align.CENTER)
+        # Authentic Unity 7 Icon-Only Monochrome Bottom Lens Ribbon!
+        lens_strip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        lens_strip.set_halign(Gtk.Align.CENTER)
         self.lens_buttons = {}
-        for sid, label, _ic in ALL_SCOPES:
-            b = Gtk.Button(label=label)
-            b.get_style_context().add_class("unity-lens-btn")
+        for sid, label, icon_path in LENS_DEFS:
+            b = Gtk.Button()
+            b.get_style_context().add_class("unity-lens-ic")
+            b.set_tooltip_text(label)
+            b.set_image(Gtk.Image.new_from_pixbuf(load_icon_pixbuf(icon_path, 22)))
             if sid == "home":
                 b.get_style_context().add_class("active")
             b.connect("clicked", lambda _, s=sid: self.select_lens(s))
             self.lens_buttons[sid] = b
-            lens_bar.pack_start(b, False, False, 0)
+            lens_strip.pack_start(b, False, False, 0)
         lwrap = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
-        lwrap.get_style_context().add_class("unity-lens-bar")
-        lwrap.set_center_widget(lens_bar)
+        lwrap.get_style_context().add_class("unity-dash-lens-strip")
+        lwrap.set_center_widget(lens_strip)
         root.pack_end(lwrap, False, False, 0)
+
+    def draw_dash_glass(self, widget, cr):
+        w, h = widget.get_allocated_width(), widget.get_allocated_height()
+        r, g, b = self.chameleon
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.set_source_rgba(r, g, b, 0.87)
+        cr.paint()
+        cr.set_operator(cairo.OPERATOR_OVER)
+
+        # Real Unity 7 diagonal top-left sheen (dash_sheen.png)
+        if self.dash_sheen:
+            cr.set_source_surface(self.dash_sheen, 0, 0)
+            cr.paint_with_alpha(0.45)
+
+        # Crisp Unity 7 outer glass bevel (right + bottom)
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.22)
+        cr.rectangle(w - 2, 0, 1, h - 1)
+        cr.rectangle(0, h - 2, w - 1, 1)
+        cr.fill()
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.55)
+        cr.rectangle(w - 1, 0, 1, h)
+        cr.rectangle(0, h - 1, w, 1)
+        cr.fill()
+        return False
 
     def select_lens(self, sid: str):
         self.active_lens = sid
@@ -824,6 +1245,7 @@ class UnityWaylandShell:
             self.dash_stack.set_visible_child_name("results")
             self.dash_win.show_all()
             self.dash_entry.grab_focus()
+            self.launcher_da.queue_draw()
             self.run_dash_search(self.dash_entry.get_text())
 
     def hide_dash(self):
@@ -836,7 +1258,7 @@ class UnityWaylandShell:
             self.dash_results_box.remove(c)
         for c in self.preview_box.get_children():
             self.preview_box.remove(c)
-        # Purge RAM cache on Dash close via SIGUSR1 to unity-78-scope-daemon
+        self.launcher_da.queue_draw()
         spawn_detached(["pkill", "-USR1", "-f", "unity-78-scope-daemon"])
         gc.collect()
 
@@ -853,7 +1275,7 @@ class UnityWaylandShell:
         self.search_seq += 1
         seq = self.search_seq
         q = entry.get_text()
-        GLib.timeout_add(160, lambda: self._debounced_search(seq, q))
+        GLib.timeout_add(140, lambda: self._debounced_search(seq, q))
 
     def _debounced_search(self, seq, q):
         if seq == self.search_seq and self.dash_visible:
@@ -868,43 +1290,43 @@ class UnityWaylandShell:
 
         def worker():
             sections = []
-            # 1. Local Applications (ALWAYS first!)
+            # 1. Local Applications FIRST
             if lens in ("home", "applications"):
                 ql = q.lower()
                 matched = [a for a in self.apps_index if (not ql or ql in a["keywords"])][:12]
                 if matched:
                     sections.append(("Applications", "app", matched))
 
-            # 2. Local Files (ALWAYS second!)
+            # 2. Local Files SECOND
             if lens in ("home", "files") and q:
-                files = find_local_files(q, 8)
+                files = find_local_files(q, 6)
                 if files:
                     sections.append(("Files & Folders", "file", files))
 
-            # 3. Remote Scopes in strict Unity 7.8 hierarchy (Wikipedia -> Photos -> News -> Rest)
+            # 3. Remote Scopes in Unity 7.8 hierarchy (Wikipedia -> Photos -> News -> Rest)
             spec_map = {
                 "wiki:": "knowledge", "weather:": "weather", "shop:": "amazon",
                 "chat:": "chat", "ai:": "chat", "music:": "music", "video:": "video",
                 "yt:": "video", "news:": "news", "photo:": "photos", "photos:": "photos",
                 "book:": "books", "books:": "books", "recipe:": "recipes",
             }
-            forced_scope = None
+            forced = None
             eff_q = q
             for pref, sc in spec_map.items():
                 if q.lower().startswith(pref):
-                    forced_scope = sc
+                    forced = sc
                     eff_q = q[len(pref):].strip()
                     break
 
-            target_scopes = []
-            if forced_scope:
-                target_scopes = [(forced_scope, forced_scope.title())]
+            targets = []
+            if forced:
+                targets = [(forced, forced.title())]
             elif lens not in ("home", "applications", "files"):
-                target_scopes = [(lens, lens.title())]
+                targets = [(lens, lens.title())]
             elif lens == "home" and eff_q:
-                target_scopes = REMOTE_PRIORITY[:6]
+                targets = REMOTE_PRIORITY[:6]
 
-            for sc_id, sc_title in target_scopes:
+            for sc_id, sc_title in targets:
                 resp = query_scope_daemon({"action": "search", "scope": sc_id, "query": eff_q}, timeout=2.5)
                 items = resp.get("results", []) if isinstance(resp, dict) else []
                 if items:
@@ -920,135 +1342,145 @@ class UnityWaylandShell:
         for c in self.dash_results_box.get_children():
             self.dash_results_box.remove(c)
 
-        if not sections:
-            lbl = Gtk.Label(label="Type to search Applications, Files, Wikipedia, Photos, News, AI Chat, Music, Weather…")
-            lbl.set_margin_top(40)
-            self.dash_results_box.pack_start(lbl, False, False, 0)
-        else:
-            for title, kind, items in sections:
-                hdr = Gtk.Label(label=title, xalign=0)
-                hdr.get_style_context().add_class("unity-dash-cat")
-                self.dash_results_box.pack_start(hdr, False, False, 0)
+        for title, kind, items in sections:
+            hdr = Gtk.Label(label=title, xalign=0)
+            hdr.get_style_context().add_class("unity-dash-cat-hdr")
+            self.dash_results_box.pack_start(hdr, False, False, 0)
 
-                flow = Gtk.FlowBox()
-                flow.set_selection_mode(Gtk.SelectionMode.NONE)
-                flow.set_max_children_per_line(4)
-                flow.set_column_spacing(8)
-                flow.set_row_spacing(8)
+            # Classic Unity 7 horizontal hairline under category header
+            sep = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+            sep.set_opacity(0.22)
+            self.dash_results_box.pack_start(sep, False, False, 2)
 
-                for it in items:
-                    card = Gtk.Button()
-                    card.get_style_context().add_class("unity-card")
-                    card.set_size_request(210, 62)
-                    hb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-                    ic_name = it.get("icon", "application-x-executable")
-                    hb.pack_start(Gtk.Image.new_from_pixbuf(load_icon_pixbuf(ic_name, 34)), False, False, 0)
+            # Classic Unity 7 Borderless Vertical Icon-Over-Label Grid (6 columns!)
+            flow = Gtk.FlowBox()
+            flow.set_selection_mode(Gtk.SelectionMode.NONE)
+            flow.set_max_children_per_line(6)
+            flow.set_column_spacing(10)
+            flow.set_row_spacing(8)
 
-                    vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-                    t_str = it.get("name") or it.get("title") or ""
-                    sub_str = it.get("comment") or it.get("subtitle") or ""
-                    tl = Gtk.Label(label=t_str, xalign=0)
-                    tl.set_ellipsize(Pango.EllipsizeMode.END)
-                    tl.set_max_width_chars(22)
-                    vb.pack_start(tl, False, False, 0)
-                    if sub_str:
-                        sl = Gtk.Label(label=sub_str, xalign=0)
-                        sl.set_ellipsize(Pango.EllipsizeMode.END)
-                        sl.set_max_width_chars(24)
-                        sl.set_opacity(0.72)
-                        vb.pack_start(sl, False, False, 0)
-                    hb.pack_start(vb, True, True, 0)
-                    card.add(hb)
+            for it in items:
+                tile = Gtk.Button()
+                tile.get_style_context().add_class("unity-dash-tile")
+                tile.set_size_request(132, 96)
 
-                    if kind == "app":
-                        card.connect("clicked", lambda _, cmd=it["exec"]: (self.hide_dash(), spawn_detached(cmd)))
-                    elif kind == "file":
-                        card.connect("clicked", lambda _, f=it: (
-                            self.hide_dash(),
-                            spawn_detached([f"{PREFIX}/bin/unity-files", f["uri"]] if f["is_dir"] else ["xdg-open", f["uri"]])
-                        ))
-                    else:
-                        card.connect("clicked", lambda _, sc=kind, item=it: self.open_dash_preview(sc, item))
+                vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+                vb.set_halign(Gtk.Align.CENTER)
+                ic_name = it.get("icon", "application-x-executable")
+                vb.pack_start(Gtk.Image.new_from_pixbuf(load_icon_pixbuf(ic_name, 54)), False, False, 0)
 
-                    flow.add(card)
-                self.dash_results_box.pack_start(flow, False, False, 0)
+                t_str = it.get("name") or it.get("title") or ""
+                tl = Gtk.Label(label=t_str)
+                tl.get_style_context().add_class("unity-dash-tile-lbl")
+                tl.set_ellipsize(Pango.EllipsizeMode.END)
+                tl.set_max_width_chars(16)
+                tl.set_justify(Gtk.Justification.CENTER)
+                vb.pack_start(tl, False, False, 0)
+                tile.add(vb)
+
+                if kind == "app":
+                    tile.connect("clicked", lambda _, cmd=it["exec"]: (self.hide_dash(), spawn_detached(cmd)))
+                elif kind == "file":
+                    tile.connect("clicked", lambda _, f=it: (
+                        self.hide_dash(),
+                        spawn_detached([f"{PREFIX}/bin/unity-files", f["uri"]] if f["is_dir"] else ["xdg-open", f["uri"]])
+                    ))
+                else:
+                    tile.connect("clicked", lambda _, sc=kind, item=it: self.open_dash_preview(sc, item))
+
+                flow.add(tile)
+            self.dash_results_box.pack_start(flow, False, False, 4)
 
         self.dash_results_box.show_all()
         return False
 
     def open_dash_preview(self, scope_id: str, item: dict):
-        """On-demand click-time hydration preview (zero preloading, zero disk cache)."""
         for c in self.preview_box.get_children():
             self.preview_box.remove(c)
 
         top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        back = Gtk.Button(label="← Back to Results")
+        back = Gtk.Button(label="← Back")
+        back.get_style_context().add_class("unity-preview-btn")
         back.connect("clicked", lambda *_: self.dash_stack.set_visible_child_name("results"))
         top.pack_start(back, False, False, 0)
         self.preview_box.pack_start(top, False, False, 0)
 
-        title = Gtk.Label(xalign=0)
-        title.set_markup(f"<span size='x-large' weight='bold'>{GLib.markup_escape_text(item.get('title', ''))}</span>")
-        self.preview_box.pack_start(title, False, False, 0)
+        split = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=22)
+        left_img = Gtk.Image.new_from_pixbuf(load_icon_pixbuf(item.get("icon", "text-x-generic"), 180))
+        left_img.set_valign(Gtk.Align.START)
+        split.pack_start(left_img, False, False, 0)
 
-        body_lbl = Gtk.Label(label="Loading detailed description on demand…", xalign=0, yalign=0)
-        body_lbl.set_line_wrap(True)
-        body_lbl.set_selectable(True)
+        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        t = Gtk.Label(xalign=0)
+        t.set_markup(f"<span size='xx-large' weight='light' foreground='#FFFFFF'>{GLib.markup_escape_text(item.get('title', ''))}</span>")
+        t.set_line_wrap(True)
+        right.pack_start(t, False, False, 0)
+
+        body = Gtk.Label(label="Loading details…", xalign=0, yalign=0)
+        body.set_line_wrap(True); body.set_selectable(True)
         sw = Gtk.ScrolledWindow()
         sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        sw.add(body_lbl)
-        self.preview_box.pack_start(sw, True, True, 0)
+        sw.add(body)
+        right.pack_start(sw, True, True, 0)
 
-        act_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        act_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         uri = item.get("uri", "")
         if scope_id == "music" and uri:
-            play_b = Gtk.Button(label="▶ Play Full Song in Dash")
-            play_b.connect("clicked", lambda *_: spawn_detached([
+            pb_btn = Gtk.Button(label="Play Song")
+            pb_btn.get_style_context().add_class("unity-preview-btn")
+            pb_btn.connect("clicked", lambda *_: spawn_detached([
                 "gdbus", "call", "--session",
                 "--dest", "org.mpris.MediaPlayer2.UnityDashMusic",
                 "--object-path", "/org/mpris/MediaPlayer2",
-                "--method", "org.mpris.MediaPlayer2.Player.OpenUri", uri
+                "--method", "org.mpris.MediaPlayer2.Player.OpenUri", uri,
             ]))
-            act_box.pack_start(play_b, False, False, 0)
+            act_row.pack_start(pb_btn, False, False, 0)
         if uri:
-            open_b = Gtk.Button(label="Watch on YouTube" if scope_id == "video" else "Open in Browser")
-            open_b.connect("clicked", lambda *_: (self.hide_dash(), spawn_detached(["xdg-open", uri])))
-            act_box.pack_start(open_b, False, False, 0)
-        self.preview_box.pack_start(act_box, False, False, 0)
+            ob = Gtk.Button(label="Watch on YouTube" if scope_id == "video" else "Open")
+            ob.get_style_context().add_class("unity-preview-btn")
+            ob.connect("clicked", lambda *_: (self.hide_dash(), spawn_detached(["xdg-open", uri])))
+            act_row.pack_start(ob, False, False, 0)
+        right.pack_end(act_row, False, False, 0)
 
+        split.pack_start(right, True, True, 0)
+        self.preview_box.pack_start(split, True, True, 0)
         self.preview_box.show_all()
         self.dash_stack.set_visible_child_name("preview")
 
         def hydrate():
             resp = query_scope_daemon({"action": "preview", "scope": scope_id, "uri": uri, "item": item}, timeout=5.0)
-            desc = (resp.get("description") if isinstance(resp, dict) else None) or item.get("comment") or item.get("subtitle") or "No additional description available."
-            GLib.idle_add(lambda: (body_lbl.set_text(desc), False)[1])
+            desc = (resp.get("description") if isinstance(resp, dict) else None) or item.get("comment") or item.get("subtitle") or "No additional details."
+            GLib.idle_add(lambda: (body.set_text(desc), False)[1])
 
         threading.Thread(target=hydrate, daemon=True).start()
 
-    # ---------------- 4. UNITY HUD ----------------
+    # ================================================================
+    # 4. CLASSIC UNITY 7 HUD OVERLAY
+    # ================================================================
     def build_hud(self):
         self.hud_win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
         self.hud_win.get_style_context().add_class("unity-hud")
         self.hud_win.set_decorated(False)
-        self.hud_win.set_size_request(540, 320)
+        enable_rgba(self.hud_win)
+        self.hud_win.set_size_request(560, 310)
 
         GtkLayerShell.init_for_window(self.hud_win)
         GtkLayerShell.set_layer(self.hud_win, GtkLayerShell.Layer.OVERLAY)
         GtkLayerShell.set_anchor(self.hud_win, GtkLayerShell.Edge.TOP, True)
         GtkLayerShell.set_anchor(self.hud_win, GtkLayerShell.Edge.LEFT, True)
         GtkLayerShell.set_margin(self.hud_win, GtkLayerShell.Edge.TOP, 24)
-        GtkLayerShell.set_margin(self.hud_win, GtkLayerShell.Edge.LEFT, 58)
+        GtkLayerShell.set_margin(self.hud_win, GtkLayerShell.Edge.LEFT, 66)
         GtkLayerShell.set_keyboard_mode(self.hud_win, GtkLayerShell.KeyboardMode.EXCLUSIVE)
         GtkLayerShell.set_namespace(self.hud_win, "unity-78-hud")
 
+        self.hud_win.connect("draw", self.draw_dash_glass)
         self.hud_win.connect("key-press-event", lambda _, ev: (self.hide_hud(), True)[1] if ev.keyval == Gdk.Key.Escape else False)
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         box.set_margin_top(12); box.set_margin_bottom(12); box.set_margin_start(14); box.set_margin_end(14)
         self.hud_entry = Gtk.Entry()
-        self.hud_entry.get_style_context().add_class("unity-dash-entry")
-        self.hud_entry.set_placeholder_text("HUD — Type a command, setting, or app…")
+        self.hud_entry.get_style_context().add_class("unity-dash-search")
+        self.hud_entry.set_placeholder_text("Type your command")
         self.hud_entry.connect("changed", lambda *_: self.refresh_hud_list())
         self.hud_entry.connect("activate", lambda *_: self.run_first_hud_match())
         box.pack_start(self.hud_entry, False, False, 0)
@@ -1062,26 +1494,24 @@ class UnityWaylandShell:
         self.hud_win.add(box)
 
         self.hud_actions = [
-            ("System Settings > Appearance & Wallpaper", [f"{PREFIX}/bin/unity-control-center", "appearance"]),
-            ("System Settings > Displays", [f"{PREFIX}/bin/unity-control-center", "display"]),
-            ("System Settings > Network", [f"{PREFIX}/bin/unity-control-center", "network"]),
-            ("System Settings > Sound", [f"{PREFIX}/bin/unity-control-center", "sound"]),
-            ("System Settings > Power", [f"{PREFIX}/bin/unity-control-center", "power"]),
-            ("System Settings > Details (Unity 7.8.1)", [f"{PREFIX}/bin/unity-control-center", "info"]),
-            ("Unity Tweak Tool > Touchpad Gestures (3/4-Finger)", [f"{PREFIX}/bin/unity-tweak-tool", "--page", "gestures"]),
-            ("Unity Tweak Tool > Virtual Desktops", [f"{PREFIX}/bin/unity-tweak-tool", "--page", "desktops"]),
-            ("Unity Tweak Tool > Animations & Effects", [f"{PREFIX}/bin/unity-tweak-tool", "--page", "animations"]),
-            ("Unity Files > Open Home", [f"{PREFIX}/bin/unity-files"]),
-            ("Unity Files > Open Downloads", [f"{PREFIX}/bin/unity-files", "--downloads"]),
-            ("Unity Clock > Stopwatch", [f"{PREFIX}/bin/unity-clock", "--tab", "stopwatch"]),
-            ("Unity Clock > Timer", [f"{PREFIX}/bin/unity-clock", "--tab", "timer"]),
-            ("Unity Calculator > Scientific Mode", [f"{PREFIX}/bin/unity-calculator", "--mode", "scientific"]),
-            ("Unity Calculator > Programmer Mode", [f"{PREFIX}/bin/unity-calculator", "--mode", "programmer"]),
-            ("Desktop > Open Virtual Desktops Overview (Expo)", lambda: self.toggle_overview()),
-            ("Session > Log Out", lambda: self.logout_session()),
+            ("System Settings › Appearance & Wallpaper", [f"{PREFIX}/bin/unity-control-center", "appearance"]),
+            ("System Settings › Displays", [f"{PREFIX}/bin/unity-control-center", "display"]),
+            ("System Settings › Network", [f"{PREFIX}/bin/unity-control-center", "network"]),
+            ("System Settings › Sound", [f"{PREFIX}/bin/unity-control-center", "sound"]),
+            ("System Settings › Power", [f"{PREFIX}/bin/unity-control-center", "power"]),
+            ("System Settings › Details (Unity 7.8.1)", [f"{PREFIX}/bin/unity-control-center", "info"]),
+            ("Unity Tweak Tool › Touchpad Gestures", [f"{PREFIX}/bin/unity-tweak-tool", "--page", "gestures"]),
+            ("Unity Tweak Tool › Virtual Desktops", [f"{PREFIX}/bin/unity-tweak-tool", "--page", "desktops"]),
+            ("Unity Tweak Tool › Animations", [f"{PREFIX}/bin/unity-tweak-tool", "--page", "animations"]),
+            ("Files › Home", [f"{PREFIX}/bin/unity-files"]),
+            ("Files › Downloads", [f"{PREFIX}/bin/unity-files", "--downloads"]),
+            ("Clock › Stopwatch", [f"{PREFIX}/bin/unity-clock", "--tab", "stopwatch"]),
+            ("Calculator › Scientific", [f"{PREFIX}/bin/unity-calculator", "--mode", "scientific"]),
+            ("Desktop › Workspace Switcher (Expo)", lambda: self.toggle_overview()),
+            ("Session › Log Out", lambda: self.logout_session()),
         ]
         for a in self.apps_index[:60]:
-            self.hud_actions.append((f"Launch > {a['name']}", a["exec"]))
+            self.hud_actions.append((f"Application › {a['name']}", a["exec"]))
         self.hud_matches = []
 
     def toggle_hud(self):
@@ -1106,10 +1536,10 @@ class UnityWaylandShell:
         for c in self.hud_list.get_children():
             self.hud_list.remove(c)
         q = self.hud_entry.get_text().strip().lower()
-        self.hud_matches = [it for it in self.hud_actions if (not q or q in it[0].lower())][:8]
+        self.hud_matches = [it for it in self.hud_actions if (not q or q in it[0].lower())][:7]
         for label, target in self.hud_matches:
             b = Gtk.Button(label=label)
-            b.get_style_context().add_class("unity-card")
+            b.get_style_context().add_class("unity-hud-row")
             b.get_child().set_xalign(0)
             b.connect("clicked", lambda _, t=target: self.exec_hud_target(t))
             self.hud_list.add(b)
@@ -1126,11 +1556,14 @@ class UnityWaylandShell:
         if self.hud_matches:
             self.exec_hud_target(self.hud_matches[0][1])
 
-    # ---------------- 5. VIRTUAL DESKTOPS / EXPO OVERVIEW ----------------
+    # ================================================================
+    # 5. EXPO VIRTUAL DESKTOPS OVERVIEW
+    # ================================================================
     def build_overview(self):
         self.ov_win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
         self.ov_win.get_style_context().add_class("unity-overview")
         self.ov_win.set_decorated(False)
+        enable_rgba(self.ov_win)
 
         GtkLayerShell.init_for_window(self.ov_win)
         GtkLayerShell.set_layer(self.ov_win, GtkLayerShell.Layer.OVERLAY)
@@ -1139,24 +1572,17 @@ class UnityWaylandShell:
         GtkLayerShell.set_anchor(self.ov_win, GtkLayerShell.Edge.LEFT, True)
         GtkLayerShell.set_anchor(self.ov_win, GtkLayerShell.Edge.RIGHT, True)
         GtkLayerShell.set_margin(self.ov_win, GtkLayerShell.Edge.TOP, 24)
-        GtkLayerShell.set_margin(self.ov_win, GtkLayerShell.Edge.LEFT, 58)
+        GtkLayerShell.set_margin(self.ov_win, GtkLayerShell.Edge.LEFT, 66)
         GtkLayerShell.set_keyboard_mode(self.ov_win, GtkLayerShell.KeyboardMode.EXCLUSIVE)
         GtkLayerShell.set_namespace(self.ov_win, "unity-78-overview")
 
+        self.ov_win.connect("draw", self.draw_dash_glass)
         self.ov_win.connect("key-press-event", lambda _, ev: (self.hide_overview(), True)[1] if ev.keyval == Gdk.Key.Escape else False)
 
-        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
-        vbox.set_margin_top(36); vbox.set_margin_bottom(36); vbox.set_margin_start(48); vbox.set_margin_end(48)
-        hdr = Gtk.Label()
-        hdr.set_markup("<span size='xx-large' weight='bold'>Virtual Desktops — Unity 7.8.1</span>")
-        vbox.pack_start(hdr, False, False, 0)
-
-        self.ov_grid = Gtk.Grid(row_spacing=20, column_spacing=20, row_homogeneous=True, column_homogeneous=True)
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        vbox.set_margin_top(40); vbox.set_margin_bottom(40); vbox.set_margin_start(60); vbox.set_margin_end(60)
+        self.ov_grid = Gtk.Grid(row_spacing=24, column_spacing=24, row_homogeneous=True, column_homogeneous=True)
         vbox.pack_start(self.ov_grid, True, True, 0)
-
-        hint = Gtk.Label(label="Click a desktop to switch  •  4-Finger Swipe Left/Right or Ctrl+Alt+Arrows  •  Press Esc to close")
-        hint.set_opacity(0.75)
-        vbox.pack_end(hint, False, False, 0)
         self.ov_win.add(vbox)
 
     def rebuild_overview_grid(self):
@@ -1164,7 +1590,7 @@ class UnityWaylandShell:
             self.ov_grid.remove(c)
         cols = 2 if self.desktops_total <= 4 else 3
         for idx in range(1, self.desktops_total + 1):
-            b = Gtk.Button(label=f"Desktop {idx}")
+            b = Gtk.Button(label=f"Workspace {idx}")
             b.get_style_context().add_class("desktop-tile")
             if idx == self.current_desktop:
                 b.get_style_context().add_class("active")
@@ -1175,17 +1601,14 @@ class UnityWaylandShell:
     def switch_desktop(self, idx: int):
         idx = max(1, min(self.desktops_total, idx))
         self.current_desktop = idx
-        self.ws_btn.set_label(f"Desktop {idx}/{self.desktops_total}")
         self.hide_overview()
-        # Trigger labwc desktop switch shortcut (Super+1..8) if wtype is available
         spawn_detached(["wtype", "-M", "logo", "-k", str(idx), "-m", "logo"])
 
     def toggle_overview(self):
         if self.overview_visible:
             self.hide_overview()
         else:
-            self.hide_dash()
-            self.hide_hud()
+            self.hide_dash(); self.hide_hud()
             self.overview_visible = True
             self.rebuild_overview_grid()
             self.ov_win.show_all()
@@ -1196,7 +1619,9 @@ class UnityWaylandShell:
         self.overview_visible = False
         self.ov_win.hide()
 
-    # ---------------- 6. UNIX IPC SERVER ----------------
+    # ================================================================
+    # 6. UNIX IPC SERVER
+    # ================================================================
     def start_ipc_server(self):
         try:
             os.unlink(WL_SOCK)
@@ -1233,14 +1658,13 @@ class UnityWaylandShell:
         elif cmd == "reload-config":
             self.tweak = load_tweak()
             self.desktops_total = max(1, int(self.tweak.get("desktops_count", "4")))
-            self.ws_btn.set_label(f"Desktop {self.current_desktop}/{self.desktops_total}")
-            self.apply_css()
+            self.refresh_chameleon()
         return False
 
 
 def main():
     signal.signal(signal.SIGINT, signal.SIG_DFL)
-    shell = UnityWaylandShell()
+    UnityWaylandShell()
     Gtk.main()
 
 
