@@ -95,8 +95,7 @@ rsync -a --delete "$ROOT/unity-control-center/" "$BUILD_DIR/src/unity-control-ce
       --disable-static \
       --disable-update-mimedb \
       --with-cheese=no \
-      --enable-onlineaccounts \
-      --disable-bluetooth
+      --enable-onlineaccounts
   make -j"$JOBS"
   make install DESTDIR="$DESTDIR"
 )
@@ -164,10 +163,18 @@ build_autotools_ind indicator-printers
 build_autotools_ind indicator-bluetooth
 build_autotools_ind indicator-keyboard --with-indicator-dir="$PREFIX/share/unity/indicators"
 
-# Native AppIndicator3 + libnm Network Indicator
-install -d "$STAGE/libexec/indicator-network"
+# Native AppIndicator3 + libnm Network Indicator & BlueZ 5.87 Pairing Agent/Wizard
+install -d "$STAGE/libexec/indicator-network" "$STAGE/share/dbus-1/services"
 install -m 755 "$ROOT/indicators/indicator-network/indicator-network-service" \
   "$STAGE/libexec/indicator-network/indicator-network-service"
+install -m 755 "$ROOT/indicators/indicator-bluetooth/unity-78-bluetooth-agent" \
+  "$STAGE/libexec/unity-78-bluetooth-agent"
+cat > "$STAGE/bin/unity-bluetooth-wizard" <<'BTWRAP'
+#!/usr/bin/env bash
+exec /usr/bin/python3 /opt/unity-7.8/libexec/unity-78-bluetooth-agent --wizard "$@"
+BTWRAP
+chmod 755 "$STAGE/bin/unity-bluetooth-wizard"
+ln -sf "$PREFIX/bin/unity-bluetooth-wizard" "$STAGE/bin/bluetooth-wizard"
 
 # Compile GSettings schemas in STAGE
 if [ -d "$STAGE/share/glib-2.0/schemas" ]; then
@@ -190,8 +197,10 @@ install -m 755 "$ROOT/scopes/unity-78-dash-cleaner" "$STAGE/libexec/unity-78-das
 install -m 755 "$ROOT/scopes/unity-78-bghash-sync" "$STAGE/libexec/unity-78-bghash-sync"
 install -m 755 "$ROOT/scopes/unity-78-dash-clean" "$STAGE/bin/unity-78-dash-clean"
 
-echo "=== [5/6] Installing Scope Definitions, Provider Icons & Desktop Files ==="
+echo "=== [5/6] Installing Scope Definitions, D-Bus Activation, Provider Icons & Desktop Files ==="
 rsync -a "$ROOT/scopes/scope-definitions/" "$STAGE/share/unity/scopes/"
+install -d "$STAGE/share/dbus-1/services"
+install -m 644 "$ROOT/scopes/dbus-services"/com.canonical.Unity.Scope.Unity78.*.service "$STAGE/share/dbus-1/services/"
 install -m 644 "$ROOT/scopes/icons"/provider-*.svg "$STAGE/share/unity/icons/"
 install -m 644 "$ROOT/scopes/applications/unity-dash-music.desktop" "$STAGE/share/applications/unity-dash-music.desktop"
 

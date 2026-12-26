@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=com.canonical.Unity.Scope.Unity78.Weather
+Exec=/opt/unity-7.8/libexec/unity-78-scope-host weather /opt/unity-7.8/libexec/unity-78-scope-backend.py
+SystemdService=unity-78-scope-weather.service

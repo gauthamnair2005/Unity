@@ -57,6 +57,7 @@ class Desktop: Profile
     actions += create_discoverable_action (bluetooth);
     actions += create_browse_files_action ();
     actions += create_send_file_action ();
+    actions += create_setup_device_action ();
     actions += create_show_settings_action ();
     foreach (var a in actions)
       action_group.add_action (a);
@@ -202,6 +203,8 @@ class Desktop: Profile
 
     // settings section
     section = new Menu ();
+    section.append (_("Set Up New Device…"),
+                    "indicator.desktop-setup-device");
     section.append (_("Bluetooth Settings…"),
                     "indicator.desktop-show-settings::bluetooth");
     menu.append_section (null, section);
@@ -279,6 +282,18 @@ class Desktop: Profile
       spawn_command_line_async (cmd);
     });
 
+    return action;
+  }
+
+  Action create_setup_device_action ()
+  {
+    var action = new SimpleAction ("desktop-setup-device", null);
+    action.activate.connect (() => {
+      if (FileUtils.test ("/opt/unity-7.8/bin/unity-bluetooth-wizard", FileTest.IS_EXECUTABLE))
+        spawn_command_line_async ("/opt/unity-7.8/bin/unity-bluetooth-wizard");
+      else
+        show_settings ("bluetooth");
+    });
     return action;
   }
 

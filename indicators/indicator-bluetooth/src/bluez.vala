@@ -386,6 +386,95 @@ public class Bluez: Bluetooth, Object
   ////  Public API
   ////
 
+  private void stop_all_discovery ()
+  {
+    var iter = HashTableIter<ObjectPath,BluezAdapter> (path_to_adapter_proxy);
+    ObjectPath object_path;
+    BluezAdapter adapter_proxy;
+    while (iter.next (out object_path, out adapter_proxy))
+      {
+        var v = adapter_proxy.get_cached_property ("Discovering");
+        if (v != null && v.get_boolean ())
+          adapter_proxy.call.begin ("org.bluez.Adapter1.StopDiscovery", null, DBusCallFlags.NONE, 2000);
+      }
+  }
+
+  private void ensure_pairable ()
+  {
+    var iter = HashTableIter<ObjectPath,BluezAdapter> (path_to_adapter_proxy);
+    ObjectPath object_path;
+    BluezAdapter adapter_proxy;
+    while (iter.next (out object_path, out adapter_proxy))
+      {
+        adapter_proxy.call.begin ("org.freedesktop.DBus.Properties.Set",
+                                  new Variant ("(ssv)", "org.bluez.Adapter1", "Pairable", new Variant.boolean (true)),
+                                  DBusCallFlags.NONE, 2000);
+      }
+  }
+
+  private void notify_bt (string title, string body)
+  {
+    try {
+      string[] argv = { "notify-send", "-i", "bluetooth", title, body };
+      Process.spawn_async (null, argv, null, SpawnFlags.SEARCH_PATH, null, null);
+    } catch (Error e) {}
+  }
+
+  private async void connect_device_async (ObjectPath path, BluezDevice proxy, string dev_name)
+  {
+    stop_all_discovery ();
+    ensure_pairable ();
+
+    var pv = proxy.get_cached_property ("Paired");
+    bool is_paired = (pv != null) && pv.get_boolean ();
+
+    if (!is_paired)
+      {
+        try {
+          yield proxy.pair_async ();
+        } catch (Error e) {
+          if (!e.message.contains ("AlreadyExists")) {
+            warning (@"$path Pair failed: $(e.message)");
+            notify_bt ("Bluetooth Pairing Failed", @"Could not pair with $dev_name: $(e.message)");
+            devices_changed ();
+            update_connected ();
+            return;
+          }
+        }
+      }
+
+    // Mark device as Trusted so BlueZ authorizes all profiles (A2DP/HFP/HID/OBEX)
+    try {
+      yield proxy.call ("org.freedesktop.DBus.Properties.Set",
+                        new Variant ("(ssv)", "org.bluez.Device1", "Trusted", new Variant.boolean (true)),
+                        DBusCallFlags.NONE, 3000);
+    } catch (Error e) {}
+
+    try {
+      yield proxy.connect_async ();
+    } catch (Error e) {
+      warning (@"$path org.bluez.Device1 Connect failed: $(e.message)");
+      if (e.message.contains ("br-connection-profile-unavailable") || e.message.contains ("Protocol not available"))
+        notify_bt ("Bluetooth Audio Plugin Missing", @"$dev_name needs PipeWire Bluetooth support (sudo apt install libspa-0.2-bluetooth).");
+      else
+        notify_bt ("Bluetooth Connection Failed", @"Could not connect to $dev_name: $(e.message)");
+    }
+
+    devices_changed ();
+    update_connected ();
+  }
+
+  private async void disconnect_device_async (ObjectPath path, BluezDevice proxy)
+  {
+    try {
+      yield proxy.disconnect_async ();
+    } catch (Error e) {
+      debug (@"$path org.bluez.Device1 Disconnect failed: $(e.message)");
+    }
+    devices_changed ();
+    update_connected ();
+  }
+
   public void set_device_connected (uint id, bool connected)
   {
     var device = id_to_device.lookup (id);
@@ -393,21 +482,13 @@ public class Bluez: Bluetooth, Object
     var proxy = (path != null) ? path_to_device_proxy.lookup (path) : null;
 
     if ((device != null)
+        && (proxy != null)
         && (device.is_connected != connected))
       {
-        try
-          {
-            if (connected)
-              proxy.connect_ ();
-            else
-              proxy.disconnect_ ();
-          }
-        catch (Error e)
-          {
-            debug (@"$path org.bluez.Device1 connect/disconnect failed: $(e.message)");
-          }
-
-        update_connected ();
+        if (connected)
+          connect_device_async.begin (path, proxy, device.name);
+        else
+          disconnect_device_async.begin (path, proxy);
       }
   }
 
@@ -419,9 +500,15 @@ public class Bluez: Bluetooth, Object
         ObjectPath object_path;
         BluezAdapter adapter_proxy;
         while (iter.next (out object_path, out adapter_proxy))
-          adapter_proxy.call.begin ("org.freedesktop.DBus.Properties.Set",
-                                    new Variant ("(ssv)", "org.bluez.Adapter1", "Discoverable", new Variant.boolean (b)),
-                                    DBusCallFlags.NONE, -1);
+          {
+            adapter_proxy.call.begin ("org.freedesktop.DBus.Properties.Set",
+                                      new Variant ("(ssv)", "org.bluez.Adapter1", "Discoverable", new Variant.boolean (b)),
+                                      DBusCallFlags.NONE, -1);
+            if (b)
+              adapter_proxy.call.begin ("org.freedesktop.DBus.Properties.Set",
+                                        new Variant ("(ssv)", "org.bluez.Adapter1", "Pairable", new Variant.boolean (true)),
+                                        DBusCallFlags.NONE, -1);
+          }
       }
   }
 
@@ -473,9 +560,12 @@ private interface BluezAdapter : DBusProxy {
 
 [DBus (name = "org.bluez.Device1")]
 private interface BluezDevice : DBusProxy {
+  [DBus (name = "Pair")]
+  public abstract async void pair_async () throws DBusError, IOError;
+
   [DBus (name = "Connect")]
-  public abstract void connect_() throws DBusError, IOError;
+  public abstract async void connect_async () throws DBusError, IOError;
 
   [DBus (name = "Disconnect")]
-  public abstract void disconnect_() throws DBusError, IOError;
+  public abstract async void disconnect_async () throws DBusError, IOError;
 }

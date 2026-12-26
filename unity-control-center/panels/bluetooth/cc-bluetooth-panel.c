@@ -45,7 +45,7 @@ CC_PANEL_REGISTER (CcBluetoothPanel, cc_bluetooth_panel)
 #define KEYBOARD_PREFS		"keyboard"
 #define MOUSE_PREFS		"mouse"
 #define SOUND_PREFS		"sound"
-#define WIZARD			"bluetooth-wizard"
+#define WIZARD			"/opt/unity-7.8/bin/unity-bluetooth-wizard"
 
 struct CcBluetoothPanelPrivate {
 	GtkBuilder          *builder;

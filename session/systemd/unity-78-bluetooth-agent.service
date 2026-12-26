@@ -1,0 +1,15 @@
+[Unit]
+Description=Unity 7.8 BlueZ 5 Pairing Agent (SSP Passkey & Authorization)
+PartOf=graphical-session.target
+After=unity-78-indicator-bluetooth.service
+StartLimitIntervalSec=0
+
+[Service]
+Environment=PATH=/opt/unity-7.8/bin:/usr/local/bin:/usr/bin:/bin
+Environment=XDG_DATA_DIRS=/opt/unity-7.8/share:/usr/share/ubuntu:/usr/local/share:/usr/share
+ExecStart=/usr/bin/python3 /opt/unity-7.8/libexec/unity-78-bluetooth-agent
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=unity-78-session.target

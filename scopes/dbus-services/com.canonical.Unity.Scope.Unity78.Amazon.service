@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=com.canonical.Unity.Scope.Unity78.Amazon
+Exec=/opt/unity-7.8/libexec/unity-78-scope-host amazon /opt/unity-7.8/libexec/unity-78-scope-backend.py
+SystemdService=unity-78-scope-amazon.service

@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=com.canonical.Unity.Scope.Unity78.News
+Exec=/opt/unity-7.8/libexec/unity-78-scope-host news /opt/unity-7.8/libexec/unity-78-scope-backend.py
+SystemdService=unity-78-scope-news.service

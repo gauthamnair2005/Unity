@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=com.canonical.Unity.Scope.Unity78.Books
+Exec=/opt/unity-7.8/libexec/unity-78-scope-host books /opt/unity-7.8/libexec/unity-78-scope-backend.py
+SystemdService=unity-78-scope-books.service

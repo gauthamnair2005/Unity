@@ -87,14 +87,20 @@ install -m 644 "$ROOT/session/systemd"/unity-78-session.target /usr/lib/systemd/
 install -m 644 "$ROOT/session/systemd/unity-78-scope-home.service.d/order.conf" \
   /usr/lib/systemd/user/unity-78-scope-home.service.d/order.conf
 
-# Enable all unity-78-* units under unity-78-session.target for TARGET_USER
+# Enable all unity-78-* units under unity-78-session.target and install D-Bus scope activation for TARGET_USER
 if [ -n "$TARGET_HOME" ]; then
   WANTS="$TARGET_HOME/.config/systemd/user/unity-78-session.target.wants"
-  install -d -o "$TARGET_USER" -g "$TARGET_USER" "$WANTS"
+  DBUS_USER_DIR="$TARGET_HOME/.local/share/dbus-1/services"
+  install -d -o "$TARGET_USER" -g "$TARGET_USER" "$WANTS" "$DBUS_USER_DIR"
   for unit in "$ROOT/session/systemd"/unity-78-*.service; do
     base="$(basename "$unit")"
     ln -sf "/usr/lib/systemd/user/$base" "$WANTS/$base"
   done
+  if [ -d "$ROOT/scopes/dbus-services" ]; then
+    install -m 644 -o "$TARGET_USER" -g "$TARGET_USER" \
+      "$ROOT/scopes/dbus-services"/com.canonical.Unity.Scope.Unity78.*.service \
+      "$DBUS_USER_DIR/"
+  fi
   chown -h "$TARGET_USER:$TARGET_USER" "$WANTS"/*
 fi
 
