@@ -1,0 +1,14 @@
+[Scope]
+DBusName=com.canonical.Unity.Scope.Legacy.News
+DBusPath=/com/canonical/unity/scope/legacy/news
+Timeout=-1
+Icon=/usr/share/icons/unity-icon-theme/places/svg/group-news.svg
+Name=Live News & Tech Headlines
+Description=Live headlines from Google News RSS and Hacker News (account-free).
+Type=news
+SearchHint=Search live news & tech stories (e.g. news:ubuntu)...
+Shortcut=n
+Keywords=news;headline;headlines;tech;
+
+[Desktop Entry]
+X-Ubuntu-Gettext-Domain=unity-scope-home

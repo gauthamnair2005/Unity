@@ -1,0 +1,14 @@
+[Unit]
+Description=Unity 7 Legacy HUD Service
+PartOf=graphical-session.target
+After=unity-legacy-panel-service.service bamfdaemon.service unity-legacy-window-stack-bridge.service
+Wants=unity-legacy-window-stack-bridge.service
+
+[Service]
+Type=dbus
+BusName=com.canonical.hud
+Environment=PATH=/opt/unity-legacy/bin:/usr/local/bin:/usr/bin:/bin
+Environment=LD_LIBRARY_PATH=/opt/unity-legacy/lib
+ExecStart=/opt/unity-legacy/lib/hud/hud-service
+Restart=on-failure
+RestartSec=2

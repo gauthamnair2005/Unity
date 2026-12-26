@@ -1,0 +1,24 @@
+[Scope]
+GroupName=com.canonical.Unity.Scope.Home
+UniqueName=/com/canonical/unity/masterscope/weather
+Icon=/usr/share/icons/unity-icon-theme/places/svg/service-openweathermap.svg
+CategoryIcon=/usr/share/icons/unity-icon-theme/places/svg/service-openweathermap.svg
+Name=Weather
+Type=weather
+IsMaster=true
+Keywords=weather;
+
+[Desktop Entry]
+X-Ubuntu-Gettext-Domain=unity-scope-home
+
+[Category global]
+Name=Weather & Forecast
+Icon=/usr/share/icons/unity-icon-theme/places/svg/service-openweathermap.svg
+DedupField=uri
+ContentType=social
+
+[Category weather]
+Name=Weather & Forecast
+Icon=/usr/share/icons/unity-icon-theme/places/svg/service-openweathermap.svg
+DedupField=uri
+ContentType=social

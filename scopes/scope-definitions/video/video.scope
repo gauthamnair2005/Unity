@@ -1,0 +1,14 @@
+[Scope]
+DBusName=com.canonical.Unity.Scope.Legacy.Video
+DBusPath=/com/canonical/unity/scope/legacy/video
+Timeout=-1
+Icon=/opt/unity-legacy/share/unity/icons/lens-nav-video.svg
+Name=Movies, TV & Videos Store
+Description=Rent/buy movies & TV shows (Apple TV, TVMaze, Amazon DVD/Blu-ray, YouTube) plus local ~/Videos.
+Type=video
+SearchHint=Search & shop movies, TV, videos (e.g. movie:inception)...
+Shortcut=v
+Keywords=video;videos;movie;movies;tv;film;watch;
+
+[Desktop Entry]
+X-Ubuntu-Gettext-Domain=unity-scope-home

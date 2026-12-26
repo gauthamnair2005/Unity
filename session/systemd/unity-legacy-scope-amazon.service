@@ -1,0 +1,10 @@
+[Unit]
+Description=Unity 7 Legacy Dash Scope (amazon)
+PartOf=graphical-session.target
+After=unity-legacy-shell.service
+
+[Service]
+Environment=XDG_DATA_DIRS=/opt/unity-legacy/share:/usr/share/ubuntu:/usr/local/share:/usr/share
+ExecStart=/opt/unity-legacy/libexec/unity-legacy-scope-amazon.py
+Restart=on-failure
+RestartSec=3

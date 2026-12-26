@@ -1,0 +1,236 @@
+indicator-printers (0.1.7+17.10.20171101-0ubuntu8) resolute; urgency=medium
+
+  * No-change mass rebuild for Ubuntu 26.04 (LP: #2132257)
+
+ -- Graham Inggs <ginggs@ubuntu.com>  Mon, 15 Dec 2025 19:57:27 +0000
+
+indicator-printers (0.1.7+17.10.20171101-0ubuntu7) noble; urgency=medium
+
+  * No-change rebuild for CVE-2024-3094
+
+ -- Steve Langasek <steve.langasek@ubuntu.com>  Sun, 31 Mar 2024 08:59:00 +0000
+
+indicator-printers (0.1.7+17.10.20171101-0ubuntu6) noble; urgency=medium
+
+  * Add missing #include of libintl.h to get prototypes for gettext functions.
+
+ -- Michael Hudson-Doyle <michael.hudson@ubuntu.com>  Thu, 21 Mar 2024 17:35:05 +1300
+
+indicator-printers (0.1.7+17.10.20171101-0ubuntu5) noble; urgency=medium
+
+  * No-change rebuild against libcups2t64.
+
+ -- Michael Hudson-Doyle <michael.hudson@ubuntu.com>  Wed, 20 Mar 2024 13:50:49 +1300
+
+indicator-printers (0.1.7+17.10.20171101-0ubuntu4) noble; urgency=medium
+
+  * No-change rebuild against libglib2.0-0t64
+
+ -- Steve Langasek <steve.langasek@ubuntu.com>  Fri, 08 Mar 2024 05:09:43 +0000
+
+indicator-printers (0.1.7+17.10.20171101-0ubuntu3) hirsute; urgency=medium
+
+  * src/indicator-printer{s-menu,-state-notifier}.c: Mark properties as static
+    to fix FTBFS with GCC 10.
+
+ -- Logan Rosen <logan@ubuntu.com>  Sun, 17 Jan 2021 18:25:40 -0500
+
+indicator-printers (0.1.7+17.10.20171101-0ubuntu2) focal; urgency=medium
+
+  * Build-depend on python3.
+
+ -- Matthias Klose <doko@ubuntu.com>  Tue, 31 Mar 2020 14:58:08 +0200
+
+indicator-printers (0.1.7+17.10.20171101-0ubuntu1) bionic; urgency=medium
+
+  [ Andrea Azzarone ]
+  * According to the documentation cupsGetOptions can return NULL. 
+    Do not crash if it happens. (lp: #1703046)
+
+ -- Sebastien Bacher <seb128@ubuntu.com>  Fri, 17 Nov 2017 16:11:19 +0100
+
+indicator-printers (0.1.7+17.04.20170227-0ubuntu3) artful; urgency=medium
+
+  * debian/control, debian/rules:
+    - use dh-translations
+    - set X-Ubuntu-Use-Langpack: yes
+
+ -- Sebastien Bacher <seb128@ubuntu.com>  Wed, 06 Sep 2017 15:49:01 +0200
+
+indicator-printers (0.1.7+17.04.20170227-0ubuntu1) zesty; urgency=medium
+
+  * Remove old autostart files.
+
+ -- Rodney Dawes <rodney.dawes@canonical.com>  Mon, 27 Feb 2017 15:12:50 +0000
+
+indicator-printers (0.1.7+17.04.20161201-0ubuntu1) zesty; urgency=medium
+
+  [ Michael Terry ]
+  * Work inside a snap by prefixing hard coded paths with $SNAP. (LP:
+    #1629009)
+
+ -- Rodney Dawes <rodney.dawes@canonical.com>  Thu, 01 Dec 2016 22:33:48 +0000
+
+indicator-printers (0.1.7+17.04.20161124-0ubuntu1) zesty; urgency=medium
+
+  * Recommend system-config-printer instead of obsolete system-config-
+    printer-gnome (LP: #1643129) (LP: #1643129)
+
+ -- Jeremy Bicha <jbicha@ubuntu.com>  Thu, 24 Nov 2016 23:27:58 +0000
+
+indicator-printers (0.1.7+17.04.20161026-0ubuntu1) zesty; urgency=medium
+
+  [ Ted Gould ]
+  * Add systemd unit
+
+ -- Martin Pitt <martin.pitt@ubuntu.com>  Wed, 26 Oct 2016 15:06:49 +0000
+
+indicator-printers (0.1.7+15.04.20150220-0ubuntu1) vivid; urgency=medium
+
+  [ Lars Uebernickel ]
+  * Remove g_strv_contains()
+
+ -- CI Train Bot <ci-train-bot@canonical.com>  Fri, 20 Feb 2015 10:27:32 +0000
+
+indicator-printers (0.1.7+14.10.20140527-0ubuntu1) utopic; urgency=low
+
+  [ Lars Uebernickel ]
+  * service: own bus name so that the panel can find it on the bus (LP:
+    #1304434)
+
+ -- Ubuntu daily release <ps-jenkins@lists.canonical.com>  Tue, 27 May 2014 14:06:04 +0000
+
+indicator-printers (0.1.7+14.04.20140313-0ubuntu1) trusty; urgency=low
+
+  [ Ted Gould ]
+  * Synchronize process management across indicators.
+
+  [ Lars Uebernickel ]
+  * Change notification lease time to 24h (LP: #1244205)
+
+ -- Ubuntu daily release <ps-jenkins@lists.canonical.com>  Thu, 13 Mar 2014 22:04:55 +0000
+
+indicator-printers (0.1.7+14.04.20140213-0ubuntu1) trusty; urgency=low
+
+  [ Gabor Kelemen ]
+  * Add proper i18n support. Fixes LP:1279605. (LP: #1279605)
+
+  [ Ubuntu daily release ]
+  * Automatic snapshot from revision 66
+
+ -- Ubuntu daily release <ps-jenkins@lists.canonical.com>  Thu, 13 Feb 2014 18:06:03 +0000
+
+indicator-printers (0.1.7daily13.03.01-0ubuntu1) raring; urgency=low
+
+  [ Mathieu Trudel-Lapierre ]
+  * debian/control:
+    - Bump debhelper Build-Depends to (>= 9).
+    - Update style to be consistent with other indicators.
+    - Drop Build-Depends on cdbs.
+    - Add a Build-Depends on gnome-common.
+    - Update Vcs-Bzr, Vcs-Browser and add a notice to uploaders.
+    - Add python to Build-Depends for gdbus-codegen.
+  * debian/rules:
+    - Migrate from cdbs to using the dh sequencer.
+    - Override dh_autoreconf to call autogen.sh.
+    - Add and export DPKG_GENSYMBOLS_CHECK_LEVEL = 4.
+    - Override dh_auto_configure to properly pass --disable-static to
+      configure.
+  * debian/compat: bump compat level to 9.
+
+  [ Didier Roche ]
+  * Automatic snapshot from revision 63 (bootstrap)
+
+  [ Automatic PS uploader ]
+  * Automatic snapshot from revision 64
+
+ -- Automatic PS uploader <ps-jenkins@lists.canonical.com>  Fri, 01 Mar 2013 02:01:34 +0000
+
+indicator-printers (0.1.6-0ubuntu3) quantal; urgency=low
+
+  * Cherry-pick a fix in trunk for FTBFS (cups changed its API):
+    - Don't access CUPS' ipp_attribute_t directly. Thanks Larsu
+
+ -- Didier Roche <didrocks@ubuntu.com>  Fri, 07 Sep 2012 17:07:36 +0200
+
+indicator-printers (0.1.6-0ubuntu2) quantal; urgency=low
+
+  * debian/control:
+    - Don't recommend Unity; indicators work in GNOME Classic session
+      without Unity being installed
+
+ -- Jeremy Bicha <jbicha@ubuntu.com>  Fri, 31 Aug 2012 20:04:34 -0400
+
+indicator-printers (0.1.6-0ubuntu1) precise; urgency=low
+
+  * New upstream release.
+    * Add test coverage build targets
+
+ -- Ted Gould <ted@ubuntu.com>  Wed, 04 Apr 2012 15:05:58 -0500
+
+indicator-printers (0.1.5-0ubuntu1) precise; urgency=low
+
+  * New upstream release.
+    - translate accessible description (LP: #957522)
+    - set lease durations on cups subscriptions (LP: #959195)
+    - draw number of jobs as lozenge
+
+ -- Lars Uebernickel <lars.uebernickel@ubuntu.com>  Tue, 20 Mar 2012 18:50:39 +0100
+
+indicator-printers (0.1.4-0ubuntu1) precise; urgency=low
+
+  * New upstream release.
+    - fix small i18n problems, thanks Gabor!  (LP: #945547)
+
+ -- Lars Uebernickel <lars.uebernickel@ubuntu.com>  Tue, 06 Mar 2012 22:21:12 +0100
+
+indicator-printers (0.1.3-0ubuntu2) precise; urgency=low
+
+  * Add symbolic printer icons by Daniel Planas Armangue (LP: #840151)
+
+ -- Lars Uebernickel <lars.uebernickel@ubuntu.com>  Thu, 23 Feb 2012 15:57:28 +0100
+
+indicator-printers (0.1.3-0ubuntu1) precise; urgency=low
+
+  * New upstream release.
+    - generate dbus service file with the correct path
+    - use IndicatorServiceManager to manage the lifecycle of the service
+
+ -- Lars Uebernickel <lars.uebernickel@ubuntu.com>  Fri, 17 Feb 2012 19:30:24 +0100
+
+indicator-printers (0.1.1-0ubuntu1) precise; urgency=low
+
+  * New upstream release.
+    - prepare for i18n
+    - make sure CUPS' dbus notification is on while the service is running
+    - fix build system to enable out-of-tree builds
+
+  * debian/control
+    - bump libindicator dependency 0.3.91
+
+ -- Lars Uebernickel <lars.uebernickel@ubuntu.com>  Thu, 16 Feb 2012 21:19:35 +0100
+
+indicator-printers (0.1-0ubuntu2) precise; urgency=low
+
+  * debian/control:
+    - Flesh out description a tad more
+    - Recommend system-config-printer-gnome
+
+ -- Michael Terry <mterry@ubuntu.com>  Wed, 15 Feb 2012 10:21:08 -0500
+
+indicator-printers (0.1-0ubuntu1) precise; urgency=low
+
+  * Sponsored to Ubuntu, thanks Lars!
+  * debian/control:
+    - recommends "unity | indicator-renderer", indicators are not that 
+      useful without a renderer      
+    - slightly improve the description
+  * debian/copyright:
+    - updated to the current format
+  * debian/rules:
+    - comment DEB_BUILDDIR to workaround a out of srcdir build issue
+
+  [ Lars Uebernickel ]
+  * Initial release.
+
+ -- Sebastien Bacher <seb128@ubuntu.com>  Wed, 15 Feb 2012 15:08:11 +0100

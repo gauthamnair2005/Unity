@@ -1,0 +1,16 @@
+[Unit]
+Description=Unity 7 Legacy Shell (Compiz + Unity 7.5.1)
+PartOf=graphical-session.target
+Wants=unity-settings-daemon.service unity-legacy-panel-service.service bamfdaemon.service
+After=unity-settings-daemon.service
+
+[Service]
+Environment=PATH=/opt/unity-legacy/bin:/usr/local/bin:/usr/bin:/bin
+Environment=LD_LIBRARY_PATH=/opt/unity-legacy/lib
+Environment=XDG_DATA_DIRS=/opt/unity-legacy/share:/usr/share/ubuntu:/usr/local/share:/usr/share
+Environment=COMPIZ_CONFIG_PROFILE=ubuntu-legacy
+Environment=COMPIZ_PLUGIN_DIR=/opt/unity-legacy/lib/compiz
+Environment=COMPIZ_METADATA_PATH=/opt/unity-legacy/share/compiz
+ExecStart=/opt/unity-legacy/libexec/unity-legacy-compiz-launcher
+Restart=on-failure
+RestartSec=2

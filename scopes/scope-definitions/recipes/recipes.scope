@@ -1,0 +1,14 @@
+[Scope]
+DBusName=com.canonical.Unity.Scope.Legacy.Recipes
+DBusPath=/com/canonical/unity/scope/legacy/recipes
+Timeout=-1
+Icon=/usr/share/icons/unity-icon-theme/places/svg/group-recipes.svg
+Name=Recipes & Meals
+Description=Search recipes, ingredients, and cooking steps via TheMealDB (account-free).
+Type=recipes
+SearchHint=Search recipes (e.g. recipe:pasta)...
+Shortcut=r
+Keywords=recipe;recipes;cook;food;meal;
+
+[Desktop Entry]
+X-Ubuntu-Gettext-Domain=unity-scope-home

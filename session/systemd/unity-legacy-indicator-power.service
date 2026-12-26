@@ -1,0 +1,12 @@
+[Unit]
+Description=Unity 7 Legacy Indicator (power)
+PartOf=graphical-session.target
+Before=unity-legacy-panel-service.service
+
+[Service]
+Environment=PATH=/opt/unity-legacy/bin:/usr/local/bin:/usr/bin:/bin
+Environment=LD_LIBRARY_PATH=/opt/unity-legacy/lib
+Environment=XDG_DATA_DIRS=/opt/unity-legacy/share:/usr/share/ubuntu:/usr/local/share:/usr/share
+ExecStart=/opt/unity-legacy/lib/indicator-power/indicator-power-service
+Restart=on-failure
+RestartSec=2

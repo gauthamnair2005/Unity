@@ -1,0 +1,4 @@
+# Pretty hostname, tab, display hostname, tab, real hostname
+Lennart's PC	Lennarts-PC	lennarts-pc
+Voran!	Voran	voran
+	localhost	localhost

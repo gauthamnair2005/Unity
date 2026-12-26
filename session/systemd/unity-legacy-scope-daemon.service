@@ -1,0 +1,13 @@
+[Unit]
+Description=Unity 7 Legacy Multi-Threaded Dash Scope Daemon
+PartOf=graphical-session.target
+Before=unity-legacy-scope-home.service
+
+[Service]
+Type=simple
+ExecStart=/opt/unity-legacy/libexec/unity-legacy-scope-daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=unity-legacy-session.target

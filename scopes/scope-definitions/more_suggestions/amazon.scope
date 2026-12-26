@@ -1,0 +1,14 @@
+[Scope]
+DBusName=com.canonical.Unity.Scope.Legacy.Amazon
+DBusPath=/com/canonical/unity/scope/legacy/amazon
+Timeout=-1
+Icon=/usr/share/icons/unity-icon-theme/places/svg/service-amazon.svg
+Name=Amazon Shopping
+Description=Search Amazon products directly from Unity Dash.
+Type=moresug
+SearchHint=Search Amazon products...
+Shortcut=s
+Keywords=amazon;shop;shopping;buy;price;
+
+[Desktop Entry]
+X-Ubuntu-Gettext-Domain=unity-scope-home

@@ -1,0 +1,14 @@
+[Scope]
+DBusName=com.canonical.Unity.Scope.Legacy.Weather
+DBusPath=/com/canonical/unity/scope/legacy/weather
+Timeout=-1
+Icon=/usr/share/icons/unity-icon-theme/places/svg/service-openweathermap.svg
+Name=Weather (Open-Meteo)
+Description=Live weather and 5-day forecast powered by Open-Meteo (account-free).
+Type=weather
+SearchHint=Search weather by city...
+Shortcut=w
+Keywords=weather;forecast;temperature;
+
+[Desktop Entry]
+X-Ubuntu-Gettext-Domain=unity-scope-home

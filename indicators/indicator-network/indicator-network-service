@@ -1,0 +1,479 @@
+#!/usr/bin/env python3
+"""
+Unity 7 Legacy Native Network Indicator (AppIndicator3 + libnm + GTK3)
+- Isolated strictly inside /opt/unity-legacy (zero host Unity 7.7 components)
+- Classic Ubuntu Unity 7 ubuntu-mono-dark panel icons (nm-signal-*, nm-device-wired, nm-no-connection, nm-vpn-active-lock)
+- Real-time Wi-Fi network scanning, 1-click connect, GTK3 password dialog for new secured networks,
+  Ethernet status, VPN submenu, Enable Networking / Enable Wi-Fi toggles,
+  Connection Information dialog, Edit Connections (nm-connection-editor), and Legacy Network Settings.
+"""
+
+import os
+import signal
+import subprocess
+import threading
+
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("AppIndicator3", "0.1")
+gi.require_version("NM", "1.0")
+from gi.repository import AppIndicator3, Gio, GLib, Gtk, NM
+
+
+def notify(title, body, icon="network-wireless"):
+    try:
+        subprocess.Popen(
+            ["notify-send", "-i", icon, title, body],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+
+
+def strength_icon(strength, secured=False):
+    if strength >= 80:
+        lvl = "100"
+    elif strength >= 55:
+        lvl = "75"
+    elif strength >= 30:
+        lvl = "50"
+    elif strength > 5:
+        lvl = "25"
+    else:
+        lvl = "00"
+    return f"nm-signal-{lvl}"
+
+
+def ap_is_secured(ap):
+    try:
+        flags = ap.get_flags()
+        wpa = ap.get_wpa_flags()
+        rsn = ap.get_rsn_flags()
+        return bool(flags & NM._80211ApFlags.PRIVACY) or wpa != 0 or rsn != 0
+    except Exception:
+        return False
+
+
+def ssid_to_str(ap):
+    try:
+        raw = ap.get_ssid()
+        if not raw:
+            return ""
+        return NM.utils_ssid_to_utf8(raw.get_data())
+    except Exception:
+        return ""
+
+
+class UnityLegacyNetworkIndicator:
+    def __init__(self):
+        self.client = NM.Client.new(None)
+        self.indicator = AppIndicator3.Indicator.new(
+            "unity-legacy-network",
+            "nm-no-connection",
+            AppIndicator3.IndicatorCategory.SYSTEM_SERVICES,
+        )
+        self.indicator.set_status(AppIndicator3.IndicatorStatus.ACTIVE)
+        self.indicator.set_title("Network")
+
+        self.rebuild_pending = False
+        self.building_menu = False
+        self.current_menu = None
+
+        # Subscribe to live NetworkManager changes
+        for sig in (
+            "notify::state",
+            "notify::networking-enabled",
+            "notify::wireless-enabled",
+            "device-added",
+            "device-removed",
+            "active-connection-added",
+            "active-connection-removed",
+            "connection-added",
+            "connection-removed",
+        ):
+            try:
+                self.client.connect(sig, lambda *_: self.schedule_rebuild())
+            except Exception:
+                pass
+
+        self._watch_wifi_devices()
+        self.rebuild()
+        # Lightweight 12s refresh for Wi-Fi signal bars
+        GLib.timeout_add_seconds(12, self._periodic_refresh)
+
+    def _watch_wifi_devices(self):
+        for dev in self.client.get_devices():
+            try:
+                dev.connect("state-changed", lambda *_: self.schedule_rebuild())
+                if dev.get_device_type() == NM.DeviceType.WIFI:
+                    dev.connect("notify::active-access-point", lambda *_: self.schedule_rebuild())
+                    dev.connect("access-point-added", lambda *_: self.schedule_rebuild())
+                    dev.connect("access-point-removed", lambda *_: self.schedule_rebuild())
+            except Exception:
+                pass
+
+    def _periodic_refresh(self):
+        self.update_icon()
+        return True
+
+    def schedule_rebuild(self):
+        if self.rebuild_pending:
+            return
+        self.rebuild_pending = True
+        GLib.timeout_add(300, self._do_scheduled_rebuild)
+
+    def _do_scheduled_rebuild(self):
+        self.rebuild_pending = False
+        self.rebuild()
+        return False
+
+    def _get_primary_devices(self):
+        wifi_devs = []
+        eth_devs = []
+        for d in self.client.get_devices():
+            dt = d.get_device_type()
+            if dt == NM.DeviceType.WIFI:
+                wifi_devs.append(d)
+            elif dt == NM.DeviceType.ETHERNET:
+                eth_devs.append(d)
+        return eth_devs, wifi_devs
+
+    def _has_active_vpn(self):
+        for ac in self.client.get_active_connections():
+            try:
+                if ac.get_vpn() and ac.get_state() == NM.ActiveConnectionState.ACTIVATED:
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def update_icon(self):
+        if not self.client.networking_get_enabled():
+            self.indicator.set_icon_full("nm-no-connection", "Networking Disabled")
+            return
+
+        if self._has_active_vpn():
+            self.indicator.set_icon_full("nm-vpn-active-lock", "VPN Active")
+            return
+
+        eth_devs, wifi_devs = self._get_primary_devices()
+        for d in eth_devs:
+            if d.get_state() == NM.DeviceState.ACTIVATED:
+                self.indicator.set_icon_full("nm-device-wired", "Wired Connected")
+                return
+
+        for d in wifi_devs:
+            if d.get_state() == NM.DeviceState.ACTIVATED:
+                ap = d.get_active_access_point()
+                if ap:
+                    st = ap.get_strength()
+                    ssid = ssid_to_str(ap)
+                    self.indicator.set_icon_full(strength_icon(st), f"Wi-Fi: {ssid} ({st}%)")
+                    return
+                self.indicator.set_icon_full("nm-signal-75", "Wi-Fi Connected")
+                return
+
+        self.indicator.set_icon_full("nm-no-connection", "Disconnected")
+
+    def _saved_wifi_ssids(self):
+        saved = {}
+        for con in self.client.get_connections():
+            try:
+                sw = con.get_setting_wireless()
+                if sw:
+                    raw = sw.get_ssid()
+                    if raw:
+                        ssid = NM.utils_ssid_to_utf8(raw.get_data())
+                        if ssid:
+                            saved[ssid] = con.get_uuid()
+            except Exception:
+                pass
+        return saved
+
+    def _get_ipv4_for_device(self, dev):
+        try:
+            cfg = dev.get_ip4_config()
+            if cfg:
+                addrs = cfg.get_addresses()
+                if addrs:
+                    return addrs[0].get_address()
+        except Exception:
+            pass
+        return ""
+
+    def rebuild(self):
+        self.building_menu = True
+        self.update_icon()
+
+        menu = Gtk.Menu()
+        eth_devs, wifi_devs = self._get_primary_devices()
+        net_on = self.client.networking_get_enabled()
+        wifi_on = self.client.wireless_get_enabled()
+
+        # ---- 1. Ethernet Section ----
+        if eth_devs:
+            d = eth_devs[0]
+            st = d.get_state()
+            if st == NM.DeviceState.ACTIVATED:
+                ac = d.get_active_connection()
+                cname = ac.get_id() if ac else "Wired Connection"
+                ip4 = self._get_ipv4_for_device(d)
+                hdr = Gtk.MenuItem(label=f"Wired: {cname}" + (f" ({ip4})" if ip4 else ""))
+                hdr.set_sensitive(False)
+                menu.append(hdr)
+                disc = Gtk.MenuItem(label="Disconnect Wired")
+                disc.connect("activate", lambda _m, dev=d: self._disconnect_device(dev))
+                menu.append(disc)
+            else:
+                hdr = Gtk.MenuItem(label="Ethernet Network (disconnected)")
+                hdr.set_sensitive(False)
+                menu.append(hdr)
+            menu.append(Gtk.SeparatorMenuItem())
+
+        # ---- 2. Wi-Fi Section ----
+        if wifi_devs:
+            wd = wifi_devs[0]
+            if not net_on:
+                hdr = Gtk.MenuItem(label="Wi-Fi Networks (networking disabled)")
+                hdr.set_sensitive(False)
+                menu.append(hdr)
+            elif not wifi_on:
+                hdr = Gtk.MenuItem(label="Wi-Fi is disabled")
+                hdr.set_sensitive(False)
+                menu.append(hdr)
+            else:
+                active_ap = wd.get_active_access_point()
+                active_ssid = ssid_to_str(active_ap) if active_ap else ""
+                if wd.get_state() == NM.DeviceState.ACTIVATED and active_ssid:
+                    st = active_ap.get_strength() if active_ap else 0
+                    ip4 = self._get_ipv4_for_device(wd)
+                    hdr = Gtk.MenuItem(label=f"✓ {active_ssid}  ({st}%)" + (f"  •  {ip4}" if ip4 else ""))
+                    hdr.set_sensitive(False)
+                    menu.append(hdr)
+                    disc = Gtk.MenuItem(label="Disconnect")
+                    disc.connect("activate", lambda _m, dev=wd: self._disconnect_device(dev))
+                    menu.append(disc)
+                else:
+                    hdr = Gtk.MenuItem(label="Wi-Fi Networks (not connected)")
+                    hdr.set_sensitive(False)
+                    menu.append(hdr)
+
+                # Deduplicate access points by SSID, keeping strongest signal
+                best_aps = {}
+                for ap in wd.get_access_points():
+                    ssid = ssid_to_str(ap)
+                    if not ssid or ssid == active_ssid:
+                        continue
+                    strength = ap.get_strength()
+                    if ssid not in best_aps or strength > best_aps[ssid][0]:
+                        best_aps[ssid] = (strength, ap_is_secured(ap), ap)
+
+                sorted_aps = sorted(best_aps.items(), key=lambda kv: (-kv[1][0], kv[0].lower()))
+                saved_map = self._saved_wifi_ssids()
+
+                def make_ap_item(ssid, strength, secured):
+                    lock = " 🔒" if secured else ""
+                    saved_mark = " ★" if ssid in saved_map else ""
+                    mi = Gtk.MenuItem(label=f"  {ssid}  ({strength}%){lock}{saved_mark}")
+                    mi.connect("activate", lambda _m, s=ssid, sec=secured, dev=wd: self._connect_wifi(dev, s, sec))
+                    return mi
+
+                for ssid, (strength, secured, _ap) in sorted_aps[:8]:
+                    menu.append(make_ap_item(ssid, strength, secured))
+
+                if len(sorted_aps) > 8:
+                    more_mi = Gtk.MenuItem(label="More Networks")
+                    more_sub = Gtk.Menu()
+                    for ssid, (strength, secured, _ap) in sorted_aps[8:25]:
+                        more_sub.append(make_ap_item(ssid, strength, secured))
+                    more_mi.set_submenu(more_sub)
+                    menu.append(more_mi)
+
+                rescan_mi = Gtk.MenuItem(label="Rescan Wi-Fi Networks")
+                rescan_mi.connect("activate", lambda _m, dev=wd: self._rescan_wifi(dev))
+                menu.append(rescan_mi)
+
+            menu.append(Gtk.SeparatorMenuItem())
+
+        # ---- 3. VPN Connections (if any configured) ----
+        vpn_cons = [c for c in self.client.get_connections() if c.get_connection_type() in ("vpn", "wireguard")]
+        if vpn_cons:
+            active_uuids = {ac.get_uuid() for ac in self.client.get_active_connections() if ac.get_state() == NM.ActiveConnectionState.ACTIVATED}
+            vpn_mi = Gtk.MenuItem(label="VPN Connections")
+            vpn_sub = Gtk.Menu()
+            for vc in vpn_cons:
+                uuid = vc.get_uuid()
+                is_up = uuid in active_uuids
+                cb = Gtk.CheckMenuItem(label=vc.get_id())
+                cb.set_active(is_up)
+                cb.connect("toggled", lambda w, u=uuid, name=vc.get_id(): self._toggle_vpn(w, u, name))
+                vpn_sub.append(cb)
+            vpn_mi.set_submenu(vpn_sub)
+            menu.append(vpn_mi)
+            menu.append(Gtk.SeparatorMenuItem())
+
+        # ---- 4. Classic Unity Toggles & Tools ----
+        net_chk = Gtk.CheckMenuItem(label="Enable Networking")
+        net_chk.set_active(net_on)
+        net_chk.connect("toggled", self._on_toggle_networking)
+        menu.append(net_chk)
+
+        if wifi_devs:
+            wifi_chk = Gtk.CheckMenuItem(label="Enable Wi-Fi")
+            wifi_chk.set_active(wifi_on)
+            wifi_chk.set_sensitive(net_on)
+            wifi_chk.connect("toggled", self._on_toggle_wifi)
+            menu.append(wifi_chk)
+
+        menu.append(Gtk.SeparatorMenuItem())
+
+        info_mi = Gtk.MenuItem(label="Connection Information")
+        info_mi.connect("activate", lambda *_: self._show_connection_info())
+        menu.append(info_mi)
+
+        if os.path.exists("/usr/bin/nm-connection-editor"):
+            edit_mi = Gtk.MenuItem(label="Edit Connections…")
+            edit_mi.connect("activate", lambda *_: subprocess.Popen(["/usr/bin/nm-connection-editor"]))
+            menu.append(edit_mi)
+
+        settings_mi = Gtk.MenuItem(label="Network Settings…")
+        settings_mi.connect("activate", lambda *_: subprocess.Popen(["/opt/unity-legacy/bin/unity-control-center", "network"]))
+        menu.append(settings_mi)
+
+        menu.show_all()
+        self.current_menu = menu
+        self.indicator.set_menu(menu)
+        self.building_menu = False
+
+    def _run_nmcli_async(self, args, ok_msg=None, err_prefix="Network error"):
+        def worker():
+            res = subprocess.run(["nmcli"] + args, capture_output=True, text=True)
+            if res.returncode == 0:
+                if ok_msg:
+                    notify("Network", ok_msg)
+            else:
+                err = (res.stderr or res.stdout or "Failed").strip()
+                notify(err_prefix, err[:160], icon="network-error")
+            GLib.idle_add(self.schedule_rebuild)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_toggle_networking(self, item):
+        if self.building_menu:
+            return
+        state = "on" if item.get_active() else "off"
+        self._run_nmcli_async(["networking", state])
+
+    def _on_toggle_wifi(self, item):
+        if self.building_menu:
+            return
+        state = "on" if item.get_active() else "off"
+        self._run_nmcli_async(["radio", "wifi", state])
+
+    def _disconnect_device(self, dev):
+        iface = dev.get_iface()
+        if iface:
+            self._run_nmcli_async(["device", "disconnect", iface], ok_msg=f"Disconnected {iface}")
+
+    def _rescan_wifi(self, dev):
+        try:
+            dev.request_scan_async(None, lambda d, r: self.schedule_rebuild())
+        except Exception:
+            self._run_nmcli_async(["device", "wifi", "rescan"])
+
+    def _toggle_vpn(self, item, uuid, name):
+        if self.building_menu:
+            return
+        if item.get_active():
+            self._run_nmcli_async(["connection", "up", "uuid", uuid], ok_msg=f"Connected to VPN: {name}")
+        else:
+            self._run_nmcli_async(["connection", "down", "uuid", uuid], ok_msg=f"Disconnected VPN: {name}")
+
+    def _connect_wifi(self, dev, ssid, secured):
+        saved = self._saved_wifi_ssids()
+        if ssid in saved:
+            self._run_nmcli_async(["connection", "up", "uuid", saved[ssid]], ok_msg=f"Connected to {ssid}")
+            return
+        if not secured:
+            self._run_nmcli_async(["device", "wifi", "connect", ssid], ok_msg=f"Connected to {ssid}")
+            return
+
+        # Clean GTK3 Wi-Fi password dialog for new secured networks
+        dlg = Gtk.Dialog(title=f"Connect to {ssid}", flags=0)
+        dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, "Connect", Gtk.ResponseType.OK)
+        dlg.set_default_response(Gtk.ResponseType.OK)
+        dlg.set_border_width(12)
+        box = dlg.get_content_area()
+        box.set_spacing(8)
+        lbl = Gtk.Label(label=f"Enter Wi-Fi password for “{ssid}”:", xalign=0)
+        entry = Gtk.Entry()
+        entry.set_visibility(False)
+        entry.set_activates_default(True)
+        entry.set_width_chars(30)
+        show_cb = Gtk.CheckButton(label="Show password")
+        show_cb.connect("toggled", lambda cb: entry.set_visibility(cb.get_active()))
+        box.pack_start(lbl, False, False, 0)
+        box.pack_start(entry, False, False, 0)
+        box.pack_start(show_cb, False, False, 0)
+        dlg.show_all()
+        resp = dlg.run()
+        pw = entry.get_text()
+        dlg.destroy()
+        if resp == Gtk.ResponseType.OK and pw:
+            self._run_nmcli_async(
+                ["device", "wifi", "connect", ssid, "password", pw],
+                ok_msg=f"Connected to {ssid}",
+                err_prefix=f"Could not connect to {ssid}",
+            )
+
+    def _show_connection_info(self):
+        dlg = Gtk.Dialog(title="Connection Information", flags=0)
+        dlg.add_button(Gtk.STOCK_CLOSE, Gtk.ResponseType.CLOSE)
+        dlg.set_default_size(420, 260)
+        dlg.set_border_width(12)
+        box = dlg.get_content_area()
+        box.set_spacing(8)
+
+        lines = []
+        for ac in self.client.get_active_connections():
+            devs = ac.get_devices()
+            if not devs:
+                continue
+            d = devs[0]
+            if d.get_device_type() == NM.DeviceType.LOOPBACK:
+                continue
+            ip4_cfg = d.get_ip4_config()
+            addrs = [f"{a.get_address()}/{a.get_prefix()}" for a in ip4_cfg.get_addresses()] if ip4_cfg else []
+            gw = ip4_cfg.get_gateway() if ip4_cfg else ""
+            dns = list(ip4_cfg.get_nameservers()) if ip4_cfg else []
+            mac = ""
+            try:
+                mac = d.get_hw_address() or ""
+            except Exception:
+                pass
+            lines.append(
+                f"Connection:  {ac.get_id()}\n"
+                f"Interface:   {d.get_iface()} ({d.get_driver() or 'unknown'})\n"
+                f"MAC Address: {mac or 'N/A'}\n"
+                f"IPv4:        {', '.join(addrs) or 'N/A'}\n"
+                f"Gateway:     {gw or 'N/A'}\n"
+                f"DNS:         {', '.join(dns) or 'N/A'}"
+            )
+        text = "\n\n".join(lines) if lines else "No active network connections."
+        lbl = Gtk.Label(label=text, xalign=0, yalign=0)
+        lbl.set_selectable(True)
+        box.pack_start(lbl, True, True, 0)
+        dlg.show_all()
+        dlg.run()
+        dlg.destroy()
+
+
+def main():
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, Gtk.main_quit)
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, Gtk.main_quit)
+    UnityLegacyNetworkIndicator()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

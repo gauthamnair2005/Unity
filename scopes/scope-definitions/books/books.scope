@@ -1,0 +1,14 @@
+[Scope]
+DBusName=com.canonical.Unity.Scope.Legacy.Books
+DBusPath=/com/canonical/unity/scope/legacy/books
+Timeout=-1
+Icon=/usr/share/icons/unity-icon-theme/places/svg/group-books.svg
+Name=Books & eBooks Store
+Description=Search and shop books via Apple Books, Open Library, and Amazon Books.
+Type=books
+SearchHint=Search & shop books (e.g. book:dune)...
+Shortcut=b
+Keywords=book;books;read;ebook;
+
+[Desktop Entry]
+X-Ubuntu-Gettext-Domain=unity-scope-home

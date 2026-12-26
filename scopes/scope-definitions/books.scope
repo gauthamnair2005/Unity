@@ -1,0 +1,28 @@
+[Scope]
+GroupName=com.canonical.Unity.Scope.Home
+UniqueName=/com/canonical/unity/masterscope/books
+Icon=/usr/share/icons/unity-icon-theme/places/svg/group-books.svg
+CategoryIcon=/usr/share/icons/unity-icon-theme/places/svg/group-books.svg
+Name=Books
+Type=books
+IsMaster=true
+Keywords=books;
+
+[Desktop Entry]
+X-Ubuntu-Gettext-Domain=unity-scope-home
+
+[Category top]
+Name=Books Store
+Icon=/usr/share/icons/unity-icon-theme/places/svg/group-purchase.svg
+DedupField=uri
+
+[Category recent]
+Name=Open Library
+Icon=/usr/share/icons/unity-icon-theme/places/svg/group-books.svg
+DedupField=uri
+
+[Filter sources]
+Name=Book Sources
+Type=filter-checkoption
+OptionIDs=store;openlib;
+OptionNames=Books Store;Open Library;

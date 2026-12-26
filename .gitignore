@@ -1,0 +1,40 @@
+# Build & Staging Artifacts
+build/
+builddir/
+stage/
+*.o
+*.lo
+*.la
+*.a
+*.so
+*.so.*
+*.dylib
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Makefile
+!Makefile.am
+!Makefile.in
+config.log
+config.status
+libtool
+autom4te.cache/
+.deps/
+.libs/
+stamp-h*
+
+# Python / Cache / Temp
+__pycache__/
+*.py[cod]
+*.egg-info/
+.cache/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Local secrets / env files (never commit)
+.env
+*.pem
+*.key
+cookies.sqlite*

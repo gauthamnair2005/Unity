@@ -1,0 +1,460 @@
+#!/usr/bin/python3
+"""
+Unity 7 Legacy Persistent Multi-Threaded Scope Daemon
+- Listens on Unix Domain Socket: $XDG_RUNTIME_DIR/unity-legacy-scopes.sock
+- Eliminates per-keystroke python3 process forks (10 scopes x keystrokes -> 0 forks!)
+- Multi-threaded request handling (ThreadingUnixStreamServer)
+- Instant (<0.2ms) specifier short-circuiting so non-matching scopes never hit network
+- Per-scope generation tracking to abort stale mid-typing queries before network I/O
+- In-memory TTL cache + request coalescing + live filter evaluation
+- SIGUSR1 flushes in-memory cache cleanly (preserving music cache when background music plays)
+"""
+
+import gc
+import html
+import importlib.util
+import json
+import os
+import re
+import signal
+import socketserver
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+
+# Guard against early SIGUSR1 from dash-cleaner during startup imports
+signal.signal(signal.SIGUSR1, signal.SIG_IGN)
+
+BACKEND_PATH = "/opt/unity-legacy/libexec/unity-legacy-scope-backend.py"
+SOCK_PATH = os.path.join(
+    os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"),
+    "unity-legacy-scopes.sock",
+)
+
+# Specifier -> owning scope kind (None means local apps/files only -> skip all online scopes)
+SPECIFIER_OWNER = {
+    "apps": None, "app": None, "files": None, "file": None,
+    "wiki": "knowledge", "info": "knowledge", "calc": "knowledge", "know": "knowledge", "ref": "knowledge",
+    "weather": "weather", "forecast": "weather", "temp": "weather",
+    "shop": "amazon", "amazon": "amazon", "buy": "amazon", "price": "amazon",
+    "book": "books", "books": "books", "ebook": "books", "read": "books",
+    "music": "music", "song": "music", "songs": "music", "album": "music", "artist": "music",
+    "track": "music", "play": "music", "ytm": "music", "ytmusic": "music", "youtubemusic": "music",
+    "video": "video", "videos": "video", "movie": "video", "movies": "video", "tv": "video",
+    "film": "video", "watch": "video", "yt": "video", "youtube": "video",
+    "photo": "photos", "photos": "photos", "image": "photos", "images": "photos", "pic": "photos", "pics": "photos",
+    "news": "news", "tech": "news", "headline": "news",
+    "recipe": "recipes", "recipes": "recipes", "cook": "recipes", "food": "recipes", "meal": "recipes",
+    "chat": "chat", "ai": "chat", "ask": "chat", "bot": "chat", "gpt": "chat", "llm": "chat",
+}
+
+SPEC_RE = re.compile(r"^\s*([a-zA-Z]+)\s*:")
+
+
+def load_backend():
+    spec = importlib.util.spec_from_file_location("unity_legacy_backend", BACKEND_PATH)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+BACKEND = load_backend()
+
+MEM_CACHE = {}          # (kind, mode, q_low, style) -> (ts, items)
+MEM_LOCK = threading.Lock()
+GEN_LOCK = threading.Lock()
+SCOPE_GEN = {}          # (kind, mode) -> monotonic int
+INFLIGHT_LOCK = threading.Lock()
+INFLIGHT_EVENTS = {}    # cache_key -> threading.Event
+CACHE_TTL = 600.0
+
+
+def _bg_music_active():
+    try:
+        out = subprocess.run(
+            [
+                "gdbus", "call", "--session",
+                "--dest", "com.canonical.Unity.Lens.Music.PreviewPlayer",
+                "--object-path", "/com/canonical/Unity/Lens/Music/PreviewPlayer",
+                "--method", "com.canonical.Unity.Lens.Music.PreviewPlayer.IsBackgroundPlaying",
+            ],
+            capture_output=True, text=True, timeout=0.6,
+        ).stdout
+        return "(true,)" in out
+    except Exception:
+        return False
+
+
+def flush_mem_cache():
+    keep_music = _bg_music_active()
+    with MEM_LOCK:
+        if keep_music:
+            for k in list(MEM_CACHE.keys()):
+                if k[0] != "music":
+                    MEM_CACHE.pop(k, None)
+        else:
+            MEM_CACHE.clear()
+    gc.collect()
+
+
+TAG_RE = re.compile(r"<[^>]+>")
+WS_RE = re.compile(r"[ \t]{2,}")
+
+
+def _clean_line(s):
+    if not isinstance(s, str) or not s:
+        return ""
+    s = html.unescape(s)
+    s = TAG_RE.sub("", s)
+    s = WS_RE.sub(" ", s)
+    return s.strip()
+
+
+def _infer_source_tag(kind, it):
+    if it.get("source_tag"):
+        return it["source_tag"]
+    uri = (it.get("uri") or "").lower()
+    suri = (it.get("stream_uri") or "").lower()
+    cat = it.get("category", 0)
+    if kind == "music":
+        if "music.youtube.com" in uri:
+            return "ytm_pip"
+        if uri.startswith("file://"):
+            return "local"
+        if suri.startswith("unitymusic://saavn/"):
+            return "full_songs"
+        if "audius.co" in uri or "audius.co" in suri:
+            return "audius"
+        return "store"
+    if kind == "video":
+        if "youtube.com" in uri or "youtu.be" in uri:
+            return "youtube"
+        if uri.startswith("file://"):
+            return "local"
+        if "tvmaze.com" in uri:
+            return "tv"
+        return "movies"
+    if kind == "knowledge":
+        sub_low = (it.get("subtitle") or "").lower()
+        icon_low = (it.get("icon") or "").lower()
+        if uri.startswith("calc://") or "calculat" in sub_low or "calculator" in icon_low:
+            return "calc"
+        if "wikipedia.org" in uri:
+            return "wikipedia"
+        return "facts"
+    if kind == "books":
+        if "apple.com" in uri or cat == 0:
+            return "store"
+        return "openlib"
+    if kind == "news":
+        if cat == 1 or "ycombinator" in uri:
+            return "tech"
+        return "headlines"
+    if kind == "photos":
+        return "local" if uri.startswith("file://") else "wikimedia"
+    if kind == "amazon":
+        return "amazon"
+    return kind
+
+
+ICON_DIR = "/opt/unity-legacy/share/unity/icons"
+KIND_PLACEHOLDER_SVG = {
+    "knowledge": f"{ICON_DIR}/provider-wikipedia.svg",
+    "news": f"{ICON_DIR}/provider-news.svg",
+    "chat": f"{ICON_DIR}/provider-chat.svg",
+    "amazon": f"{ICON_DIR}/provider-amazon.svg",
+    "books": f"{ICON_DIR}/provider-books.svg",
+    "recipes": f"{ICON_DIR}/provider-recipes.svg",
+    "video": f"{ICON_DIR}/provider-video.svg",
+    "music": f"{ICON_DIR}/provider-music.svg",
+    "photos": f"{ICON_DIR}/provider-photos.svg",
+    "weather": f"{ICON_DIR}/provider-weather.svg",
+}
+GENERIC_ICONS = {
+    "", "applications-internet", "applications-other", "internet-news-reader",
+    "dialog-information", "dialog-warning", "accessories-dictionary",
+    "video-x-generic", "multimedia-player", "audio-x-generic", "image-x-generic",
+    "/opt/unity-legacy/share/unity/icons/bag.svg",
+    "/usr/share/icons/unity-icon-theme/places/svg/service-wikipedia.svg",
+    "/usr/share/icons/unity-icon-theme/places/svg/service-amazon.svg",
+    "/usr/share/unity/icons/lens-nav-gwibber.svg",
+}
+OPAQUE_DOMAINS = {"news.google.com", "duckduckgo.com", "wttr.in", "themealdb.com", "www.themealdb.com"}
+DOMAIN_LOCAL_SVG = {
+    "news.ycombinator.com": f"{ICON_DIR}/provider-hackernews.svg",
+    "en.wikipedia.org": f"{ICON_DIR}/provider-wikipedia.svg",
+    "wikipedia.org": f"{ICON_DIR}/provider-wikipedia.svg",
+    "amazon.com": f"{ICON_DIR}/provider-amazon.svg",
+}
+
+
+def _resolve_icon(kind, it):
+    """Resolve missing/generic thumbnails to crisp 128px provider icons or custom SVG placeholders."""
+    icon = (it.get("icon") or "").strip()
+    # Keep real image thumbnails (http(s) URLs, local media paths, or weather condition icons)
+    if icon.startswith(("http://", "https://")):
+        return icon
+    if kind == "weather" and icon.startswith("weather-"):
+        return icon
+    if kind == "knowledge" and icon == "accessories-calculator":
+        return icon
+    if icon.startswith("/") and icon not in GENERIC_ICONS and os.path.exists(icon):
+        return icon
+
+    # Determine provider domain (prefer explicit provider_domain from RSS/source)
+    dom = (it.get("provider_domain") or "").strip().lower()
+    if not dom:
+        uri = (it.get("uri") or "").strip()
+        if uri.startswith(("http://", "https://")):
+            dom = urllib.parse.urlparse(uri).netloc.lower()
+    if dom.startswith("www."):
+        dom = dom[4:]
+
+    # Use ultra-crisp vector badge for known domains with low-res favicons or brand marks
+    if dom in DOMAIN_LOCAL_SVG and os.path.exists(DOMAIN_LOCAL_SVG[dom]):
+        return DOMAIN_LOCAL_SVG[dom]
+
+    # Resolve crisp 128x128 publisher/provider logo for internet resources
+    if dom and "." in dom and dom not in OPAQUE_DOMAINS and kind not in ("chat", "weather", "recipes"):
+        return (
+            "https://t2.gstatic.com/faviconV2?client=SOCIAL&type=FAVICON"
+            f"&fallback_opts=TYPE,SIZE,URL&url=https://{urllib.parse.quote(dom, safe='')}&size=128"
+        )
+
+    # Crisp category placeholder SVG
+    ph = KIND_PLACEHOLDER_SVG.get(kind, "")
+    if ph and os.path.exists(ph):
+        return ph
+    return icon or "applications-internet"
+
+
+def sanitize_items(kind, items):
+    out = []
+    for raw_it in (items or []):
+        it = dict(raw_it)
+        it["title"] = _clean_line(it.get("title", ""))
+        it["subtitle"] = _clean_line(it.get("subtitle", ""))
+        if isinstance(it.get("summary"), str):
+            it["summary"] = html.unescape(TAG_RE.sub("", it["summary"])).strip()
+        resolved_icon = _resolve_icon(kind, it)
+        it["icon"] = resolved_icon
+        if not (it.get("image") or "").strip() and (
+            resolved_icon.startswith(("http://", "https://"))
+            or (resolved_icon.startswith("/") and os.path.exists(resolved_icon))
+        ):
+            it["image"] = resolved_icon
+        it["source_tag"] = _infer_source_tag(kind, it)
+        if it["title"] and it.get("uri"):
+            out.append(it)
+    return out
+
+
+def apply_filters(kind, items, active_filters):
+    if not active_filters or not items:
+        return items
+    fset = set(active_filters)
+    # Chat style is applied upstream, not as a tag filter
+    if kind == "chat":
+        return items
+    # If all or none of a scope's known tags are selected, return all
+    filtered = [it for it in items if not it.get("source_tag") or it.get("source_tag") in fset]
+    return filtered
+
+
+def run_scope_query(kind, query, mode, active_filters):
+    raw = (query or "").strip()
+
+    # 1. Instant specifier short-circuit (<0.2ms): if query targets another scope, return [] immediately
+    m = SPEC_RE.match(raw)
+    if m:
+        pref = m.group(1).lower()
+        if pref in SPECIFIER_OWNER:
+            owner = SPECIFIER_OWNER[pref]
+            if owner != kind:
+                return []
+
+    # 2. Extract chat style if any
+    style = "concise"
+    if kind == "chat" and active_filters:
+        for s in ("detailed", "code", "concise"):
+            if s in active_filters:
+                style = s
+                break
+
+    # 3. Check fast in-memory cache BEFORE any debounce
+    ck = (kind, mode, raw.lower(), style)
+    now = time.monotonic()
+    with MEM_LOCK:
+        hit = MEM_CACHE.get(ck)
+        if hit and (now - hit[0]) < CACHE_TTL:
+            return apply_filters(kind, hit[1], active_filters)
+
+    # 4. Per-scope generation debounce so rapid typing cancels stale queries before network I/O
+    gen_key = (kind, mode)
+    with GEN_LOCK:
+        my_gen = SCOPE_GEN.get(gen_key, 0) + 1
+        SCOPE_GEN[gen_key] = my_gen
+
+    # Empty queries or short queries don't need settle delay
+    if len(raw) >= 2:
+        settle = 0.18 if kind == "chat" else 0.12
+        time.sleep(settle)
+        with GEN_LOCK:
+            if SCOPE_GEN.get(gen_key) != my_gen:
+                return []
+
+    # 5. Request coalescing: if identical cache key is already in-flight, wait for it
+    wait_ev = None
+    with INFLIGHT_LOCK:
+        if ck in INFLIGHT_EVENTS:
+            wait_ev = INFLIGHT_EVENTS[ck]
+        else:
+            my_ev = threading.Event()
+            INFLIGHT_EVENTS[ck] = my_ev
+
+    if wait_ev is not None:
+        wait_ev.wait(timeout=12.0)
+        with MEM_LOCK:
+            hit = MEM_CACHE.get(ck)
+            if hit:
+                return apply_filters(kind, hit[1], active_filters)
+        return []
+
+    try:
+        items = []
+        if kind == "knowledge":
+            items = BACKEND.run_knowledge(raw, mode=mode)
+        elif kind == "weather":
+            items = BACKEND.run_weather(raw, mode=mode)
+        elif kind == "amazon":
+            items = BACKEND.run_amazon(raw, mode=mode)
+        elif kind == "books":
+            items = BACKEND.run_books(raw, mode=mode)
+        elif kind == "music":
+            items = BACKEND.run_music(raw, mode=mode)
+        elif kind == "video":
+            items = BACKEND.run_video(raw, mode=mode)
+        elif kind == "photos":
+            items = BACKEND.run_photos(raw, mode=mode)
+        elif kind == "news":
+            items = BACKEND.run_news(raw, mode=mode)
+        elif kind == "recipes":
+            items = BACKEND.run_recipes(raw, mode=mode)
+        elif kind == "chat":
+            items = BACKEND.run_chat(raw, mode=mode, style=style)
+
+        items = sanitize_items(kind, items)
+        is_fallback_only = (
+            len(items) == 1
+            and (items[0].get("uri") or "").startswith((
+                "https://www.youtube.com/results?",
+                "https://music.youtube.com/search?",
+            ))
+        )
+        if items and not is_fallback_only:
+            with MEM_LOCK:
+                if len(MEM_CACHE) > 256:
+                    # Evict oldest half
+                    oldest = sorted(MEM_CACHE.items(), key=lambda kv: kv[1][0])[:128]
+                    for ok, _ in oldest:
+                        MEM_CACHE.pop(ok, None)
+                MEM_CACHE[ck] = (time.monotonic(), items)
+
+        return apply_filters(kind, items, active_filters)
+    except Exception:
+        return []
+    finally:
+        with INFLIGHT_LOCK:
+            ev = INFLIGHT_EVENTS.pop(ck, None)
+            if ev:
+                ev.set()
+
+
+def run_detail_query(kind, uri, title=""):
+    # Strict zero-retention detail fetch: loaded ONLY on click and NEVER cached
+    # after returning to the Preview, so closing the content immediately frees all data.
+    if not uri:
+        return {}
+    try:
+        return BACKEND.fetch_detail(kind, uri, title=title) or {}
+    except Exception:
+        return {}
+
+
+class ScopeRequestHandler(socketserver.StreamRequestHandler):
+    def handle(self):
+        try:
+            line = self.rfile.readline(65536)
+            if not line:
+                return
+            req = json.loads(line.decode("utf-8", errors="replace"))
+            if req.get("cmd") == "detail":
+                detail = run_detail_query(
+                    req.get("kind", ""),
+                    req.get("uri", ""),
+                    req.get("title", ""),
+                )
+                resp = json.dumps(detail, ensure_ascii=False).encode("utf-8") + b"\n"
+                self.wfile.write(resp)
+                self.wfile.flush()
+                return
+            kind = req.get("kind", "")
+            query = req.get("query", "")
+            mode = req.get("mode", "local")
+            filters = req.get("filters") or []
+            items = run_scope_query(kind, query, mode, filters)
+            resp = json.dumps(items, ensure_ascii=False).encode("utf-8") + b"\n"
+            self.wfile.write(resp)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            # Client cancelled mid-search via GLib.Cancellable — normal & expected
+            pass
+        except Exception:
+            try:
+                self.wfile.write(b"[]\n")
+                self.wfile.flush()
+            except Exception:
+                pass
+
+
+class ThreadedUnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 64
+
+
+def main():
+    if os.path.exists(SOCK_PATH):
+        try:
+            os.unlink(SOCK_PATH)
+        except OSError:
+            pass
+
+    server = ThreadedUnixServer(SOCK_PATH, ScopeRequestHandler)
+    os.chmod(SOCK_PATH, 0o600)
+
+    def handle_stop(_signum, _frame):
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    def handle_flush(_signum, _frame):
+        threading.Thread(target=flush_mem_cache, daemon=True).start()
+
+    signal.signal(signal.SIGINT, handle_stop)
+    signal.signal(signal.SIGTERM, handle_stop)
+    signal.signal(signal.SIGUSR1, handle_flush)
+
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+        if os.path.exists(SOCK_PATH):
+            try:
+                os.unlink(SOCK_PATH)
+            except OSError:
+                pass
+
+
+if __name__ == "__main__":
+    main()

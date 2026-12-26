@@ -1,0 +1,14 @@
+[Scope]
+DBusName=com.canonical.Unity.Scope.Legacy.Photos
+DBusPath=/com/canonical/unity/scope/legacy/photos
+Timeout=-1
+Icon=/opt/unity-legacy/share/unity/icons/lens-nav-photo.svg
+Name=Photos & Wikimedia Commons
+Description=Search free high-resolution photos on Wikimedia Commons plus local ~/Pictures.
+Type=photos
+SearchHint=Search photos (e.g. photo:aurora)...
+Shortcut=c
+Keywords=photo;photos;image;images;pic;pics;
+
+[Desktop Entry]
+X-Ubuntu-Gettext-Domain=unity-scope-home

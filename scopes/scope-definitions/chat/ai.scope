@@ -1,0 +1,14 @@
+[Scope]
+DBusName=com.canonical.Unity.Scope.Legacy.Chat
+DBusPath=/com/canonical/unity/scope/legacy/chat
+Timeout=-1
+Icon=/usr/share/unity/icons/lens-nav-gwibber.svg
+Name=AI Chat (Keyless Free LLM)
+Description=Free account-free no-context AI chat powered by Kilo Free Gateway & Pollinations.
+Type=chat
+SearchHint=Ask AI anything...
+Shortcut=c
+Keywords=chat;ai;ask;bot;llm;gpt;
+
+[Desktop Entry]
+X-Ubuntu-Gettext-Domain=unity-scope-home

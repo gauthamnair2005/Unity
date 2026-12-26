@@ -1,0 +1,36 @@
+[Scope]
+GroupName=com.canonical.Unity.Scope.Home
+UniqueName=/com/canonical/unity/masterscope/news
+Icon=/usr/share/icons/unity-icon-theme/places/svg/group-news.svg
+CategoryIcon=/usr/share/icons/unity-icon-theme/places/svg/group-news.svg
+Name=News
+Type=news
+IsMaster=true
+Keywords=news;
+
+[Desktop Entry]
+X-Ubuntu-Gettext-Domain=unity-scope-home
+
+[Category top]
+Name=Top Headlines
+Icon=/usr/share/icons/unity-icon-theme/places/svg/service-googlenews.svg
+DedupField=uri
+ContentType=social
+
+[Category recent]
+Name=Tech & Hacker News
+Icon=/usr/share/icons/unity-icon-theme/places/svg/group-news.svg
+DedupField=uri
+ContentType=social
+
+[Category local]
+Name=Local
+Icon=/usr/share/icons/unity-icon-theme/places/svg/group-news.svg
+DedupField=uri
+ContentType=social
+
+[Filter sources]
+Name=News Sources
+Type=filter-checkoption
+OptionIDs=headlines;tech;
+OptionNames=Top Headlines;Tech & Hacker News;

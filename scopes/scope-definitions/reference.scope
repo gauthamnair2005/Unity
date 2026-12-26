@@ -1,0 +1,42 @@
+[Scope]
+GroupName=com.canonical.Unity.Scope.Home
+UniqueName=/com/canonical/unity/masterscope/reference
+Icon=/usr/share/icons/unity-icon-theme/places/svg/service-wikipedia.svg
+CategoryIcon=/usr/share/icons/unity-icon-theme/places/svg/group-reference.svg
+Name=Reference
+Type=reference
+IsMaster=true
+Keywords=reference;
+
+[Desktop Entry]
+X-Ubuntu-Gettext-Domain=unity-scope-home
+
+[Category encyclopedia]
+Name=Encyclopedia
+Icon=/usr/share/icons/unity-icon-theme/places/svg/service-wikipedia.svg
+DedupField=uri
+ContentType=social
+
+[Category vocabulary]
+Name=Vocabulary
+Icon=/usr/share/icons/unity-icon-theme/places/svg/service-wikipedia.svg
+DedupField=uri
+ContentType=social
+
+[Category scholar]
+Name=Scholar
+Icon=/usr/share/icons/unity-icon-theme/places/svg/service-wikipedia.svg
+DedupField=uri
+ContentType=social
+
+[Category sources]
+Name=Quick Facts & Calculator
+Icon=/usr/share/icons/unity-icon-theme/places/svg/service-calculator.svg
+DedupField=uri
+ContentType=social
+
+[Filter sources]
+Name=Sources
+Type=filter-checkoption
+OptionIDs=wikipedia;facts;calc;
+OptionNames=Wikipedia;Quick Facts;Calculator;

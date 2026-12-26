@@ -1,0 +1,13 @@
+[Unit]
+Description=Unity 7 Legacy Wallpaper Chameleon Color Sync
+PartOf=graphical-session.target
+After=unity-legacy-shell.service
+
+[Service]
+Type=simple
+ExecStart=/opt/unity-legacy/libexec/unity-legacy-bghash-sync
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=unity-legacy-session.target

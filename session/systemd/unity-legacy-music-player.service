@@ -1,0 +1,13 @@
+[Unit]
+Description=Unity 7 Legacy In-Dash Full-Song Music Player (GStreamer + MPRIS2)
+PartOf=graphical-session.target
+After=unity-legacy-shell.service
+
+[Service]
+Type=simple
+ExecStart=/opt/unity-legacy/libexec/unity-legacy-music-player
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=unity-legacy-session.target

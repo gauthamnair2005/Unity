@@ -1,0 +1,14 @@
+[Scope]
+DBusName=com.canonical.Unity.Scope.Legacy.Music
+DBusPath=/com/canonical/unity/scope/legacy/music
+Timeout=-1
+Icon=/opt/unity-legacy/share/unity/icons/lens-nav-music.svg
+Name=Music Store & Library
+Description=Search and shop tracks & albums (Apple Music / iTunes, Amazon Vinyl/CD, YouTube Music) plus local ~/Music.
+Type=music
+SearchHint=Search & shop music (e.g. music:daft punk)...
+Shortcut=m
+Keywords=music;song;songs;album;artist;track;
+
+[Desktop Entry]
+X-Ubuntu-Gettext-Domain=unity-scope-home

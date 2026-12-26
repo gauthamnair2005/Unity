@@ -1,0 +1,17 @@
+[Desktop Entry]
+Name=Appearance
+Name[bn_IN]=চেহারা
+Name[fr]=Apparence
+Comment=Change the background and the theme
+Comment[fr]=Modifier l'arrière-plan et le thème
+Exec=unity-control-center appearance
+Icon=preferences-desktop-wallpaper
+Terminal=false
+Type=Application
+StartupNotify=true
+Categories=GNOME;GTK;Settings;DesktopSettings;X-Unity-Settings-Panel;X-GNOME-PersonalSettings
+OnlyShowIn=Unity7;
+X-Unity-Settings-Panel=appearance
+# Translators: those are keywords for the appearance control-center panel
+Keywords=Wallpaper;Background;Screen;Desktop;Theme;Appearance;Launcher;Unity;Menus;
+Keywords[fr]=Papier-peint;Arrière-plan;Fond d'écran;Écran;Bureau;Thème;Apparence;Lanceur;Unity;Menus;

@@ -1,0 +1,14 @@
+[Scope]
+DBusName=com.canonical.Unity.Scope.Legacy.Knowledge
+DBusPath=/com/canonical/unity/scope/legacy/knowledge
+Timeout=-1
+Icon=/usr/share/icons/unity-icon-theme/places/svg/service-wikipedia.svg
+Name=Knowledge & Wikipedia
+Description=Free account-free knowledge cards from Wikipedia, Wikidata, and DuckDuckGo.
+Type=reference
+SearchHint=Search people, places, facts, Wikipedia...
+Shortcut=k
+Keywords=wiki;wikipedia;info;reference;knowledge;who;what;
+
+[Desktop Entry]
+X-Ubuntu-Gettext-Domain=unity-scope-home
