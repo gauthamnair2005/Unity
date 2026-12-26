@@ -68,33 +68,15 @@ if id "$TARGET_USER" >/dev/null 2>&1; then
   chown -R "$TARGET_USER:$TARGET_USER" "$PREFIX"
 fi
 
-# LightDM X11 + Native Wayland session entries (distinct from Host 'unity.desktop' and Bleeding Edge 'unity-legacy.desktop')
+# LightDM X11 + Native Rust Wayland session entries (distinct from Host 'unity.desktop' and Bleeding Edge 'unity-legacy.desktop')
 install -d /usr/share/xsessions /usr/share/wayland-sessions
 install -m 644 "$ROOT/session/unity-7.8.desktop" /usr/share/xsessions/unity-7.8.desktop
-install -m 644 "$ROOT/wayland/unity-7.8.1-wayland.desktop" /usr/share/wayland-sessions/unity-7.8.1-wayland.desktop
+rm -f /usr/share/wayland-sessions/unity-7.8.1-wayland.desktop
+install -m 644 "$ROOT/wayland/unity-7.8-wayland.desktop" /usr/share/wayland-sessions/unity-7.8-wayland.desktop
 install -m 755 "$ROOT/wayland/unity-7.8-wayland-session" "$PREFIX/bin/unity-7.8-wayland-session"
-install -m 755 "$ROOT/wayland/unity-wl-shell" "$PREFIX/libexec/unity-wl-shell"
-install -m 755 "$ROOT/wayland/unity-78-wl-apply-config" "$PREFIX/libexec/unity-78-wl-apply-config"
 install -m 755 "$ROOT/apps/unity-gestures/unity-78-gestures" "$PREFIX/libexec/unity-78-gestures"
-install -d "$PREFIX/share/themes/Unity-7.8-Ambiance/openbox-3"
-install -m 644 "$ROOT/wayland/theme/openbox-3/themerc" "$PREFIX/share/themes/Unity-7.8-Ambiance/openbox-3/themerc"
-# Bundle real Ambiance Metacity PNG titlebar buttons for pixel-exact Unity 7.5 Wayland window borders
-if [ -d /usr/share/themes/Ambiance/metacity-1 ]; then
-  AMB=/usr/share/themes/Ambiance/metacity-1
-  TDIR="$PREFIX/share/themes/Unity-7.8-Ambiance/openbox-3"
-  install -m 644 "$AMB/close_focused_normal.png" "$TDIR/close-active.png"
-  install -m 644 "$AMB/close_focused_prelight.png" "$TDIR/close_hover-active.png"
-  install -m 644 "$AMB/close_unfocused.png" "$TDIR/close-inactive.png"
-  install -m 644 "$AMB/close_unfocused_prelight.png" "$TDIR/close_hover-inactive.png"
-  install -m 644 "$AMB/minimize_focused_normal.png" "$TDIR/iconify-active.png"
-  install -m 644 "$AMB/minimize_focused_prelight.png" "$TDIR/iconify_hover-active.png"
-  install -m 644 "$AMB/minimize_unfocused.png" "$TDIR/iconify-inactive.png"
-  install -m 644 "$AMB/maximize_focused_normal.png" "$TDIR/max-active.png"
-  install -m 644 "$AMB/maximize_focused_prelight.png" "$TDIR/max_hover-active.png"
-  install -m 644 "$AMB/maximize_unfocused.png" "$TDIR/max-inactive.png"
-  install -m 644 "$AMB/unmaximize_focused_normal.png" "$TDIR/max_toggled-active.png"
-  install -m 644 "$AMB/unmaximize_focused_prelight.png" "$TDIR/max_toggled_hover-active.png"
-  install -m 644 "$AMB/unmaximize_unfocused.png" "$TDIR/max_toggled-inactive.png"
+if [ -x "$ROOT/wayland-rs/target/release/unity-compositor" ]; then
+  install -m 755 "$ROOT/wayland-rs/target/release/unity-compositor" "$PREFIX/bin/unity-compositor"
 fi
 
 # Dedicated unity-78-* systemd user units

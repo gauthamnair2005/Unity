@@ -1,0 +1,1442 @@
+//! Core Smithay 0.7.1 Wayland Compositor State for Unity 7.8.1 (Wayland)
+//! Handles all Wayland protocols (wl_compositor, wl_shm, wl_seat, wl_output, xdg_shell,
+//! xdg_decoration SSD, wl_data_device), 4 Virtual Desktops, Ambiance SSD window frames,
+//! native 3/4-finger libinput swipe/pinch gestures, live Dash scopes search, HUD, and Expo.
+
+use crate::assets::{
+    query_scope_daemon, running_comm_set, search_local_files, set_backlight_pct, set_volume_pct,
+    spawn_detached, DashSection, ScopeItem, TileKind, UnityAssets,
+};
+use crate::ui::{
+    render_shell_overlay, render_wallpaper_buffer, render_window_frame, IndicatorMenu, UiHitAction,
+    UiShellState, BORDER_W, LAUNCHER_W, PANEL_H, TITLEBAR_H,
+};
+use cairo::{Context, Format, ImageSurface};
+use smithay::backend::allocator::Fourcc;
+use smithay::backend::input::{
+    AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, GestureBeginEvent,
+    GestureEndEvent, GesturePinchUpdateEvent, GestureSwipeUpdateEvent, InputBackend, InputEvent,
+    KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
+};
+use smithay::backend::renderer::element::memory::{
+    MemoryRenderBuffer, MemoryRenderBufferRenderElement,
+};
+use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
+use smithay::backend::renderer::element::{AsRenderElements, Kind};
+use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::delegate_compositor;
+use smithay::delegate_data_device;
+use smithay::delegate_output;
+use smithay::delegate_seat;
+use smithay::delegate_shm;
+use smithay::delegate_xdg_decoration;
+use smithay::delegate_xdg_shell;
+use smithay::desktop::{PopupManager, Space, Window, WindowSurfaceType};
+use smithay::input::keyboard::{FilterResult, Keysym, XkbConfig};
+use smithay::input::pointer::{AxisFrame, ButtonEvent, MotionEvent};
+use smithay::input::{Seat, SeatHandler, SeatState};
+use smithay::output::Output;
+use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecoMode;
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
+use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason};
+use smithay::reexports::wayland_server::protocol::wl_buffer;
+use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::reexports::wayland_server::{Display, DisplayHandle, Resource};
+use smithay::render_elements;
+use smithay::utils::{Logical, Point, Serial, Size, Transform, SERIAL_COUNTER};
+use smithay::wayland::buffer::BufferHandler;
+use smithay::wayland::compositor::{
+    with_states, CompositorClientState, CompositorHandler, CompositorState,
+};
+use smithay::wayland::output::{OutputHandler, OutputManagerState};
+use smithay::wayland::selection::data_device::{
+    ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
+};
+use smithay::wayland::selection::SelectionHandler;
+use smithay::wayland::shell::xdg::decoration::{XdgDecorationHandler, XdgDecorationState};
+use smithay::wayland::shell::xdg::{
+    PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
+    XdgToplevelSurfaceData,
+};
+use smithay::wayland::shm::{ShmHandler, ShmState};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+render_elements! {
+    pub UnityRenderElement<=GlesRenderer>;
+    Surface=WaylandSurfaceRenderElement<GlesRenderer>,
+    Memory=MemoryRenderBufferRenderElement<GlesRenderer>,
+}
+
+#[derive(Default)]
+pub struct UnityClientState {
+    pub compositor_state: CompositorClientState,
+}
+
+impl ClientData for UnityClientState {
+    fn initialized(&self, _client_id: ClientId) {}
+    fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+}
+
+pub struct WindowMeta {
+    pub desktop: usize,
+    pub maximized: bool,
+    pub minimized: bool,
+    pub saved_loc: Point<i32, Logical>,
+    pub saved_size: Size<i32, Logical>,
+    pub frame_buf: Option<MemoryRenderBuffer>,
+    pub frame_key: (i32, i32, String, bool),
+}
+
+pub struct ActiveDrag {
+    pub window: Window,
+    pub start_pointer: Point<f64, Logical>,
+    pub start_win_loc: Point<i32, Logical>,
+}
+
+#[allow(dead_code)]
+pub struct UnityState {
+    pub display_handle: DisplayHandle,
+    pub running: bool,
+    pub start_time: Instant,
+    pub screen_size: Size<i32, Logical>,
+
+    // Smithay protocol states
+    pub compositor_state: CompositorState,
+    pub xdg_shell_state: XdgShellState,
+    pub xdg_decoration_state: XdgDecorationState,
+    pub shm_state: ShmState,
+    pub output_manager_state: OutputManagerState,
+    pub seat_state: SeatState<Self>,
+    pub data_device_state: DataDeviceState,
+    pub popups: PopupManager,
+
+    pub space: Space<Window>,
+    pub seat: Seat<Self>,
+    pub output: Option<Output>,
+    pub window_meta: HashMap<u32, WindowMeta>,
+    pub active_drag: Option<ActiveDrag>,
+    pub pointer_pos: Point<f64, Logical>,
+    pub show_desktop: bool,
+
+    // Native 3/4-finger libinput gesture accumulator
+    pub swipe_fingers: u32,
+    pub swipe_dx: f64,
+    pub swipe_dy: f64,
+    pub pinch_scale: f64,
+
+    // Unity 7.8 assets & UI shell chrome
+    pub assets: UnityAssets,
+    pub ui: UiShellState,
+    pub wallpaper_buf: Option<MemoryRenderBuffer>,
+    pub overlay_buf: Option<MemoryRenderBuffer>,
+    pub cursor_buf: MemoryRenderBuffer,
+    pub overlay_dirty: bool,
+    pub wallpaper_dirty: bool,
+    pub last_status_tick: Instant,
+    pub pending_dash_results: Arc<Mutex<Option<(u64, Vec<DashSection>)>>>,
+    pub pending_dash_preview: Arc<Mutex<Option<(String, ScopeItem, String)>>>,
+    pub dash_search_seq: u64,
+    pub socket_name: String,
+}
+
+fn build_cursor_buffer() -> MemoryRenderBuffer {
+    let (w, h) = (24, 24);
+    let mut surf = ImageSurface::create(Format::ARgb32, w, h).expect("cursor surface");
+    {
+        let cr = Context::new(&surf).expect("cursor ctx");
+        cr.set_operator(cairo::Operator::Source);
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.0);
+        let _ = cr.paint();
+        cr.set_operator(cairo::Operator::Over);
+        // Classic crisp DMZ-White arrow cursor with black outline
+        cr.move_to(2.0, 2.0);
+        cr.line_to(2.0, 19.0);
+        cr.line_to(6.5, 14.8);
+        cr.line_to(9.8, 21.2);
+        cr.line_to(12.2, 20.0);
+        cr.line_to(8.9, 13.6);
+        cr.line_to(14.8, 13.6);
+        cr.close_path();
+        cr.set_source_rgb(1.0, 1.0, 1.0);
+        let _ = cr.fill_preserve();
+        cr.set_source_rgb(0.08, 0.08, 0.08);
+        cr.set_line_width(1.3);
+        let _ = cr.stroke();
+    }
+    surf.flush();
+    let data = surf.data().expect("cursor data").to_vec();
+    MemoryRenderBuffer::from_slice(&data, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None)
+}
+
+impl UnityState {
+    pub fn new(display: &mut Display<Self>, screen_w: i32, screen_h: i32) -> anyhow::Result<Self> {
+        let dh = display.handle();
+        let compositor_state = CompositorState::new::<Self>(&dh);
+        let xdg_shell_state = XdgShellState::new::<Self>(&dh);
+        let xdg_decoration_state = XdgDecorationState::new::<Self>(&dh);
+        let shm_state = ShmState::new::<Self>(&dh, vec![]);
+        let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
+        let data_device_state = DataDeviceState::new::<Self>(&dh);
+        let mut seat_state = SeatState::new();
+        let mut seat = seat_state.new_wl_seat(&dh, "seat0");
+        let _ = seat.add_keyboard(XkbConfig::default(), 250, 30);
+        seat.add_pointer();
+
+        let assets = UnityAssets::load();
+        let mut ui = UiShellState::default();
+        ui.running_bins = running_comm_set();
+
+        let mut state = Self {
+            display_handle: dh,
+            running: true,
+            start_time: Instant::now(),
+            screen_size: (screen_w, screen_h).into(),
+            compositor_state,
+            xdg_shell_state,
+            xdg_decoration_state,
+            shm_state,
+            output_manager_state,
+            seat_state,
+            data_device_state,
+            popups: PopupManager::default(),
+            space: Space::default(),
+            seat,
+            output: None,
+            window_meta: HashMap::new(),
+            active_drag: None,
+            pointer_pos: Point::from(((screen_w / 2) as f64, (screen_h / 2) as f64)),
+            show_desktop: false,
+            swipe_fingers: 0,
+            swipe_dx: 0.0,
+            swipe_dy: 0.0,
+            pinch_scale: 1.0,
+            assets,
+            ui,
+            wallpaper_buf: None,
+            overlay_buf: None,
+            cursor_buf: build_cursor_buffer(),
+            overlay_dirty: true,
+            wallpaper_dirty: true,
+            last_status_tick: Instant::now(),
+            pending_dash_results: Arc::new(Mutex::new(None)),
+            pending_dash_preview: Arc::new(Mutex::new(None)),
+            dash_search_seq: 0,
+            socket_name: String::new(),
+        };
+        state.refresh_hud_items();
+        Ok(state)
+    }
+
+    pub fn window_id(w: &Window) -> u32 {
+        w.toplevel().map(|t| t.wl_surface().id().protocol_id()).unwrap_or(0)
+    }
+
+    pub fn window_title(w: &Window) -> String {
+        w.toplevel()
+            .and_then(|t| {
+                with_states(t.wl_surface(), |states| {
+                    states
+                        .data_map
+                        .get::<XdgToplevelSurfaceData>()
+                        .and_then(|d| d.lock().ok().and_then(|g| g.title.clone()))
+                })
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Application".to_string())
+    }
+
+    pub fn tick_periodic(&mut self) {
+        // Consume async Dash search & hydration results
+        if let Ok(mut guard) = self.pending_dash_results.lock() {
+            if let Some((seq, secs)) = guard.take() {
+                if seq == self.dash_search_seq && self.ui.dash_open {
+                    self.ui.dash_sections = secs;
+                    self.overlay_dirty = true;
+                }
+            }
+        }
+        if let Ok(mut guard) = self.pending_dash_preview.lock() {
+            if let Some(prev) = guard.take() {
+                if self.ui.dash_open {
+                    self.ui.dash_preview = Some(prev);
+                    self.overlay_dirty = true;
+                }
+            }
+        }
+
+        if self.last_status_tick.elapsed() >= Duration::from_secs(2) {
+            self.last_status_tick = Instant::now();
+            self.ui.running_bins = running_comm_set();
+            if self.assets.reload_wallpaper_if_changed() {
+                self.wallpaper_dirty = true;
+            }
+            self.overlay_dirty = true;
+        }
+    }
+
+    pub fn ensure_buffers(&mut self) {
+        let (w, h) = (self.screen_size.w.max(320), self.screen_size.h.max(240));
+        if self.wallpaper_dirty || self.wallpaper_buf.is_none() {
+            if let Ok(bytes) = render_wallpaper_buffer(&self.assets, w, h) {
+                self.wallpaper_buf = Some(MemoryRenderBuffer::from_slice(
+                    &bytes,
+                    Fourcc::Argb8888,
+                    (w, h),
+                    1,
+                    Transform::Normal,
+                    None,
+                ));
+                self.wallpaper_dirty = false;
+            }
+        }
+        if self.overlay_dirty || self.overlay_buf.is_none() {
+            if let Ok(bytes) = render_shell_overlay(&mut self.assets, &mut self.ui, w, h) {
+                self.overlay_buf = Some(MemoryRenderBuffer::from_slice(
+                    &bytes,
+                    Fourcc::Argb8888,
+                    (w, h),
+                    1,
+                    Transform::Normal,
+                    None,
+                ));
+                self.overlay_dirty = false;
+            }
+        }
+    }
+
+    /// Builds the full layered Unity 7.8.1 frame for Smithay's GLES2 renderer (top-to-bottom).
+    pub fn build_render_elements(&mut self, renderer: &mut GlesRenderer) -> Vec<UnityRenderElement> {
+        self.ensure_buffers();
+        let mut elems: Vec<UnityRenderElement> = Vec::new();
+
+        // 1. Topmost: Software cursor
+        if let Ok(cur) = MemoryRenderBufferRenderElement::from_buffer(
+            renderer,
+            (self.pointer_pos.x as f64, self.pointer_pos.y as f64),
+            &self.cursor_buf,
+            None,
+            None,
+            None,
+            Kind::Cursor,
+        ) {
+            elems.push(UnityRenderElement::Memory(cur));
+        }
+
+        // 2. Unity 7.8 Shell Overlay (Top Panel, Left Launcher, Dropdowns, Dash, HUD, Expo)
+        if let Some(ref ov) = self.overlay_buf {
+            if let Ok(el) = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                (0.0, 0.0),
+                ov,
+                None,
+                None,
+                None,
+                Kind::Unspecified,
+            ) {
+                elems.push(UnityRenderElement::Memory(el));
+            }
+        }
+
+        // 3. Active Desktop's Wayland Windows + Exact 28px Ambiance SSD Frames
+        if !self.show_desktop && !self.ui.expo_open {
+            let focused_surf = self.seat.get_keyboard().and_then(|k| k.current_focus());
+            let windows: Vec<Window> = self.space.elements().rev().cloned().collect();
+            for win in windows {
+                let wid = Self::window_id(&win);
+                let desktop = self.window_meta.get(&wid).map(|m| m.desktop).unwrap_or(0);
+                let minimized = self.window_meta.get(&wid).map(|m| m.minimized).unwrap_or(false);
+                if desktop != self.ui.current_desktop || minimized {
+                    continue;
+                }
+                let loc = self.space.element_location(&win).unwrap_or((LAUNCHER_W + 60, PANEL_H + 50).into());
+                let geo = win.geometry();
+                let cw = geo.size.w.max(200);
+                let ch = geo.size.h.max(120);
+                let title = Self::window_title(&win);
+                let is_focused = focused_surf
+                    .as_ref()
+                    .and_then(|fs| win.toplevel().map(|t| t.wl_surface() == fs))
+                    .unwrap_or(false);
+
+                // Client Wayland surface elements
+                let surf_elems: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
+                    win.render_elements(renderer, loc.to_physical(1), 1.0.into(), 1.0);
+                for se in surf_elems {
+                    elems.push(UnityRenderElement::Surface(se));
+                }
+
+                // Ambiance SSD frame directly behind/around client content
+                let meta = self.window_meta.entry(wid).or_insert(WindowMeta {
+                    desktop: self.ui.current_desktop,
+                    maximized: false,
+                    minimized: false,
+                    saved_loc: loc,
+                    saved_size: (cw, ch).into(),
+                    frame_buf: None,
+                    frame_key: (0, 0, String::new(), false),
+                });
+                let key = (cw, ch, title.clone(), is_focused);
+                if meta.frame_buf.is_none() || meta.frame_key != key {
+                    if let Ok((bytes, fw, fh)) =
+                        render_window_frame(&self.assets, cw, ch, &title, is_focused, None)
+                    {
+                        meta.frame_buf = Some(MemoryRenderBuffer::from_slice(
+                            &bytes,
+                            Fourcc::Argb8888,
+                            (fw, fh),
+                            1,
+                            Transform::Normal,
+                            None,
+                        ));
+                        meta.frame_key = key;
+                    }
+                }
+                if let Some(ref fb) = meta.frame_buf {
+                    if let Ok(el) = MemoryRenderBufferRenderElement::from_buffer(
+                        renderer,
+                        ((loc.x - BORDER_W) as f64, (loc.y - TITLEBAR_H) as f64),
+                        fb,
+                        None,
+                        None,
+                        None,
+                        Kind::Unspecified,
+                    ) {
+                        elems.push(UnityRenderElement::Memory(el));
+                    }
+                }
+            }
+        }
+
+        // 4. Bottommost: Desktop Wallpaper
+        if let Some(ref wp) = self.wallpaper_buf {
+            if let Ok(el) = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                (0.0, 0.0),
+                wp,
+                None,
+                None,
+                None,
+                Kind::Unspecified,
+            ) {
+                elems.push(UnityRenderElement::Memory(el));
+            }
+        }
+
+        elems
+    }
+
+    // ---------------- SHELL OVERLAY & DASH LOGIC ----------------
+    pub fn toggle_dash(&mut self) {
+        self.ui.open_menu = IndicatorMenu::None;
+        self.ui.hud_open = false;
+        self.ui.expo_open = false;
+        self.ui.dash_open = !self.ui.dash_open;
+        if self.ui.dash_open {
+            self.ui.dash_preview = None;
+            self.trigger_dash_search();
+        } else {
+            self.ui.dash_query.clear();
+            self.ui.dash_sections.clear();
+            self.ui.dash_preview = None;
+            spawn_detached("pkill -USR1 -f unity-78-scope-daemon");
+        }
+        self.overlay_dirty = true;
+    }
+
+    pub fn toggle_hud(&mut self) {
+        self.ui.open_menu = IndicatorMenu::None;
+        self.ui.dash_open = false;
+        self.ui.expo_open = false;
+        self.ui.hud_open = !self.ui.hud_open;
+        if self.ui.hud_open {
+            self.ui.hud_query.clear();
+            self.refresh_hud_items();
+        }
+        self.overlay_dirty = true;
+    }
+
+    pub fn toggle_expo(&mut self) {
+        self.ui.open_menu = IndicatorMenu::None;
+        self.ui.dash_open = false;
+        self.ui.hud_open = false;
+        self.ui.expo_open = !self.ui.expo_open;
+        self.overlay_dirty = true;
+    }
+
+    pub fn switch_desktop(&mut self, next: usize) {
+        self.ui.current_desktop = next % self.ui.desktops_count.max(1);
+        self.ui.expo_open = false;
+        self.show_desktop = false;
+        self.update_active_title();
+        self.overlay_dirty = true;
+    }
+
+    fn update_active_title(&mut self) {
+        let top = self
+            .space
+            .elements()
+            .rev()
+            .find(|w| {
+                let wid = Self::window_id(w);
+                self.window_meta.get(&wid).map(|m| m.desktop == self.ui.current_desktop && !m.minimized).unwrap_or(true)
+            })
+            .cloned();
+        if let Some(w) = top {
+            self.ui.active_title = Self::window_title(&w);
+        } else {
+            self.ui.active_title = "Ubuntu Desktop".to_string();
+        }
+    }
+
+    fn refresh_hud_items(&mut self) {
+        let q = self.ui.hud_query.trim().to_lowercase();
+        let mut all: Vec<(String, String)> = vec![
+            ("System Settings › Appearance & Wallpaper".into(), "/opt/unity-7.8/bin/unity-control-center appearance".into()),
+            ("System Settings › Displays".into(), "/opt/unity-7.8/bin/unity-control-center display".into()),
+            ("System Settings › Network".into(), "/opt/unity-7.8/bin/unity-control-center network".into()),
+            ("System Settings › Sound".into(), "/opt/unity-7.8/bin/unity-control-center sound".into()),
+            ("System Settings › Power".into(), "/opt/unity-7.8/bin/unity-control-center power".into()),
+            ("System Settings › Details (Unity 7.8.1)".into(), "/opt/unity-7.8/bin/unity-control-center info".into()),
+            ("Unity Tweak Tool › Touchpad Gestures".into(), "/opt/unity-7.8/bin/unity-tweak-tool --page gestures".into()),
+            ("Unity Tweak Tool › Virtual Desktops".into(), "/opt/unity-7.8/bin/unity-tweak-tool --page desktops".into()),
+            ("Unity Tweak Tool › Animations".into(), "/opt/unity-7.8/bin/unity-tweak-tool --page animations".into()),
+            ("Files › Open Home".into(), "/opt/unity-7.8/bin/unity-files".into()),
+            ("Clock › Open Unity Clock".into(), "/opt/unity-7.8/bin/unity-clock".into()),
+            ("Calculator › Open Unity Calculator".into(), "/opt/unity-7.8/bin/unity-calculator".into()),
+            ("Session › Log Out".into(), "__LOGOUT__".into()),
+        ];
+        for app in self.assets.apps_index.iter().take(60) {
+            all.push((format!("Application › {}", app.name), app.exec_cmd.clone()));
+        }
+        self.ui.hud_items = all
+            .into_iter()
+            .filter(|(l, _)| q.is_empty() || l.to_lowercase().contains(&q))
+            .take(6)
+            .collect();
+    }
+
+    pub fn trigger_dash_search(&mut self) {
+        self.dash_search_seq += 1;
+        let seq = self.dash_search_seq;
+        let q = self.ui.dash_query.trim().to_string();
+        let lens = self.ui.dash_lens.clone();
+        let apps = self.assets.apps_index.clone();
+        let dest = Arc::clone(&self.pending_dash_results);
+
+        std::thread::spawn(move || {
+            let mut sections: Vec<DashSection> = Vec::new();
+            let ql = q.to_lowercase();
+
+            // 1. Local Applications FIRST
+            if lens == "home" || lens == "applications" {
+                let items: Vec<ScopeItem> = apps
+                    .iter()
+                    .filter(|a| ql.is_empty() || a.keywords.contains(&ql))
+                    .take(12)
+                    .map(|a| ScopeItem {
+                        title: a.name.clone(),
+                        subtitle: a.comment.clone(),
+                        comment: a.comment.clone(),
+                        uri: a.exec_cmd.clone(),
+                        icon: a.icon_name.clone(),
+                    })
+                    .collect();
+                if !items.is_empty() {
+                    sections.push(DashSection {
+                        title: "Applications".to_string(),
+                        kind: "app".to_string(),
+                        items,
+                    });
+                }
+            }
+
+            // 2. Local Files SECOND
+            if (lens == "home" || lens == "files") && !q.is_empty() {
+                let files = search_local_files(&q, 6);
+                if !files.is_empty() {
+                    sections.push(DashSection {
+                        title: "Files & Folders".to_string(),
+                        kind: "file".to_string(),
+                        items: files,
+                    });
+                }
+            }
+
+            // 3. Remote Scopes in strict Unity 7.8 hierarchy (Wikipedia -> Photos -> News -> Rest)
+            let spec_map = [
+                ("wiki:", "knowledge"),
+                ("weather:", "weather"),
+                ("shop:", "amazon"),
+                ("chat:", "chat"),
+                ("ai:", "chat"),
+                ("music:", "music"),
+                ("video:", "video"),
+                ("yt:", "video"),
+                ("news:", "news"),
+                ("photo:", "photos"),
+                ("photos:", "photos"),
+                ("book:", "books"),
+                ("books:", "books"),
+                ("recipe:", "recipes"),
+            ];
+            let mut forced: Option<&str> = None;
+            let mut eff_q = q.clone();
+            for (pref, sc) in spec_map {
+                if ql.starts_with(pref) {
+                    forced = Some(sc);
+                    eff_q = q[pref.len()..].trim().to_string();
+                    break;
+                }
+            }
+
+            let targets: Vec<(&str, &str)> = if let Some(fsc) = forced {
+                vec![(fsc, fsc)]
+            } else if lens != "home" && lens != "applications" && lens != "files" {
+                vec![(lens.as_str(), lens.as_str())]
+            } else if lens == "home" && !eff_q.is_empty() {
+                vec![
+                    ("knowledge", "Reference — Wikipedia"),
+                    ("photos", "Photos & Pictures"),
+                    ("news", "News"),
+                    ("chat", "AI Chat"),
+                    ("weather", "Weather"),
+                    ("music", "Music"),
+                ]
+            } else {
+                Vec::new()
+            };
+
+            for (sc_id, sc_title) in targets {
+                let resp = query_scope_daemon(&serde_json::json!({
+                    "action": "search",
+                    "scope": sc_id,
+                    "query": eff_q,
+                }));
+                if let Some(arr) = resp.get("results").and_then(|v| v.as_array()) {
+                    let items: Vec<ScopeItem> = arr
+                        .iter()
+                        .take(6)
+                        .filter_map(|v| serde_json::from_value(v.clone()).ok())
+                        .collect();
+                    if !items.is_empty() {
+                        sections.push(DashSection {
+                            title: sc_title.to_string(),
+                            kind: sc_id.to_string(),
+                            items,
+                        });
+                    }
+                }
+            }
+
+            if let Ok(mut g) = dest.lock() {
+                *g = Some((seq, sections));
+            }
+        });
+    }
+
+    fn open_dash_preview(&mut self, scope_id: String, item: ScopeItem) {
+        self.ui.dash_preview = Some((scope_id.clone(), item.clone(), "Loading detailed description…".to_string()));
+        self.overlay_dirty = true;
+        let dest = Arc::clone(&self.pending_dash_preview);
+        std::thread::spawn(move || {
+            let resp = query_scope_daemon(&serde_json::json!({
+                "action": "preview",
+                "scope": scope_id,
+                "uri": item.uri,
+                "item": item,
+            }));
+            let desc = resp
+                .get("description")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    if !item.comment.is_empty() {
+                        item.comment.clone()
+                    } else if !item.subtitle.is_empty() {
+                        item.subtitle.clone()
+                    } else {
+                        "No additional details available.".to_string()
+                    }
+                });
+            if let Ok(mut g) = dest.lock() {
+                *g = Some((scope_id, item, desc));
+            }
+        });
+    }
+
+    fn execute_command_or_logout(&mut self, cmd: &str) {
+        if cmd == "__LOGOUT__" {
+            self.running = false;
+        } else if !cmd.is_empty() {
+            spawn_detached(cmd);
+        }
+    }
+
+    // ---------------- INPUT HANDLING (KEYBOARD, POINTER, 3/4-FINGER GESTURES) ----------------
+    pub fn process_input_event<B: InputBackend>(&mut self, event: InputEvent<B>) {
+        match event {
+            InputEvent::Keyboard { event, .. } => {
+                let serial = SERIAL_COUNTER.next_serial();
+                let time = Event::time_msec(&event);
+                let code = event.key_code();
+                let state = event.state();
+
+                if let Some(kb) = self.seat.get_keyboard() {
+                    let mut intercept_action: Option<String> = None;
+                    let mut typed_char: Option<char> = None;
+                    let mut is_backspace = false;
+                    let mut is_enter = false;
+                    let mut is_escape = false;
+
+                    kb.input::<(), _>(self, code, state, serial, time, |st, mods, handle| {
+                        let sym = handle.modified_sym();
+                        if state == KeyState::Pressed {
+                            // Emergency / clean logout: Ctrl+Alt+Backspace
+                            if mods.ctrl && mods.alt && sym == Keysym::BackSpace {
+                                intercept_action = Some("logout".into());
+                                return FilterResult::Intercept(());
+                            }
+                            // Super_L toggles Dash
+                            if sym == Keysym::Super_L {
+                                intercept_action = Some("toggle-dash".into());
+                                return FilterResult::Intercept(());
+                            }
+                            // Alt+Space or Super+H toggles HUD
+                            if (mods.alt && sym == Keysym::space) || (mods.logo && sym == Keysym::h) {
+                                intercept_action = Some("toggle-hud".into());
+                                return FilterResult::Intercept(());
+                            }
+                            // Super+S toggles 4-Desktop Expo
+                            if mods.logo && sym == Keysym::s {
+                                intercept_action = Some("toggle-expo".into());
+                                return FilterResult::Intercept(());
+                            }
+                            // Ctrl+Alt+T opens Terminal
+                            if mods.ctrl && mods.alt && sym == Keysym::t {
+                                intercept_action = Some("terminal".into());
+                                return FilterResult::Intercept(());
+                            }
+                            // Ctrl+Alt+Left/Right switches Virtual Desktop
+                            if mods.ctrl && mods.alt && sym == Keysym::Right {
+                                intercept_action = Some("desktop-next".into());
+                                return FilterResult::Intercept(());
+                            }
+                            if mods.ctrl && mods.alt && sym == Keysym::Left {
+                                intercept_action = Some("desktop-prev".into());
+                                return FilterResult::Intercept(());
+                            }
+                            // Super+D toggles Show Desktop
+                            if mods.logo && sym == Keysym::d {
+                                intercept_action = Some("show-desktop".into());
+                                return FilterResult::Intercept(());
+                            }
+                            // Alt+F4 closes focused window
+                            if mods.alt && sym == Keysym::F4 {
+                                intercept_action = Some("close-focused".into());
+                                return FilterResult::Intercept(());
+                            }
+                            // Alt+Tab cycles windows on current desktop
+                            if mods.alt && sym == Keysym::Tab {
+                                intercept_action = Some("cycle-window".into());
+                                return FilterResult::Intercept(());
+                            }
+                            // Super+Left / Super+Right / Super+Up Grid snapping
+                            if mods.logo && sym == Keysym::Left {
+                                intercept_action = Some("snap-left".into());
+                                return FilterResult::Intercept(());
+                            }
+                            if mods.logo && sym == Keysym::Right {
+                                intercept_action = Some("snap-right".into());
+                                return FilterResult::Intercept(());
+                            }
+                            if mods.logo && sym == Keysym::Up {
+                                intercept_action = Some("toggle-max".into());
+                                return FilterResult::Intercept(());
+                            }
+
+                            // Capture typing when Dash / HUD / Expo / Menu is open
+                            if st.ui.dash_open || st.ui.hud_open || st.ui.expo_open || st.ui.open_menu != IndicatorMenu::None {
+                                if sym == Keysym::Escape {
+                                    is_escape = true;
+                                } else if sym == Keysym::BackSpace {
+                                    is_backspace = true;
+                                } else if sym == Keysym::Return {
+                                    is_enter = true;
+                                } else if let Some(ch) = sym.key_char() {
+                                    if !ch.is_control() {
+                                        typed_char = Some(ch);
+                                    }
+                                }
+                                return FilterResult::Intercept(());
+                            }
+                        }
+                        let _ = mods;
+                        FilterResult::Forward
+                    });
+
+                    if let Some(act) = intercept_action {
+                        self.handle_wm_action(&act);
+                    } else if is_escape {
+                        if self.ui.dash_preview.is_some() {
+                            self.ui.dash_preview = None;
+                        } else {
+                            if self.ui.dash_open {
+                                self.toggle_dash();
+                            }
+                            self.ui.hud_open = false;
+                            self.ui.expo_open = false;
+                            self.ui.open_menu = IndicatorMenu::None;
+                        }
+                        self.overlay_dirty = true;
+                    } else if self.ui.dash_open {
+                        if is_backspace {
+                            self.ui.dash_query.pop();
+                            self.trigger_dash_search();
+                            self.overlay_dirty = true;
+                        } else if is_enter {
+                            if let Some(sec) = self.ui.dash_sections.first() {
+                                if let Some(it) = sec.items.first().cloned() {
+                                    let kind = sec.kind.clone();
+                                    self.activate_dash_item(kind, it);
+                                }
+                            }
+                        } else if let Some(ch) = typed_char {
+                            self.ui.dash_query.push(ch);
+                            self.trigger_dash_search();
+                            self.overlay_dirty = true;
+                        }
+                    } else if self.ui.hud_open {
+                        if is_backspace {
+                            self.ui.hud_query.pop();
+                            self.refresh_hud_items();
+                            self.overlay_dirty = true;
+                        } else if is_enter {
+                            if let Some((_, cmd)) = self.ui.hud_items.first().cloned() {
+                                self.ui.hud_open = false;
+                                self.execute_command_or_logout(&cmd);
+                                self.overlay_dirty = true;
+                            }
+                        } else if let Some(ch) = typed_char {
+                            self.ui.hud_query.push(ch);
+                            self.refresh_hud_items();
+                            self.overlay_dirty = true;
+                        }
+                    }
+                }
+            }
+            InputEvent::PointerMotion { event, .. } => {
+                let d = event.delta();
+                self.update_pointer(
+                    (self.pointer_pos.x + d.x).clamp(0.0, (self.screen_size.w - 1) as f64),
+                    (self.pointer_pos.y + d.y).clamp(0.0, (self.screen_size.h - 1) as f64),
+                    Event::time_msec(&event),
+                );
+            }
+            InputEvent::PointerMotionAbsolute { event, .. } => {
+                let pos = event.position_transformed(self.screen_size);
+                self.update_pointer(pos.x, pos.y, Event::time_msec(&event));
+            }
+            InputEvent::PointerButton { event, .. } => {
+                let serial = SERIAL_COUNTER.next_serial();
+                let btn = event.button_code();
+                let st = event.state();
+                let time = Event::time_msec(&event);
+
+                if st == ButtonState::Released {
+                    self.active_drag = None;
+                }
+
+                if st == ButtonState::Pressed && btn == 0x110 {
+                    // 1. Check Unity Shell chrome hit regions first
+                    if self.try_handle_shell_click(self.pointer_pos.x, self.pointer_pos.y) {
+                        return;
+                    }
+                    // Dismiss open indicator menu if clicking outside
+                    if self.ui.open_menu != IndicatorMenu::None {
+                        self.ui.open_menu = IndicatorMenu::None;
+                        self.overlay_dirty = true;
+                    }
+                    // 2. Check Ambiance SSD titlebars & window focus
+                    if self.try_handle_window_click(serial) {
+                        return;
+                    }
+                }
+
+                if let Some(ptr) = self.seat.get_pointer() {
+                    ptr.button(self, &ButtonEvent { button: btn, state: st, serial, time });
+                    ptr.frame(self);
+                }
+            }
+            InputEvent::PointerAxis { event, .. } => {
+                let source = event.source();
+                let mut frame = AxisFrame::new(Event::time_msec(&event)).source(source);
+                if let Some(v) = event.amount(Axis::Vertical) {
+                    frame = frame.value(Axis::Vertical, v);
+                }
+                if let Some(h) = event.amount(Axis::Horizontal) {
+                    frame = frame.value(Axis::Horizontal, h);
+                }
+                if source == AxisSource::Wheel {
+                    if let Some(v) = event.amount_v120(Axis::Vertical) {
+                        frame = frame.v120(Axis::Vertical, v as i32);
+                    }
+                }
+                if let Some(ptr) = self.seat.get_pointer() {
+                    ptr.axis(self, frame);
+                    ptr.frame(self);
+                }
+            }
+            // Native 3-Finger & 4-Finger libinput Touchpad Gestures!
+            InputEvent::GestureSwipeBegin { event, .. } => {
+                self.swipe_fingers = event.fingers();
+                self.swipe_dx = 0.0;
+                self.swipe_dy = 0.0;
+            }
+            InputEvent::GestureSwipeUpdate { event, .. } => {
+                let d = event.delta();
+                self.swipe_dx += d.x;
+                self.swipe_dy += d.y;
+            }
+            InputEvent::GestureSwipeEnd { event, .. } => {
+                if !event.cancelled() && (self.swipe_fingers == 3 || self.swipe_fingers == 4) {
+                    if self.swipe_dx.abs() > 35.0 || self.swipe_dy.abs() > 35.0 {
+                        let act = if self.swipe_fingers == 3 {
+                            if self.swipe_dy.abs() > self.swipe_dx.abs() {
+                                if self.swipe_dy < 0.0 { "toggle-expo" } else { "show-desktop" }
+                            } else {
+                                "cycle-window"
+                            }
+                        } else if self.swipe_dx.abs() > self.swipe_dy.abs() {
+                            if self.swipe_dx > 0.0 { "desktop-prev" } else { "desktop-next" }
+                        } else if self.swipe_dy < 0.0 {
+                            "toggle-expo"
+                        } else {
+                            "toggle-dash"
+                        };
+                        self.handle_wm_action(act);
+                    }
+                }
+                self.swipe_fingers = 0;
+            }
+            InputEvent::GesturePinchBegin { .. } => {
+                self.pinch_scale = 1.0;
+            }
+            InputEvent::GesturePinchUpdate { event, .. } => {
+                self.pinch_scale = event.scale();
+            }
+            InputEvent::GesturePinchEnd { event, .. } => {
+                if !event.cancelled() {
+                    if self.pinch_scale < 0.78 {
+                        self.handle_wm_action("toggle-expo");
+                    } else if self.pinch_scale > 1.28 {
+                        self.handle_wm_action("toggle-dash");
+                    }
+                }
+                self.pinch_scale = 1.0;
+            }
+            _ => {}
+        }
+    }
+
+    fn update_pointer(&mut self, x: f64, y: f64, time: u32) {
+        self.pointer_pos = (x, y).into();
+
+        // Update Launcher hover tooltip
+        let mut next_hov = None;
+        if x < LAUNCHER_W as f64 && y >= PANEL_H as f64 {
+            for r in &self.ui.hit_rects {
+                if r.contains(x, y) {
+                    match r.action {
+                        UiHitAction::LauncherTile(i) => next_hov = Some(i as i32),
+                        UiHitAction::LauncherTrash => next_hov = Some(-2),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if next_hov != self.ui.hovered_launcher_idx {
+            self.ui.hovered_launcher_idx = next_hov;
+            self.overlay_dirty = true;
+        }
+
+        // Window dragging via Ambiance titlebar
+        if let Some(ref drag) = self.active_drag {
+            let dx = (x - drag.start_pointer.x) as i32;
+            let dy = (y - drag.start_pointer.y) as i32;
+            let nx = (drag.start_win_loc.x + dx).max(LAUNCHER_W + BORDER_W);
+            let ny = (drag.start_win_loc.y + dy).max(PANEL_H + TITLEBAR_H);
+            self.space.map_element(drag.window.clone(), (nx, ny), false);
+            return;
+        }
+
+        // Forward pointer motion to focused Wayland client surface under cursor
+        let serial = SERIAL_COUNTER.next_serial();
+        let under = if self.ui.dash_open || self.ui.hud_open || self.ui.expo_open || self.ui.open_menu != IndicatorMenu::None {
+            None
+        } else {
+            self.surface_under(self.pointer_pos)
+        };
+        if let Some(ptr) = self.seat.get_pointer() {
+            ptr.motion(
+                self,
+                under,
+                &MotionEvent {
+                    location: self.pointer_pos,
+                    serial,
+                    time,
+                },
+            );
+            ptr.frame(self);
+        }
+    }
+
+    fn surface_under(&self, pos: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {
+        if pos.x < LAUNCHER_W as f64 || pos.y < PANEL_H as f64 || self.show_desktop {
+            return None;
+        }
+        for win in self.space.elements().rev() {
+            let wid = Self::window_id(win);
+            if self.window_meta.get(&wid).map(|m| m.desktop != self.ui.current_desktop || m.minimized).unwrap_or(false) {
+                continue;
+            }
+            let loc = self.space.element_location(win)?;
+            if let Some((surf, sloc)) = win.surface_under(pos - loc.to_f64(), WindowSurfaceType::ALL) {
+                return Some((surf, (sloc + loc).to_f64()));
+            }
+        }
+        None
+    }
+
+    fn try_handle_shell_click(&mut self, x: f64, y: f64) -> bool {
+        let hit = self.ui.hit_rects.iter().rev().find(|r| r.contains(x, y)).map(|r| r.action.clone());
+        let Some(action) = hit else { return false };
+
+        match action {
+            UiHitAction::LauncherTile(idx) => {
+                if let Some(tile) = self.assets.launcher_tiles.get(idx).cloned() {
+                    match tile.kind {
+                        TileKind::Bfb => self.toggle_dash(),
+                        TileKind::Expo => self.toggle_expo(),
+                        TileKind::App | TileKind::Trash => spawn_detached(&tile.exec_cmd),
+                    }
+                }
+            }
+            UiHitAction::LauncherTrash => {
+                let cmd = self.assets.trash_tile.exec_cmd.clone();
+                spawn_detached(&cmd);
+            }
+            UiHitAction::Indicator(menu) => {
+                self.ui.dash_open = false;
+                self.ui.hud_open = false;
+                self.ui.expo_open = false;
+                self.ui.open_menu = if self.ui.open_menu == menu { IndicatorMenu::None } else { menu };
+                self.overlay_dirty = true;
+            }
+            UiHitAction::DropdownItem(cmd) => {
+                self.ui.open_menu = IndicatorMenu::None;
+                self.execute_command_or_logout(&cmd);
+                self.overlay_dirty = true;
+            }
+            UiHitAction::BrightnessSlider(pct) => {
+                set_backlight_pct(pct);
+                self.overlay_dirty = true;
+            }
+            UiHitAction::VolumeSlider(pct) => {
+                set_volume_pct(pct);
+                self.overlay_dirty = true;
+            }
+            UiHitAction::DashLens(lens) => {
+                self.ui.dash_lens = lens;
+                self.ui.dash_preview = None;
+                self.trigger_dash_search();
+                self.overlay_dirty = true;
+            }
+            UiHitAction::DashResult(kind, item) => {
+                self.activate_dash_item(kind, item);
+            }
+            UiHitAction::DashPreviewBack => {
+                self.ui.dash_preview = None;
+                self.overlay_dirty = true;
+            }
+            UiHitAction::DashPreviewOpen(uri) => {
+                self.toggle_dash();
+                spawn_detached(&format!("xdg-open '{}'", uri.replace('\'', "'\\''")));
+            }
+            UiHitAction::DashPreviewPlay(uri) => {
+                spawn_detached(&format!(
+                    "gdbus call --session --dest org.mpris.MediaPlayer2.UnityDashMusic --object-path /org/mpris/MediaPlayer2 --method org.mpris.MediaPlayer2.Player.OpenUri '{}'",
+                    uri.replace('\'', "'\\''")
+                ));
+            }
+            UiHitAction::HudItem(idx) => {
+                if let Some((_, cmd)) = self.ui.hud_items.get(idx).cloned() {
+                    self.ui.hud_open = false;
+                    self.execute_command_or_logout(&cmd);
+                    self.overlay_dirty = true;
+                }
+            }
+            UiHitAction::ExpoDesktop(d) => {
+                self.switch_desktop(d);
+            }
+        }
+        true
+    }
+
+    fn activate_dash_item(&mut self, kind: String, item: ScopeItem) {
+        if kind == "app" {
+            self.toggle_dash();
+            spawn_detached(&item.uri);
+        } else if kind == "file" {
+            self.toggle_dash();
+            if item.icon == "folder" {
+                spawn_detached(&format!("/opt/unity-7.8/bin/unity-files '{}'", item.uri.replace('\'', "'\\''")));
+            } else {
+                spawn_detached(&format!("xdg-open '{}'", item.uri.replace('\'', "'\\''")));
+            }
+        } else {
+            self.open_dash_preview(kind, item);
+        }
+    }
+
+    fn try_handle_window_click(&mut self, serial: Serial) -> bool {
+        let (px, py) = (self.pointer_pos.x as i32, self.pointer_pos.y as i32);
+        let windows: Vec<Window> = self.space.elements().rev().cloned().collect();
+        for win in windows {
+            let wid = Self::window_id(&win);
+            if self.window_meta.get(&wid).map(|m| m.desktop != self.ui.current_desktop || m.minimized).unwrap_or(false) {
+                continue;
+            }
+            let Some(loc) = self.space.element_location(&win) else { continue };
+            let geo = win.geometry();
+            let fx = loc.x - BORDER_W;
+            let fy = loc.y - TITLEBAR_H;
+            let fw = geo.size.w.max(200) + BORDER_W * 2;
+            let fh = geo.size.h.max(120) + TITLEBAR_H + BORDER_W;
+
+            if px >= fx && px <= fx + fw && py >= fy && py <= fy + fh {
+                // Raise & focus window
+                self.space.raise_element(&win, true);
+                if let (Some(kb), Some(top)) = (self.seat.get_keyboard(), win.toplevel()) {
+                    kb.set_focus(self, Some(top.wl_surface().clone()), serial);
+                }
+                self.ui.active_title = Self::window_title(&win);
+                self.overlay_dirty = true;
+
+                // Click inside 28px Ambiance titlebar?
+                if py >= fy && py < loc.y {
+                    let rel_x = px - fx;
+                    if rel_x >= 6 && rel_x <= 27 {
+                        if let Some(top) = win.toplevel() {
+                            top.send_close();
+                        }
+                        return true;
+                    } else if rel_x >= 28 && rel_x <= 49 {
+                        if let Some(m) = self.window_meta.get_mut(&wid) {
+                            m.minimized = true;
+                        }
+                        self.update_active_title();
+                        return true;
+                    } else if rel_x >= 50 && rel_x <= 72 {
+                        self.toggle_maximize_window(&win);
+                        return true;
+                    } else {
+                        self.active_drag = Some(ActiveDrag {
+                            window: win,
+                            start_pointer: self.pointer_pos,
+                            start_win_loc: loc,
+                        });
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+        false
+    }
+
+    fn toggle_maximize_window(&mut self, win: &Window) {
+        let wid = Self::window_id(win);
+        let work_w = self.screen_size.w - LAUNCHER_W - BORDER_W * 2;
+        let work_h = self.screen_size.h - PANEL_H - TITLEBAR_H - BORDER_W;
+        let cur_loc = self.space.element_location(win).unwrap_or((LAUNCHER_W + 40, PANEL_H + 40).into());
+        let cur_sz = win.geometry().size;
+
+        let entry = self.window_meta.entry(wid).or_insert(WindowMeta {
+            desktop: self.ui.current_desktop,
+            maximized: false,
+            minimized: false,
+            saved_loc: cur_loc,
+            saved_size: cur_sz,
+            frame_buf: None,
+            frame_key: (0, 0, String::new(), false),
+        });
+
+        if !entry.maximized {
+            entry.saved_loc = cur_loc;
+            entry.saved_size = cur_sz;
+            entry.maximized = true;
+            if let Some(top) = win.toplevel() {
+                top.with_pending_state(|s| {
+                    s.size = Some((work_w, work_h).into());
+                    s.states.set(xdg_toplevel::State::Maximized);
+                });
+                top.send_configure();
+            }
+            self.space.map_element(win.clone(), (LAUNCHER_W + BORDER_W, PANEL_H + TITLEBAR_H), true);
+        } else {
+            let sloc = entry.saved_loc;
+            let ssz = entry.saved_size;
+            entry.maximized = false;
+            if let Some(top) = win.toplevel() {
+                top.with_pending_state(|s| {
+                    s.size = Some(ssz);
+                    s.states.unset(xdg_toplevel::State::Maximized);
+                });
+                top.send_configure();
+            }
+            self.space.map_element(win.clone(), sloc, true);
+        }
+    }
+
+    fn handle_wm_action(&mut self, act: &str) {
+        match act {
+            "logout" => self.running = false,
+            "toggle-dash" => self.toggle_dash(),
+            "toggle-hud" => self.toggle_hud(),
+            "toggle-expo" => self.toggle_expo(),
+            "terminal" => spawn_detached("gnome-terminal"),
+            "desktop-next" => self.switch_desktop((self.ui.current_desktop + 1) % self.ui.desktops_count),
+            "desktop-prev" => self.switch_desktop((self.ui.current_desktop + self.ui.desktops_count - 1) % self.ui.desktops_count),
+            "show-desktop" => {
+                self.show_desktop = !self.show_desktop;
+                self.overlay_dirty = true;
+            }
+            "close-focused" => {
+                if let Some(w) = self.space.elements().last().cloned() {
+                    if let Some(top) = w.toplevel() {
+                        top.send_close();
+                    }
+                }
+            }
+            "cycle-window" => {
+                let desk_wins: Vec<Window> = self
+                    .space
+                    .elements()
+                    .filter(|w| {
+                        let wid = Self::window_id(w);
+                        self.window_meta.get(&wid).map(|m| m.desktop == self.ui.current_desktop).unwrap_or(true)
+                    })
+                    .cloned()
+                    .collect();
+                if let Some(first) = desk_wins.first().cloned() {
+                    let wid = Self::window_id(&first);
+                    if let Some(m) = self.window_meta.get_mut(&wid) {
+                        m.minimized = false;
+                    }
+                    self.space.raise_element(&first, true);
+                    if let (Some(kb), Some(top)) = (self.seat.get_keyboard(), first.toplevel()) {
+                        kb.set_focus(self, Some(top.wl_surface().clone()), SERIAL_COUNTER.next_serial());
+                    }
+                    self.update_active_title();
+                    self.overlay_dirty = true;
+                }
+            }
+            "snap-left" | "snap-right" => {
+                if let Some(w) = self.space.elements().last().cloned() {
+                    let half_w = (self.screen_size.w - LAUNCHER_W) / 2 - BORDER_W * 2;
+                    let full_h = self.screen_size.h - PANEL_H - TITLEBAR_H - BORDER_W;
+                    let nx = if act == "snap-left" {
+                        LAUNCHER_W + BORDER_W
+                    } else {
+                        LAUNCHER_W + (self.screen_size.w - LAUNCHER_W) / 2 + BORDER_W
+                    };
+                    if let Some(top) = w.toplevel() {
+                        top.with_pending_state(|s| s.size = Some((half_w, full_h).into()));
+                        top.send_configure();
+                    }
+                    self.space.map_element(w, (nx, PANEL_H + TITLEBAR_H), true);
+                }
+            }
+            "toggle-max" => {
+                if let Some(w) = self.space.elements().last().cloned() {
+                    self.toggle_maximize_window(&w);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---------------- SMITHAY PROTOCOL HANDLER IMPLEMENTATIONS ----------------
+
+impl BufferHandler for UnityState {
+    fn buffer_destroyed(&mut self, _buffer: &wl_buffer::WlBuffer) {}
+}
+
+impl CompositorHandler for UnityState {
+    fn compositor_state(&mut self) -> &mut CompositorState {
+        &mut self.compositor_state
+    }
+
+    fn client_compositor_state<'a>(
+        &self,
+        client: &'a smithay::reexports::wayland_server::Client,
+    ) -> &'a CompositorClientState {
+        &client.get_data::<UnityClientState>().unwrap().compositor_state
+    }
+
+    fn commit(&mut self, surface: &WlSurface) {
+        smithay::backend::renderer::utils::on_commit_buffer_handler::<Self>(surface);
+        let found = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().map(|t| t.wl_surface() == surface).unwrap_or(false))
+            .cloned();
+        if let Some(win) = found {
+            win.on_commit();
+            let initial_done = with_states(surface, |states| {
+                states
+                    .data_map
+                    .get::<XdgToplevelSurfaceData>()
+                    .and_then(|d| d.lock().ok().map(|g| g.initial_configure_sent))
+                    .unwrap_or(false)
+            });
+            if !initial_done {
+                if let Some(top) = win.toplevel() {
+                    top.send_configure();
+                }
+            }
+            self.update_active_title();
+            self.overlay_dirty = true;
+        }
+        self.popups.commit(surface);
+    }
+}
+
+impl ShmHandler for UnityState {
+    fn shm_state(&self) -> &ShmState {
+        &self.shm_state
+    }
+}
+
+impl SeatHandler for UnityState {
+    type KeyboardFocus = WlSurface;
+    type PointerFocus = WlSurface;
+    type TouchFocus = WlSurface;
+
+    fn seat_state(&mut self) -> &mut SeatState<Self> {
+        &mut self.seat_state
+    }
+}
+
+impl SelectionHandler for UnityState {
+    type SelectionUserData = ();
+}
+
+impl DataDeviceHandler for UnityState {
+    fn data_device_state(&self) -> &DataDeviceState {
+        &self.data_device_state
+    }
+}
+
+impl ClientDndGrabHandler for UnityState {}
+impl ServerDndGrabHandler for UnityState {}
+impl OutputHandler for UnityState {}
+
+impl XdgShellHandler for UnityState {
+    fn xdg_shell_state(&mut self) -> &mut XdgShellState {
+        &mut self.xdg_shell_state
+    }
+
+    fn new_toplevel(&mut self, surface: ToplevelSurface) {
+        surface.with_pending_state(|s| {
+            s.decoration_mode = Some(DecoMode::ServerSide);
+        });
+        let win = Window::new_wayland_window(surface.clone());
+        let wid = Self::window_id(&win);
+        let offset = ((self.space.elements().count() as i32) % 6) * 28;
+        let loc: Point<i32, Logical> = (LAUNCHER_W + 80 + offset, PANEL_H + TITLEBAR_H + 30 + offset).into();
+        self.window_meta.insert(
+            wid,
+            WindowMeta {
+                desktop: self.ui.current_desktop,
+                maximized: false,
+                minimized: false,
+                saved_loc: loc,
+                saved_size: (820, 560).into(),
+                frame_buf: None,
+                frame_key: (0, 0, String::new(), false),
+            },
+        );
+        self.space.map_element(win.clone(), loc, true);
+        if let Some(kb) = self.seat.get_keyboard() {
+            kb.set_focus(self, Some(surface.wl_surface().clone()), SERIAL_COUNTER.next_serial());
+        }
+        self.update_active_title();
+        self.overlay_dirty = true;
+    }
+
+    fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
+        let _ = self.popups.track_popup(smithay::desktop::PopupKind::Xdg(surface));
+    }
+
+    fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        let found = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().map(|t| t == &surface).unwrap_or(false))
+            .cloned();
+        if let Some(win) = found {
+            let wid = Self::window_id(&win);
+            self.window_meta.remove(&wid);
+            self.space.unmap_elem(&win);
+            self.update_active_title();
+            self.overlay_dirty = true;
+        }
+    }
+
+    fn grab(&mut self, _surface: PopupSurface, _seat: WlSeat, _serial: Serial) {}
+
+    fn reposition_request(&mut self, surface: PopupSurface, positioner: PositionerState, token: u32) {
+        surface.with_pending_state(|s| {
+            s.geometry = positioner.get_geometry();
+            s.positioner = positioner;
+        });
+        surface.send_repositioned(token);
+    }
+}
+
+impl XdgDecorationHandler for UnityState {
+    fn new_decoration(&mut self, toplevel: ToplevelSurface) {
+        toplevel.with_pending_state(|s| {
+            s.decoration_mode = Some(DecoMode::ServerSide);
+        });
+        toplevel.send_configure();
+    }
+
+    fn request_mode(&mut self, toplevel: ToplevelSurface, _mode: DecoMode) {
+        toplevel.with_pending_state(|s| {
+            s.decoration_mode = Some(DecoMode::ServerSide);
+        });
+        toplevel.send_configure();
+    }
+
+    fn unset_mode(&mut self, toplevel: ToplevelSurface) {
+        toplevel.with_pending_state(|s| {
+            s.decoration_mode = Some(DecoMode::ServerSide);
+        });
+        toplevel.send_configure();
+    }
+}
+
+delegate_compositor!(UnityState);
+delegate_shm!(UnityState);
+delegate_seat!(UnityState);
+delegate_data_device!(UnityState);
+delegate_output!(UnityState);
+delegate_xdg_shell!(UnityState);
+delegate_xdg_decoration!(UnityState);

@@ -21,7 +21,7 @@
   - **Full-Song In-Dash Audio Player**: Streams full-length songs right inside Dash Preview or in background mode via GStreamer 1.0 + MPRIS2 (controlled from the top-panel Sound Indicator).
   - **Keyless Free AI Chat Lens**: Account-free, stateless AI Q&A inside Home Dash and the AI Chat lens with Concise / Detailed / Code style filters.
   - **Zero-Disk-Cache Dash Cleaner**: Event-driven daemon clears in-memory caches and frees RAM automatically when the Dash or Preview closes (while preserving active background Dash music until stopped).
-- **Native Wayland Session (`Unity 7.8.1 (Wayland)`)**: Drops X11 completely without adopting Lomiri—pure GTK3 + `libgtk-layer-shell` Top Panel, Chameleon Launcher (with dynamic Host OS Logo), Frosted Dash (wired to `unity-78-scopes.sock`), HUD, 4-Desktop Expo Overview, Ambiance left-aligned window decorations, and native `unity-desktop` background surface.
+- **Own Native Rust Wayland Compositor (`Unity 7.8 (Wayland)` — `wayland-rs/`)**: Built in memory-safe Rust (`smithay 0.7` + DRM/KMS + GBM + EGL/GLES2 + `libseat` + `libinput` + Cairo/Pango) right alongside **Unity 7.8 (X11)** in one unified source tree—zero `labwc`, zero Lomiri, 100% pixel-faithful Unity 7.5/7.8 UI (24px Ambiance Top Panel, 65px Chameleon Launcher w/ real `squircle_*.png` layers, 28px Ambiance SSD titlebars w/ real Metacity PNG buttons, Frosted Dash w/ `dash_sheen.png`, HUD, 4-Desktop Expo, and native 3/4-finger `libinput` gestures).
 - **Bundled Native Unity 7.8.1 Apps (GTK3 / GIO — Wayland & X11 Ready)**:
   - **Unity Files & Desktop Backend** (`unity-files` + `unity-desktop` with dual `GDK_WINDOW_TYPE_HINT_DESKTOP` / `gtk-layer-shell` `LAYER_BACKGROUND`).
   - **Unity Clock** (World Clocks, Alarms, Stopwatch, Countdown Timer with Cairo progress ring).
@@ -41,8 +41,9 @@ Unity_7.8/
 ├── indicators/            # Full panel indicator suite & HUD service sources
 ├── scopes/                # Multi-threaded scope daemon, Vala host, Home order shim, music player, cleaner, icons & .scope files
 ├── apps/                  # Native Unity 7.8.1 apps (Files + Desktop backend, Clock, Calculator, Tweak Tool, Gestures)
-├── wayland/               # Native Wayland Unity 7.8.1 shell (gtk-layer-shell), Ambiance theme, labwc config & session
-├── session/               # LightDM xsession, Compiz/session launchers, autostart overrides, and systemd user units
+├── wayland-rs/            # Memory-safe Rust Wayland compositor (Smithay 0.7 + DRM/KMS + Cairo/GLES2 Unity 7.5/7.8 UI)
+├── wayland/               # LightDM Wayland session launcher & desktop entry (`Unity 7.8 (Wayland)`)
+├── session/               # LightDM X11 xsession (`Unity 7.8`), Compiz/session launchers, autostart overrides, and systemd units
 ├── scripts/               # Dependency installer, unified build script, and LightDM session installer
 └── docs/                  # Detailed architecture, scopes reference, and build documentation
 ```

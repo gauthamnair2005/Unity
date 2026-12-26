@@ -38,3 +38,4 @@ __pycache__/
 *.pem
 *.key
 cookies.sqlite*
+wayland-rs/target/

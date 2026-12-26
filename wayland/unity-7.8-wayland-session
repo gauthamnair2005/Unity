@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Unity 7.8.1 Native Wayland Session Launcher (Zero X11, Zero Lomiri, 100% Unity 7.5/7.8 UI)
+# Unity 7.8 (Wayland) — Memory-Safe Native Rust Compositor Session (Smithay + Cairo/GLES2)
+# Zero X11, Zero labwc, Zero Lomiri — 100% Unity 7.5/7.8 UI!
 set -euo pipefail
 
 PREFIX="/opt/unity-7.8"
@@ -11,7 +12,7 @@ export XDG_CONFIG_DIRS="${PREFIX}/etc/xdg:${XDG_CONFIG_DIRS:-/etc/xdg}"
 
 export XDG_SESSION_TYPE="wayland"
 export XDG_CURRENT_DESKTOP="Unity:Unity78:Unity7:ubuntu"
-export DESKTOP_SESSION="unity-7.8.1-wayland"
+export DESKTOP_SESSION="unity-7.8-wayland"
 export GDK_BACKEND="wayland"
 export QT_QPA_PLATFORM="wayland"
 export MOZ_ENABLE_WAYLAND=1
@@ -19,17 +20,9 @@ export SDL_VIDEODRIVER="wayland"
 export GTK_THEME="${GTK_THEME:-Ambiance}"
 export XCURSOR_THEME="${XCURSOR_THEME:-DMZ-White}"
 export UNITY_78_WAYLAND=1
+export RUST_LOG="${RUST_LOG:-info}"
 
-# Apply authentic Ambiance GTK/Icon theme & Ubuntu font if not overridden
 gsettings set org.gnome.desktop.interface gtk-theme 'Ambiance' 2>/dev/null || true
 gsettings set org.gnome.desktop.interface icon-theme 'ubuntu-mono-dark' 2>/dev/null || true
 
-# Generate user Wayland config & autostart from Unity Tweak Tool 7.8.1 settings
-"${PREFIX}/libexec/unity-78-wl-apply-config"
-
-dbus-update-activation-environment --systemd \
-  PATH LD_LIBRARY_PATH XDG_DATA_DIRS XDG_CONFIG_DIRS \
-  XDG_SESSION_TYPE XDG_CURRENT_DESKTOP DESKTOP_SESSION \
-  GDK_BACKEND QT_QPA_PLATFORM MOZ_ENABLE_WAYLAND GTK_THEME XCURSOR_THEME UNITY_78_WAYLAND 2>/dev/null || true
-
-exec /usr/bin/labwc -C "$HOME/.config/unity-7.8/wayland"
+exec "${PREFIX}/bin/unity-compositor" --drm

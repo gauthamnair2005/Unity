@@ -220,11 +220,14 @@ valac -X -w --pkg gtk+-3.0 --pkg gio-2.0 --pkg gdk-3.0 --pkg json-glib-1.0 \
   "$ROOT/apps/unity-tweak-tool/unity-tweak-tool.vala"
 
 install -m 755 "$ROOT/apps/unity-gestures/unity-78-gestures" "$STAGE/libexec/unity-78-gestures"
-install -m 755 "$ROOT/wayland/unity-wl-shell" "$STAGE/libexec/unity-wl-shell"
-install -m 755 "$ROOT/wayland/unity-78-wl-apply-config" "$STAGE/libexec/unity-78-wl-apply-config"
+
+echo "=== [7/7] Building Native Rust Wayland Compositor (unity-compositor, Smithay 0.7) ==="
+(
+  cd "$ROOT/wayland-rs"
+  CARGO_TARGET_DIR="$BUILD_DIR/wayland-rs-target" cargo build --release
+  install -m 755 "$BUILD_DIR/wayland-rs-target/release/unity-compositor" "$STAGE/bin/unity-compositor"
+)
 install -m 755 "$ROOT/wayland/unity-7.8-wayland-session" "$STAGE/bin/unity-7.8-wayland-session"
-install -d "$STAGE/share/themes/Unity-7.8-Ambiance/openbox-3"
-install -m 644 "$ROOT/wayland/theme/openbox-3/themerc" "$STAGE/share/themes/Unity-7.8-Ambiance/openbox-3/themerc"
 
 install -m 644 "$ROOT/apps/applications"/unity-*.desktop "$STAGE/share/applications/"
 install -d "$STAGE/etc/xdg/autostart"

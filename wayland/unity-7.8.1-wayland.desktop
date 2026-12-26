@@ -1,6 +1,0 @@
-[Desktop Entry]
-Name=Unity 7.8.1 (Wayland)
-Comment=Native Wayland Unity 7.8.1 desktop (zero X11, zero Lomiri, 100% Unity 7.5 UI with virtual desktops & 3/4-finger gestures)
-Exec=/opt/unity-7.8/bin/unity-7.8-wayland-session
-Type=Application
-DesktopNames=Unity;Unity78;Wayland;
