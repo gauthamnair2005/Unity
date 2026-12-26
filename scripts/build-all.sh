@@ -195,7 +195,7 @@ rsync -a "$ROOT/scopes/scope-definitions/" "$STAGE/share/unity/scopes/"
 install -m 644 "$ROOT/scopes/icons"/provider-*.svg "$STAGE/share/unity/icons/"
 install -m 644 "$ROOT/scopes/applications/unity-dash-music.desktop" "$STAGE/share/applications/unity-dash-music.desktop"
 
-echo "=== [6/6] Building Native Unity 7.8 Apps (Files, Desktop Backend, Clock, Calculator) ==="
+echo "=== [6/7] Building Native Unity 7.8.1 Apps (Files, Desktop, Notes, Archiver, Clock, Calculator, Tweak Tool) ==="
 valac -X -w --pkg gtk+-3.0 --pkg gio-2.0 --pkg gio-unix-2.0 --pkg gdk-3.0 \
   -o "$STAGE/bin/unity-files" \
   "$ROOT/apps/unity-files/unity-files.vala"
@@ -203,6 +203,14 @@ valac -X -w --pkg gtk+-3.0 --pkg gio-2.0 --pkg gio-unix-2.0 --pkg gdk-3.0 \
 valac -X -w --pkg gtk+-3.0 --pkg gio-2.0 --pkg gio-unix-2.0 --pkg gdk-3.0 --pkg cairo --pkg gtk-layer-shell-0 \
   -o "$STAGE/libexec/unity-desktop" \
   "$ROOT/apps/unity-files/unity-desktop.vala"
+
+valac -X -w --pkg gtk+-3.0 --pkg gio-2.0 --pkg gdk-3.0 \
+  -o "$STAGE/bin/unity-notes" \
+  "$ROOT/apps/unity-notes/unity-notes.vala"
+
+valac -X -w --pkg gtk+-3.0 --pkg gio-2.0 --pkg gdk-3.0 \
+  -o "$STAGE/bin/unity-archiver" \
+  "$ROOT/apps/unity-archiver/unity-archiver.vala"
 
 valac -X -w --pkg gtk+-3.0 --pkg gio-2.0 --pkg gdk-3.0 --pkg cairo --pkg json-glib-1.0 --pkg libnotify --pkg libcanberra --pkg libcanberra-gtk \
   -X -lcanberra-gtk3 -X -lm \
@@ -220,6 +228,7 @@ valac -X -w --pkg gtk+-3.0 --pkg gio-2.0 --pkg gdk-3.0 --pkg json-glib-1.0 \
   "$ROOT/apps/unity-tweak-tool/unity-tweak-tool.vala"
 
 install -m 755 "$ROOT/apps/unity-gestures/unity-78-gestures" "$STAGE/libexec/unity-78-gestures"
+install -m 755 "$ROOT/session/unity-78-session-manager" "$STAGE/libexec/unity-78-session-manager"
 
 echo "=== [7/7] Building Native Rust Wayland Compositor (unity-compositor, Smithay 0.7) ==="
 (
@@ -230,6 +239,8 @@ echo "=== [7/7] Building Native Rust Wayland Compositor (unity-compositor, Smith
 install -m 755 "$ROOT/wayland/unity-7.8-wayland-session" "$STAGE/bin/unity-7.8-wayland-session"
 
 install -m 644 "$ROOT/apps/applications"/unity-*.desktop "$STAGE/share/applications/"
+install -m 644 "$ROOT/apps/unity-notes/unity-notes.desktop" "$STAGE/share/applications/"
+install -m 644 "$ROOT/apps/unity-archiver/unity-archiver.desktop" "$STAGE/share/applications/"
 install -d "$STAGE/etc/xdg/autostart"
 install -m 644 "$ROOT/session/autostart/nemo-unity-autostart.desktop" "$STAGE/etc/xdg/autostart/nemo-unity-autostart.desktop"
 

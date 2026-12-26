@@ -635,6 +635,13 @@ void Launcher::SetupRenderArg(AbstractLauncherIcon::Ptr const& icon, RenderArg& 
     if (icon == model_->Selection())
       arg.keyboard_nav_hl = true;
   }
+  else if (hovered_ && icon && icon == icon_under_mouse_)
+  {
+    // Crisp Unity 7.8 hover effect: luminous tile backlight, soft halo glow, and subtle highlight ring
+    arg.backlight_intensity = std::max(arg.backlight_intensity, 0.88f);
+    arg.glow_intensity = std::max(arg.glow_intensity, 0.45f);
+    arg.keyboard_nav_hl = true;
+  }
 }
 
 void Launcher::FillRenderArg(AbstractLauncherIcon::Ptr const& icon,
@@ -652,6 +659,12 @@ void Launcher::FillRenderArg(AbstractLauncherIcon::Ptr const& icon,
 
   // reset z
   center.z = 0;
+
+  // Subtle 3D perspective lift/zoom on hovered Launcher icon
+  if (hovered_ && !IsInKeyNavMode() && icon && icon == icon_under_mouse_ && icon != drag_icon_)
+  {
+    center.z = -52.0f;
+  }
 
   float size_modifier = icon->GetQuirkProgress(AbstractLauncherIcon::Quirk::VISIBLE, monitor());
   if (size_modifier < 1.0f)

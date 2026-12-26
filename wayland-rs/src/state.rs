@@ -37,7 +37,7 @@ use smithay::delegate_viewporter;
 use smithay::delegate_xdg_decoration;
 use smithay::delegate_xdg_shell;
 use smithay::desktop::{PopupManager, Space, Window, WindowSurfaceType};
-use smithay::input::keyboard::{FilterResult, Keysym, XkbConfig};
+use smithay::input::keyboard::{FilterResult, Keycode, Keysym, XkbConfig};
 use smithay::input::pointer::{
     AxisFrame, ButtonEvent, CursorImageStatus, CursorImageSurfaceData, MotionEvent,
 };
@@ -1054,7 +1054,7 @@ impl UnityState {
                     ptr.frame(self);
                 }
             }
-            // Native 3-Finger & 4-Finger libinput Touchpad Gestures!
+            // Native 3-Finger & 4-Finger libinput Touchpad Gestures (reads ~/.config/unity-7.8/gestures.json live!)
             InputEvent::GestureSwipeBegin { event, .. } => {
                 self.swipe_fingers = event.fingers();
                 self.swipe_dx = 0.0;
@@ -1067,21 +1067,18 @@ impl UnityState {
             }
             InputEvent::GestureSwipeEnd { event, .. } => {
                 if !event.cancelled() && (self.swipe_fingers == 3 || self.swipe_fingers == 4) {
-                    if self.swipe_dx.abs() > 35.0 || self.swipe_dy.abs() > 35.0 {
-                        let act = if self.swipe_fingers == 3 {
-                            if self.swipe_dy.abs() > self.swipe_dx.abs() {
-                                if self.swipe_dy < 0.0 { "toggle-expo" } else { "show-desktop" }
-                            } else {
-                                "cycle-window"
-                            }
-                        } else if self.swipe_dx.abs() > self.swipe_dy.abs() {
-                            if self.swipe_dx > 0.0 { "desktop-prev" } else { "desktop-next" }
+                    if self.swipe_dx.abs() > 26.0 || self.swipe_dy.abs() > 26.0 {
+                        let dir = if self.swipe_dx.abs() > self.swipe_dy.abs() {
+                            if self.swipe_dx > 0.0 { "right" } else { "left" }
                         } else if self.swipe_dy < 0.0 {
-                            "toggle-expo"
+                            "up"
                         } else {
-                            "toggle-dash"
+                            "down"
                         };
-                        self.handle_wm_action(act);
+                        let key = format!("swipe_{}_{}", self.swipe_fingers, dir);
+                        if let Some(act) = self.resolve_gesture_action(&key) {
+                            self.handle_wm_action(&act);
+                        }
                     }
                 }
                 self.swipe_fingers = 0;
@@ -1094,10 +1091,14 @@ impl UnityState {
             }
             InputEvent::GesturePinchEnd { event, .. } => {
                 if !event.cancelled() {
-                    if self.pinch_scale < 0.78 {
-                        self.handle_wm_action("toggle-expo");
-                    } else if self.pinch_scale > 1.28 {
-                        self.handle_wm_action("toggle-dash");
+                    if self.pinch_scale < 0.80 {
+                        if let Some(act) = self.resolve_gesture_action("pinch_in") {
+                            self.handle_wm_action(&act);
+                        }
+                    } else if self.pinch_scale > 1.24 {
+                        if let Some(act) = self.resolve_gesture_action("pinch_out") {
+                            self.handle_wm_action(&act);
+                        }
                     }
                 }
                 self.pinch_scale = 1.0;
@@ -1388,39 +1389,77 @@ impl UnityState {
         }
     }
 
+    fn resolve_gesture_action(&self, key: &str) -> Option<String> {
+        let defaults = |k: &str| -> &'static str {
+            match k {
+                "swipe_3_up" => "overview",
+                "swipe_3_down" => "show-desktop",
+                "swipe_3_left" => "next-window",
+                "swipe_3_right" => "prev-window",
+                "swipe_4_left" => "desktop-next",
+                "swipe_4_right" => "desktop-prev",
+                "swipe_4_up" => "expo",
+                "swipe_4_down" => "toggle-dash",
+                "pinch_in" => "expo",
+                "pinch_out" => "toggle-dash",
+                _ => "none",
+            }
+        };
+        let home = std::env::var("HOME").unwrap_or_default();
+        let cfg_path = format!("{home}/.config/unity-7.8/gestures.json");
+        if let Ok(raw) = std::fs::read_to_string(&cfg_path) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if val.get("enabled").and_then(|v| v.as_str()) == Some("false") {
+                    return None;
+                }
+                if let Some(act) = val.get(key).and_then(|v| v.as_str()) {
+                    if act == "none" || act.is_empty() {
+                        return None;
+                    }
+                    return Some(act.to_string());
+                }
+            }
+        }
+        let d = defaults(key);
+        if d == "none" { None } else { Some(d.to_string()) }
+    }
+
+    fn send_key_combo(&mut self, evdev_codes: &[u32]) {
+        let Some(kb) = self.seat.get_keyboard() else { return };
+        let t = self.start_time.elapsed().as_millis() as u32;
+        for &c in evdev_codes {
+            let serial = SERIAL_COUNTER.next_serial();
+            kb.input::<(), _>(self, Keycode::from(c + 8), KeyState::Pressed, serial, t, |_, _, _| {
+                FilterResult::Forward
+            });
+        }
+        for &c in evdev_codes.iter().rev() {
+            let serial = SERIAL_COUNTER.next_serial();
+            kb.input::<(), _>(self, Keycode::from(c + 8), KeyState::Released, serial, t + 12, |_, _, _| {
+                FilterResult::Forward
+            });
+        }
+    }
+
     fn handle_wm_action(&mut self, act: &str) {
         if act == "logout" {
             self.running = false;
             return;
         }
-        // In --host-unity mode, forward native Wayland libinput 3/4-finger gestures directly
-        // to REAL Compiz & Unity 7.8 D-Bus (Expo, Scale, Wall, Show Desktop, Dash)!
+        // In --host-unity mode, dispatch native Wayland libinput 3/4-finger gestures directly
+        // as real wl_keyboard shortcuts to Compiz + Unity 7.8 (0ms latency, zero D-Bus plugin needed!):
+        // evdev codes: Ctrl=29, Shift=42, Alt=56, Super=125, Tab=15, W=17, S=31, D=32, Left=105, Right=106
         if self.host_unity_mode {
-            let disp = self.hosted_x_display.clone().unwrap_or_else(|| ":10".to_string());
-            let xauth_prefix = self
-                .hosted_x_auth
-                .as_ref()
-                .map(|p| format!("XAUTHORITY='{p}' "))
-                .unwrap_or_default();
             match act {
-                "toggle-dash" => spawn_detached(&format!(
-                    "{xauth_prefix}DISPLAY={disp} gdbus call --session --dest com.canonical.Unity --object-path /com/canonical/Unity/Dash --method com.canonical.Unity.Dash.Toggle"
-                )),
-                "toggle-expo" => spawn_detached(&format!(
-                    "{xauth_prefix}DISPLAY={disp} gdbus call --session --dest org.freedesktop.compiz --object-path /org/freedesktop/compiz/expo/screen0/expo_key --method org.freedesktop.compiz.activate root int32:0"
-                )),
-                "show-desktop" => spawn_detached(&format!(
-                    "{xauth_prefix}DISPLAY={disp} gdbus call --session --dest org.freedesktop.compiz --object-path /org/freedesktop/compiz/core/screen0/show_desktop_key --method org.freedesktop.compiz.activate root int32:0"
-                )),
-                "desktop-next" => spawn_detached(&format!(
-                    "{xauth_prefix}DISPLAY={disp} gdbus call --session --dest org.freedesktop.compiz --object-path /org/freedesktop/compiz/wall/screen0/right_key --method org.freedesktop.compiz.activate root int32:0"
-                )),
-                "desktop-prev" => spawn_detached(&format!(
-                    "{xauth_prefix}DISPLAY={disp} gdbus call --session --dest org.freedesktop.compiz --object-path /org/freedesktop/compiz/wall/screen0/left_key --method org.freedesktop.compiz.activate root int32:0"
-                )),
-                "cycle-window" => spawn_detached(&format!(
-                    "{xauth_prefix}DISPLAY={disp} gdbus call --session --dest org.freedesktop.compiz --object-path /org/freedesktop/compiz/scale/screen0/initiate_key --method org.freedesktop.compiz.activate root int32:0"
-                )),
+                "toggle-dash" => self.send_key_combo(&[125]),                 // Super
+                "toggle-hud" => self.send_key_combo(&[56]),                   // Alt
+                "overview" | "scale" => self.send_key_combo(&[125, 17]),      // Super+W (Scale/Spread)
+                "expo" | "toggle-expo" => self.send_key_combo(&[125, 31]),    // Super+S (Expo)
+                "show-desktop" => self.send_key_combo(&[29, 125, 32]),        // Ctrl+Super+D
+                "desktop-next" => self.send_key_combo(&[29, 56, 106]),        // Ctrl+Alt+Right
+                "desktop-prev" => self.send_key_combo(&[29, 56, 105]),        // Ctrl+Alt+Left
+                "next-window" | "cycle-window" => self.send_key_combo(&[56, 15]), // Alt+Tab
+                "prev-window" => self.send_key_combo(&[56, 42, 15]),          // Alt+Shift+Tab
                 _ => {}
             }
             return;

@@ -20,6 +20,7 @@ fi
 install -d "$PREFIX/bin" "$PREFIX/libexec" "$PREFIX/etc/compizconfig" "$PREFIX/etc/xdg/autostart" "$PREFIX/lib/compiz" "$PREFIX/share/compiz"
 install -m 755 "$ROOT/session/unity-7.8-session" "$PREFIX/bin/unity-7.8-session"
 install -m 755 "$ROOT/session/unity-7.8-compiz-launcher" "$PREFIX/libexec/unity-7.8-compiz-launcher"
+install -m 755 "$ROOT/session/unity-78-session-manager" "$PREFIX/libexec/unity-78-session-manager"
 install -m 644 "$ROOT/session/unity-7.8.conf" "$PREFIX/etc/compizconfig/config"
 install -m 644 "$ROOT/session/unity-7.8.ini" "$PREFIX/etc/compizconfig/unity-7.8.ini"
 install -m 644 "$ROOT/session/autostart/nemo-unity-autostart.desktop" "$PREFIX/etc/xdg/autostart/nemo-unity-autostart.desktop"
@@ -68,10 +69,10 @@ if id "$TARGET_USER" >/dev/null 2>&1; then
   chown -R "$TARGET_USER:$TARGET_USER" "$PREFIX"
 fi
 
-# LightDM X11 + Native Rust Wayland session entries (distinct from Host 'unity.desktop' and Bleeding Edge 'unity-legacy.desktop')
-install -d /usr/share/xsessions /usr/share/wayland-sessions
-install -m 644 "$ROOT/session/unity-7.8.desktop" /usr/share/xsessions/unity-7.8.desktop
-rm -f /usr/share/wayland-sessions/unity-7.8.1-wayland.desktop
+# Unified Unity 7.8 Wayland DRM/KMS + hardware GLAMOR Xwayland session
+# (Pure X11 Unity 7.8 session is phased out; Host 'unity.desktop' and Bleeding Edge 'unity-legacy.desktop' remain untouched!)
+install -d /usr/share/wayland-sessions
+rm -f /usr/share/xsessions/unity-7.8.desktop /usr/share/wayland-sessions/unity-7.8.1-wayland.desktop
 install -m 644 "$ROOT/wayland/unity-7.8-wayland.desktop" /usr/share/wayland-sessions/unity-7.8-wayland.desktop
 install -m 755 "$ROOT/wayland/unity-7.8-wayland-session" "$PREFIX/bin/unity-7.8-wayland-session"
 install -m 755 "$ROOT/apps/unity-gestures/unity-78-gestures" "$PREFIX/libexec/unity-78-gestures"

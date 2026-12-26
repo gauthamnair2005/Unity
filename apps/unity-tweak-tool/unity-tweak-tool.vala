@@ -84,7 +84,7 @@ namespace UnityTweak {
         }
 
         private void load_defaults () {
-            /* Default Windows 10/11-style 3- & 4-finger gestures */
+            /* Default 3- & 4-finger multi-touch touchpad gestures */
             gesture_map["enabled"] = "true";
             gesture_map["swipe_3_up"] = "overview";
             gesture_map["swipe_3_down"] = "show-desktop";
@@ -108,9 +108,11 @@ namespace UnityTweak {
             tweak_map["desktops_vsize"] = "2";
             tweak_map["animations_enabled"] = "true";
             tweak_map["animation_style"] = "Glide";
-            tweak_map["animation_duration_ms"] = "220";
+            tweak_map["animation_duration_ms"] = "200";
             tweak_map["window_snapping"] = "true";
             tweak_map["window_shadows"] = "true";
+            tweak_map["show_desktop_icons"] = "true";
+            tweak_map["desktop_icon_spacing"] = "4";
         }
 
         private void load_json_map (string path, HashTable<string, string> target) {
@@ -153,9 +155,6 @@ namespace UnityTweak {
             save_json_map (tweak_path, tweak_map);
             save_json_map (gestures_path, gesture_map);
             try {
-                Process.spawn_command_line_async ("/opt/unity-7.8/libexec/unity-78-wl-apply-config");
-            } catch (Error e) {}
-            try {
                 Process.spawn_command_line_async ("pkill -HUP -f unity-78-gestures");
             } catch (Error e) {}
         }
@@ -193,7 +192,7 @@ namespace UnityTweak {
                 dlg.transient_for = this;
                 dlg.program_name = "Unity Tweak Tool";
                 dlg.version = "7.8.1";
-                dlg.comments = "Revamped native GTK3 configuration suite for Unity 7.8.1 (Wayland & X11)";
+                dlg.comments = "Native GTK3 configuration suite for Unity 7.8.1";
                 dlg.logo_icon_name = "preferences-desktop";
                 dlg.run ();
                 dlg.destroy ();
@@ -426,7 +425,7 @@ namespace UnityTweak {
         }
 
         private Gtk.Widget build_gestures_page () {
-            var p = make_page ("3-Finger & 4-Finger Touchpad Gestures", "Windows 10/11-style multi-touch touchpad gestures across both Wayland and X11.");
+            var p = make_page ("3-Finger & 4-Finger Touchpad Gestures", "Configure smooth multi-touch touchpad gestures handled natively by the Unity 7.8 Wayland compositor.");
 
             var sw_en = new Gtk.Switch ();
             sw_en.active = (gesture_map["enabled"] != "false");
@@ -452,7 +451,7 @@ namespace UnityTweak {
             add_row (p, "Pinch In (2/3 Fingers)", make_gesture_combo ("pinch_in"));
             add_row (p, "Pinch Out (2/3 Fingers)", make_gesture_combo ("pinch_out"));
 
-            var note = new Gtk.Label ("Note: Under Unity 7.8.1 (Wayland), 3- & 4-finger gestures are handled natively by the Wayland compositor (libinput) with zero extra permissions. Under X11, ensure your user is in the 'input' group (sudo usermod -aG input $USER) for unity-78-gestures.");
+            var note = new Gtk.Label ("Changes apply immediately — the Rust Wayland compositor reads ~/.config/unity-7.8/gestures.json live on every touchpad gesture.");
             note.wrap = true;
             note.halign = Gtk.Align.START;
             note.get_style_context ().add_class ("dim-label");
@@ -577,30 +576,61 @@ namespace UnityTweak {
         }
 
         private Gtk.Widget build_desktop_files_page () {
-            var p = make_page ("Desktop & Unity 7.8.1 System", "Quick access to Unity 7.8.1 native apps and session tools.");
+            var p = make_page ("Desktop & Unity 7.8.1 System", "Control desktop icons, spacing, and native Unity 7.8.1 applications.");
 
-            string session_type = Environment.get_variable ("XDG_SESSION_TYPE") ?? "x11";
-            var st = new Gtk.Label (@"Active Display Protocol: $(session_type.up ())   •   Unity 7.8.1");
+            var sw_icons = new Gtk.Switch ();
+            sw_icons.active = (tweak_map["show_desktop_icons"] != "false");
+            sw_icons.notify["active"].connect (() => {
+                tweak_map["show_desktop_icons"] = sw_icons.active ? "true" : "false";
+                notify_wayland_reload ();
+            });
+            add_row (p, "Show Desktop Icons (Files, Home & Trash)", sw_icons);
+
+            var sc_sp = new Gtk.Scale.with_range (Gtk.Orientation.HORIZONTAL, 0, 24, 2);
+            sc_sp.set_size_request (200, -1);
+            sc_sp.set_value (double.parse (tweak_map["desktop_icon_spacing"] ?? "4"));
+            sc_sp.value_changed.connect (() => {
+                tweak_map["desktop_icon_spacing"] = ((int) sc_sp.get_value ()).to_string ();
+                notify_wayland_reload ();
+            });
+            add_row (p, "Desktop Icon Spacing (px)", sc_sp);
+
+            p.pack_start (new Gtk.Separator (Gtk.Orientation.HORIZONTAL), false, false, 6);
+
+            bool wl_hosted = (Environment.get_variable ("UNITY_78_WAYLAND_HOSTED") == "1");
+            string mode_str = wl_hosted ? "Wayland DRM/KMS + Hardware GLAMOR" : "Legacy X11";
+            var st = new Gtk.Label (@"Active Display Stack: $mode_str   •   Unity 7.8.1");
             st.halign = Gtk.Align.START;
-            p.pack_start (st, false, false, 6);
+            p.pack_start (st, false, false, 4);
 
-            var b1 = new Gtk.Button.with_label ("Open Unity 7.8.1 System Settings");
-            b1.clicked.connect (() => {
-                try { Process.spawn_command_line_async ("/opt/unity-7.8/bin/unity-control-center"); } catch (Error e) {}
-            });
-            p.pack_start (b1, false, false, 4);
+            var app_grid = new Gtk.Grid ();
+            app_grid.column_spacing = 8;
+            app_grid.row_spacing = 8;
+            app_grid.column_homogeneous = true;
 
-            var b2 = new Gtk.Button.with_label ("Open Unity Files");
-            b2.clicked.connect (() => {
-                try { Process.spawn_command_line_async ("/opt/unity-7.8/bin/unity-files"); } catch (Error e) {}
-            });
-            p.pack_start (b2, false, false, 4);
+            var b1 = new Gtk.Button.with_label ("System Settings");
+            b1.clicked.connect (() => { try { Process.spawn_command_line_async ("/opt/unity-7.8/bin/unity-control-center"); } catch (Error e) {} });
+            app_grid.attach (b1, 0, 0, 1, 1);
 
-            var b3 = new Gtk.Button.with_label ("Restart Unity Desktop Backend");
-            b3.clicked.connect (() => {
+            var b2 = new Gtk.Button.with_label ("Unity Files");
+            b2.clicked.connect (() => { try { Process.spawn_command_line_async ("/opt/unity-7.8/bin/unity-files"); } catch (Error e) {} });
+            app_grid.attach (b2, 1, 0, 1, 1);
+
+            var b3 = new Gtk.Button.with_label ("Unity Notes");
+            b3.clicked.connect (() => { try { Process.spawn_command_line_async ("/opt/unity-7.8/bin/unity-notes"); } catch (Error e) {} });
+            app_grid.attach (b3, 0, 1, 1, 1);
+
+            var b4 = new Gtk.Button.with_label ("Archive Manager");
+            b4.clicked.connect (() => { try { Process.spawn_command_line_async ("/opt/unity-7.8/bin/unity-archiver"); } catch (Error e) {} });
+            app_grid.attach (b4, 1, 1, 1, 1);
+
+            p.pack_start (app_grid, false, false, 6);
+
+            var b5 = new Gtk.Button.with_label ("Restart Unity Desktop Backend");
+            b5.clicked.connect (() => {
                 try { Process.spawn_command_line_async ("systemctl --user restart unity-78-desktop.service"); } catch (Error e) {}
             });
-            p.pack_start (b3, false, false, 4);
+            p.pack_start (b5, false, false, 4);
 
             return p;
         }

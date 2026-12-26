@@ -1,0 +1,12 @@
+[Unit]
+Description=Unity 7.8 Session Manager D-Bus Bridge (Logout/Shutdown/Reboot/Suspend)
+PartOf=graphical-session.target
+Before=unity-78-indicator-session.service unity-78-shell.service
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/unity-7.8/libexec/unity-78-session-manager
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=unity-78-session.target

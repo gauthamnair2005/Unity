@@ -689,6 +689,48 @@ namespace UnityFiles {
             return res;
         }
 
+        private bool is_archive_file (File f) {
+            string name = (f.get_basename () ?? "").down ();
+            return name.has_suffix (".zip") || name.has_suffix (".tar") ||
+                   name.has_suffix (".tar.gz") || name.has_suffix (".tgz") ||
+                   name.has_suffix (".tar.bz2") || name.has_suffix (".tar.xz") ||
+                   name.has_suffix (".tar.zst") || name.has_suffix (".7z") || name.has_suffix (".rar");
+        }
+
+        private void spawn_app (string[] argv) {
+            try {
+                Process.spawn_async (current_dir.get_path () ?? Environment.get_home_dir (),
+                    argv, Environ.get (), SpawnFlags.SEARCH_PATH, null, null);
+            } catch (Error e) {
+                show_error ("Launch Failed", e.message);
+            }
+        }
+
+        private void open_file_smart (File f) {
+            string? p = f.get_path ();
+            if (p != null && is_archive_file (f)) {
+                spawn_app ({ "/opt/unity-7.8/bin/unity-archiver", p });
+                return;
+            }
+            try {
+                var info = f.query_info ("standard::type,standard::content-type", FileQueryInfoFlags.NONE, null);
+                if (info.get_file_type () == FileType.DIRECTORY) {
+                    navigate_to (f, true);
+                    return;
+                }
+                string ctype = info.get_content_type () ?? "";
+                if (p != null && ctype.has_prefix ("text/")) {
+                    spawn_app ({ "/opt/unity-7.8/bin/unity-notes", p });
+                    return;
+                }
+            } catch (Error e) {}
+            try {
+                AppInfo.launch_default_for_uri (f.get_uri (), null);
+            } catch (Error e) {
+                show_error ("Unable to Open File", e.message);
+            }
+        }
+
         private void open_tree_path (Gtk.TreePath path) {
             Gtk.TreeIter iter;
             if (!sort_model.get_iter (out iter, path)) return;
@@ -699,11 +741,7 @@ namespace UnityFiles {
             if (is_dir) {
                 navigate_to (f, true);
             } else {
-                try {
-                    AppInfo.launch_default_for_uri (uri, null);
-                } catch (Error e) {
-                    show_error ("Unable to Open File", e.message);
-                }
+                open_file_smart (f);
             }
         }
 
@@ -767,26 +805,59 @@ namespace UnityFiles {
             if (sel.length > 0) {
                 add_menu_item (menu, "_Open", null, 0, 0, () => {
                     for (uint i = 0; i < sel.length; i++) {
-                        try {
-                            var info = sel[i].query_info ("standard::type", FileQueryInfoFlags.NONE, null);
-                            if (info.get_file_type () == FileType.DIRECTORY && sel.length == 1) {
-                                navigate_to (sel[i], true);
-                            } else {
-                                AppInfo.launch_default_for_uri (sel[i].get_uri (), null);
-                            }
-                        } catch (Error e) {}
+                        open_file_smart (sel[i]);
                     }
+                });
+                if (sel.length == 1) {
+                    bool single_is_dir = false;
+                    try {
+                        var info = sel[0].query_info ("standard::type", FileQueryInfoFlags.NONE, null);
+                        single_is_dir = (info.get_file_type () == FileType.DIRECTORY);
+                    } catch (Error e) {}
+                    if (single_is_dir) {
+                        add_menu_item (menu, "Open in New _Window", null, 0, 0, () => {
+                            var win = new FileManagerWindow (application, sel[0]);
+                            win.show_all ();
+                        });
+                        add_menu_item (menu, "Open in _Terminal", null, 0, 0, () => open_in_terminal (sel[0]));
+                    } else if (sel[0].get_path () != null) {
+                        add_menu_item (menu, "Open with Unity _Notes", null, 0, 0, () => {
+                            spawn_app ({ "/opt/unity-7.8/bin/unity-notes", sel[0].get_path () });
+                        });
+                    }
+                    if (sel[0].get_path () != null && is_archive_file (sel[0])) {
+                        add_menu_item (menu, "_Extract Here", null, 0, 0, () => {
+                            spawn_app ({ "/opt/unity-7.8/bin/unity-archiver", "--extract-here", sel[0].get_path () });
+                        });
+                        add_menu_item (menu, "Open in _Archive Manager…", null, 0, 0, () => {
+                            spawn_app ({ "/opt/unity-7.8/bin/unity-archiver", sel[0].get_path () });
+                        });
+                    }
+                }
+                add_menu_item (menu, "_Compress…", null, 0, 0, () => {
+                    string[] argv = { "/opt/unity-7.8/bin/unity-archiver", "--compress" };
+                    for (uint i = 0; i < sel.length; i++) {
+                        if (sel[i].get_path () != null) argv += sel[i].get_path ();
+                    }
+                    if (argv.length > 2) spawn_app (argv);
                 });
                 menu.append (new Gtk.SeparatorMenuItem ());
                 add_menu_item (menu, "Cu_t", null, 0, 0, () => action_clipboard_copy (true));
                 add_menu_item (menu, "_Copy", null, 0, 0, () => action_clipboard_copy (false));
+                add_menu_item (menu, "Copy _Path", null, 0, 0, () => action_copy_paths ());
+                add_menu_item (menu, "_Duplicate", null, 0, 0, () => action_duplicate ());
                 if (sel.length == 1) {
                     add_menu_item (menu, "_Rename…", null, 0, 0, () => action_rename ());
                 }
                 add_menu_item (menu, "Move to _Trash", null, 0, 0, () => action_trash (false));
+                add_menu_item (menu, "Delete _Permanently", null, 0, 0, () => action_trash (true));
                 menu.append (new Gtk.SeparatorMenuItem ());
                 add_menu_item (menu, "_Properties", null, 0, 0, () => action_properties ());
             } else {
+                if (current_dir.get_uri ().has_prefix ("trash://")) {
+                    add_menu_item (menu, "_Empty Trash", null, 0, 0, () => action_empty_trash ());
+                    menu.append (new Gtk.SeparatorMenuItem ());
+                }
                 add_menu_item (menu, "New _Folder…", null, 0, 0, () => action_new_folder ());
                 add_menu_item (menu, "New _Document…", null, 0, 0, () => action_new_document ());
                 menu.append (new Gtk.SeparatorMenuItem ());
@@ -807,6 +878,18 @@ namespace UnityFiles {
 
             if (ctrl && ev.keyval == Gdk.Key.f) {
                 toggle_search (!btn_search.active);
+                return true;
+            }
+            if (ctrl && ev.keyval == Gdk.Key.d) {
+                action_duplicate ();
+                return true;
+            }
+            if (ctrl && shift && (ev.keyval == Gdk.Key.C || ev.keyval == Gdk.Key.c)) {
+                action_copy_paths ();
+                return true;
+            }
+            if (ev.keyval == Gdk.Key.F2) {
+                action_rename ();
                 return true;
             }
             if (ev.keyval == Gdk.Key.Delete) {
@@ -868,6 +951,65 @@ namespace UnityFiles {
             }
         }
 
+        private void delete_recursive (File f) throws Error {
+            var info = f.query_info ("standard::type", FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+            if (info.get_file_type () == FileType.DIRECTORY) {
+                var en = f.enumerate_children ("standard::name", FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+                FileInfo? child_info;
+                while ((child_info = en.next_file (null)) != null) {
+                    delete_recursive (f.get_child (child_info.get_name ()));
+                }
+            }
+            f.delete (null);
+        }
+
+        private void copy_recursive_dup (File src, File dst) throws Error {
+            var info = src.query_info ("standard::type", FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+            if (info.get_file_type () == FileType.DIRECTORY) {
+                dst.make_directory_with_parents (null);
+                var en = src.enumerate_children ("standard::name", FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+                FileInfo? ci;
+                while ((ci = en.next_file (null)) != null) {
+                    copy_recursive_dup (src.get_child (ci.get_name ()), dst.get_child (ci.get_name ()));
+                }
+            } else {
+                src.copy (dst, FileCopyFlags.NONE, null, null);
+            }
+        }
+
+        private void action_copy_paths () {
+            var sel = get_selected_files ();
+            if (sel.length == 0) return;
+            var sb = new StringBuilder ();
+            for (uint i = 0; i < sel.length; i++) {
+                if (i > 0) sb.append ("\n");
+                sb.append (sel[i].get_path () ?? sel[i].get_uri ());
+            }
+            Gtk.Clipboard.get (Gdk.SELECTION_CLIPBOARD).set_text (sb.str, -1);
+            status_label.label = @"Copied $(sel.length) path(s) to clipboard";
+        }
+
+        private void action_duplicate () {
+            var sel = get_selected_files ();
+            if (sel.length == 0) return;
+            for (uint i = 0; i < sel.length; i++) {
+                string base_name = sel[i].get_basename () ?? "copy";
+                var parent = sel[i].get_parent () ?? current_dir;
+                string cand_name = @"$base_name (copy)";
+                int n = 2;
+                while (parent.get_child (cand_name).query_exists ()) {
+                    cand_name = @"$base_name (copy $n)";
+                    n++;
+                }
+                try {
+                    copy_recursive_dup (sel[i], parent.get_child (cand_name));
+                } catch (Error e) {
+                    show_error ("Duplicate Failed", e.message);
+                }
+            }
+            reload_directory ();
+        }
+
         private void action_trash (bool permanent) {
             var sel = get_selected_files ();
             if (sel.length == 0) return;
@@ -880,7 +1022,7 @@ namespace UnityFiles {
             }
             for (uint i = 0; i < sel.length; i++) {
                 try {
-                    if (permanent) sel[i].delete (null);
+                    if (permanent) delete_recursive (sel[i]);
                     else sel[i].trash (null);
                 } catch (Error e) {
                     show_error ("Delete Failed", e.message);

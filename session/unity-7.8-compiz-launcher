@@ -40,4 +40,17 @@ fi
 dconf write /org/compiz/profiles/unity-7.8/plugins/unityshell/show-hud "'<Alt>'" 2>/dev/null || true
 gsettings set com.canonical.Unity integrated-menus false 2>/dev/null || true
 
+# Enable smooth classic Unity 7.8 window & workspace animations if not yet configured
+if [[ -z "$(dconf read /org/compiz/profiles/unity-7.8/plugins/animation/open-effects 2>/dev/null || true)" ]]; then
+  dconf write /org/compiz/profiles/unity-7.8/plugins/animation/open-effects "['animation:Glide 2', 'animation:Fade', 'animation:Fade']" 2>/dev/null || true
+  dconf write /org/compiz/profiles/unity-7.8/plugins/animation/open-durations "[200, 140, 120]" 2>/dev/null || true
+  dconf write /org/compiz/profiles/unity-7.8/plugins/animation/close-effects "['animation:Glide 2', 'animation:Fade', 'animation:Fade']" 2>/dev/null || true
+  dconf write /org/compiz/profiles/unity-7.8/plugins/animation/close-durations "[180, 120, 100]" 2>/dev/null || true
+  dconf write /org/compiz/profiles/unity-7.8/plugins/animation/minimize-effects "['animation:Zoom']" 2>/dev/null || true
+  dconf write /org/compiz/profiles/unity-7.8/plugins/animation/minimize-durations "[200]" 2>/dev/null || true
+  dconf write /org/compiz/profiles/unity-7.8/plugins/wall/slide-duration "0.28" 2>/dev/null || true
+  dconf write /org/compiz/profiles/unity-7.8/plugins/expo/zoom-time "0.3" 2>/dev/null || true
+  dconf write /org/compiz/profiles/unity-7.8/plugins/scale/timestep "1.2" 2>/dev/null || true
+fi
+
 exec /usr/bin/compiz --replace

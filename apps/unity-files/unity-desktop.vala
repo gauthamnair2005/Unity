@@ -1,13 +1,13 @@
 /*
- * Unity 7.8 Desktop Backend — Native GTK3 + GIO + gtk-layer-shell
+ * Unity 7.8.1 Desktop Backend — Native GTK3 + GIO + gtk-layer-shell
  *
- * Dual-display-server desktop surface:
- *  - X11 (Unity 7.8 X11): GDK_WINDOW_TYPE_HINT_DESKTOP, stick, keep_below
- *  - Wayland / Mir (Phase 2 ready): GTK_LAYER_SHELL_LAYER_BACKGROUND via libgtk-layer-shell
- *
- * Renders wallpaper from org.gnome.desktop.background, displays live ~/Desktop icons
- * plus Home & Trash, and provides the classic Unity 7 desktop context menu launching
- * Unity 7.8's own Control Center and Unity Files.
+ * Features:
+ *  - Renders wallpaper from org.gnome.desktop.background (auto-resizes cleanly)
+ *  - Tight, classic Ubuntu Unity 7 desktop icon grid (configurable spacing)
+ *  - Home & Trash (Recycle Bin) aligned to the bottom-right corner like classic Ubuntu
+ *  - Toggleable Desktop Icons (live-synced with ~/.config/unity-7.8/tweak.json & context menu)
+ *  - Full desktop right-click menu even when desktop icons are disabled
+ *  - Integrated with Unity Files, Unity Notes, Unity Archive Manager, and Control Center 7.8.1
  */
 
 using Gtk;
@@ -22,7 +22,7 @@ namespace UnityDesktop {
         NAME,
         URI,
         IS_DESKTOP_FILE,
-        IS_VIRTUAL,
+        IS_ARCHIVE,
         COUNT
     }
 
@@ -31,12 +31,23 @@ namespace UnityDesktop {
         private Gdk.Pixbuf? wallpaper_pixbuf = null;
         private Gdk.RGBA primary_color;
 
+        private Gtk.Overlay overlay;
+        private Gtk.ScrolledWindow sw;
         private Gtk.IconView icon_view;
         private Gtk.ListStore store;
+        private Gtk.Box corner_box;
+        private Gtk.EventBox home_tile;
+        private Gtk.EventBox trash_tile;
+
         private File desktop_dir;
         private FileMonitor? desktop_monitor = null;
+        private FileMonitor? cfg_monitor = null;
+        private string cfg_path;
 
         private bool using_layer_shell = false;
+        private bool show_icons = true;
+        private int icon_spacing = 4;
+        private int icon_px = 42;
 
         public DesktopWindow () {
             Object (type: Gtk.WindowType.TOPLEVEL, title: "Unity 7.8 Desktop");
@@ -50,26 +61,103 @@ namespace UnityDesktop {
                 queue_draw ();
             });
 
+            string cfg_dir = GLib.Path.build_filename (Environment.get_user_config_dir (), "unity-7.8");
+            DirUtils.create_with_parents (cfg_dir, 0755);
+            cfg_path = GLib.Path.build_filename (cfg_dir, "tweak.json");
+
             string dpath = Environment.get_user_special_dir (UserDirectory.DESKTOP)
                 ?? GLib.Path.build_filename (Environment.get_home_dir (), "Desktop");
             desktop_dir = File.new_for_path (dpath);
 
+            load_tweak_prefs ();
             configure_surface_backend ();
             build_ui ();
+            apply_icon_prefs ();
             load_wallpaper ();
             reload_desktop_icons ();
-            setup_monitor ();
+            setup_monitors ();
 
             draw.connect (on_draw_background);
+            button_press_event.connect (on_window_button_press);
 
             var screen = get_screen ();
             screen.size_changed.connect (() => update_geometry ());
             screen.monitors_changed.connect (() => update_geometry ());
         }
 
+        private void load_tweak_prefs () {
+            show_icons = true;
+            icon_spacing = 4;
+            if (!FileUtils.test (cfg_path, FileTest.IS_REGULAR)) return;
+            try {
+                string txt;
+                FileUtils.get_contents (cfg_path, out txt);
+                if (txt.contains ("\"show_desktop_icons\"") && txt.contains ("\"false\"")) {
+                    /* Precise line/key parse */
+                    foreach (var line in txt.split ("\n")) {
+                        if (line.contains ("\"show_desktop_icons\"")) {
+                            show_icons = !line.contains ("\"false\"");
+                        } else if (line.contains ("\"desktop_icon_spacing\"")) {
+                            var parts = line.split (":");
+                            if (parts.length >= 2) {
+                                string v = parts[1].replace ("\"", "").replace (",", "").strip ();
+                                int parsed = int.parse (v);
+                                if (parsed >= 0 && parsed <= 32) icon_spacing = parsed;
+                            }
+                        }
+                    }
+                } else {
+                    foreach (var line in txt.split ("\n")) {
+                        if (line.contains ("\"show_desktop_icons\"")) {
+                            show_icons = !line.contains ("\"false\"");
+                        } else if (line.contains ("\"desktop_icon_spacing\"")) {
+                            var parts = line.split (":");
+                            if (parts.length >= 2) {
+                                string v = parts[1].replace ("\"", "").replace (",", "").strip ();
+                                int parsed = int.parse (v);
+                                if (parsed >= 0 && parsed <= 32) icon_spacing = parsed;
+                            }
+                        }
+                    }
+                }
+            } catch (Error e) {}
+        }
+
+        private void save_show_icons_pref (bool val) {
+            show_icons = val;
+            string s = val ? "true" : "false";
+            string txt = "{}";
+            if (FileUtils.test (cfg_path, FileTest.IS_REGULAR)) {
+                try { FileUtils.get_contents (cfg_path, out txt); } catch (Error e) {}
+            }
+            if (txt.contains ("\"show_desktop_icons\"")) {
+                var sb = new StringBuilder ();
+                foreach (var line in txt.split ("\n")) {
+                    if (line.contains ("\"show_desktop_icons\"")) {
+                        bool has_comma = line.strip ().has_suffix (",");
+                        sb.append (@"  \"show_desktop_icons\" : \"$s\"$(has_comma ? "," : "")\n");
+                    } else {
+                        sb.append (line);
+                        sb.append ("\n");
+                    }
+                }
+                txt = sb.str.strip ();
+            } else {
+                int idx = txt.last_index_of ("}");
+                if (idx > 0) {
+                    string before = txt.substring (0, idx).strip ();
+                    string comma = (before.length > 1 && !before.has_suffix ("{") && !before.has_suffix (",")) ? "," : "";
+                    txt = @"$before$comma\n  \"show_desktop_icons\" : \"$s\"\n}\n";
+                } else {
+                    txt = @"{\n  \"show_desktop_icons\" : \"$s\"\n}\n";
+                }
+            }
+            try { FileUtils.set_contents (cfg_path, txt); } catch (Error e) {}
+            apply_icon_prefs ();
+        }
+
         private void configure_surface_backend () {
             if (GtkLayerShell.is_supported ()) {
-                /* Native Wayland / Mir layer-shell background surface (zero Lomiri!) */
                 using_layer_shell = true;
                 GtkLayerShell.init_for_window (this);
                 GtkLayerShell.set_layer (this, GtkLayerShell.Layer.BACKGROUND);
@@ -81,7 +169,6 @@ namespace UnityDesktop {
                 GtkLayerShell.set_anchor (this, GtkLayerShell.Edge.RIGHT, true);
                 GtkLayerShell.set_namespace (this, "unity-78-desktop");
             } else {
-                /* Classic X11 Desktop Window */
                 using_layer_shell = false;
                 set_type_hint (Gdk.WindowTypeHint.DESKTOP);
                 set_skip_taskbar_hint (true);
@@ -110,8 +197,78 @@ namespace UnityDesktop {
             queue_draw ();
         }
 
+        private Gtk.EventBox make_corner_tile (string icon_name, string label_text, string uri, bool is_trash) {
+            var eb = new Gtk.EventBox ();
+            eb.set_visible_window (false);
+            eb.get_style_context ().add_class ("unity-corner-tile");
+
+            var box = new Gtk.Box (Gtk.Orientation.VERTICAL, 2);
+            box.set_size_request (72, -1);
+            box.halign = Gtk.Align.CENTER;
+
+            var img = new Gtk.Image.from_pixbuf (load_icon_named (icon_name, icon_px));
+            box.pack_start (img, false, false, 0);
+
+            var lbl = new Gtk.Label (label_text);
+            lbl.get_style_context ().add_class ("unity-corner-label");
+            lbl.set_ellipsize (Pango.EllipsizeMode.END);
+            lbl.set_max_width_chars (12);
+            box.pack_start (lbl, false, false, 0);
+
+            eb.add (box);
+            eb.add_events (Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.ENTER_NOTIFY_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK);
+
+            eb.enter_notify_event.connect (() => {
+                eb.get_style_context ().add_class ("unity-corner-hover");
+                return false;
+            });
+            eb.leave_notify_event.connect (() => {
+                eb.get_style_context ().remove_class ("unity-corner-hover");
+                return false;
+            });
+
+            eb.button_press_event.connect ((ev) => {
+                icon_view.unselect_all ();
+                if (ev.button == 1 && ev.type == Gdk.EventType.DOUBLE_BUTTON_PRESS) {
+                    open_uri (uri, false);
+                    return true;
+                }
+                if (ev.button == 3) {
+                    var menu = new Gtk.Menu ();
+                    add_mi (menu, is_trash ? "_Open Trash" : "_Open Home", () => open_uri (uri, false));
+                    if (is_trash) {
+                        menu.append (new Gtk.SeparatorMenuItem ());
+                        add_mi (menu, "_Empty Trash", () => empty_trash ());
+                    }
+                    menu.show_all ();
+                    menu.popup_at_pointer (ev);
+                    return true;
+                }
+                return true;
+            });
+            return eb;
+        }
+
+        private void empty_trash () {
+            var dlg = new Gtk.MessageDialog (this, Gtk.DialogFlags.MODAL, Gtk.MessageType.WARNING,
+                Gtk.ButtonsType.NONE, "Empty all items from Trash?");
+            dlg.format_secondary_text ("All items in the Trash will be permanently deleted.");
+            dlg.add_button ("Cancel", Gtk.ResponseType.CANCEL);
+            dlg.add_button ("Empty Trash", Gtk.ResponseType.ACCEPT);
+            if (dlg.run () == Gtk.ResponseType.ACCEPT) {
+                try {
+                    var trash = File.new_for_uri ("trash:///");
+                    var en = trash.enumerate_children ("standard::name", FileQueryInfoFlags.NONE, null);
+                    FileInfo? info;
+                    while ((info = en.next_file (null)) != null) {
+                        try { trash.get_child (info.get_name ()).delete (null); } catch (Error e) {}
+                    }
+                } catch (Error e) {}
+            }
+            dlg.destroy ();
+        }
+
         private void build_ui () {
-            /* CSS for transparent IconView with crisp Unity 7 shadow text over any wallpaper */
             var css = new Gtk.CssProvider ();
             try {
                 css.load_from_data ("""
@@ -125,13 +282,28 @@ namespace UnityDesktop {
                     }
                     iconview.unity-desktop-icons {
                         color: #ffffff;
-                        text-shadow: 0 1px 3px rgba(0, 0, 0, 0.92), 0 0 6px rgba(0, 0, 0, 0.65);
+                        text-shadow: 0 1px 3px rgba(0, 0, 0, 0.94), 0 0 6px rgba(0, 0, 0, 0.72);
+                        font-size: 9.5pt;
                         font-weight: 500;
                     }
                     iconview.unity-desktop-icons:selected {
-                        background-color: rgba(233, 84, 32, 0.55);
+                        background-color: rgba(233, 84, 32, 0.58);
                         border-radius: 6px;
                         color: #ffffff;
+                    }
+                    .unity-corner-tile {
+                        padding: 4px 6px;
+                        border-radius: 6px;
+                        transition: background-color 140ms ease;
+                    }
+                    .unity-corner-hover {
+                        background-color: rgba(233, 84, 32, 0.42);
+                    }
+                    .unity-corner-label {
+                        color: #ffffff;
+                        font-size: 9.5pt;
+                        font-weight: 500;
+                        text-shadow: 0 1px 3px rgba(0, 0, 0, 0.94), 0 0 6px rgba(0, 0, 0, 0.72);
                     }
                 """);
                 Gtk.StyleContext.add_provider_for_screen (
@@ -139,6 +311,7 @@ namespace UnityDesktop {
             } catch (Error e) {}
 
             get_style_context ().add_class ("unity-desktop-root");
+            add_events (Gdk.EventMask.BUTTON_PRESS_MASK);
 
             store = new Gtk.ListStore (
                 DCol.COUNT,
@@ -154,24 +327,51 @@ namespace UnityDesktop {
             icon_view.pixbuf_column = DCol.ICON;
             icon_view.text_column = DCol.NAME;
             icon_view.selection_mode = Gtk.SelectionMode.MULTIPLE;
-            icon_view.item_width = 92;
-            icon_view.column_spacing = 12;
-            icon_view.row_spacing = 12;
-            /* Leave clear margins for Unity 7 Top Panel (28px) & Left Launcher (68px) */
-            icon_view.margin_top = 36;
-            icon_view.margin_start = 76;
-            icon_view.margin_end = 16;
-            icon_view.margin_bottom = 16;
+            icon_view.item_width = 74;
+            icon_view.item_padding = 2;
+            icon_view.column_spacing = icon_spacing;
+            icon_view.row_spacing = icon_spacing;
+            /* Clear margins for Unity 7 Top Panel (24px) & Left Launcher (64px) */
+            icon_view.margin_top = 32;
+            icon_view.margin_start = 74;
+            icon_view.margin_end = 104;
+            icon_view.margin_bottom = 14;
 
             icon_view.item_activated.connect ((path) => activate_item (path));
             icon_view.button_press_event.connect (on_button_press);
             icon_view.key_press_event.connect (on_key_press);
 
-            var sw = new Gtk.ScrolledWindow (null, null);
+            sw = new Gtk.ScrolledWindow (null, null);
             sw.get_style_context ().add_class ("unity-desktop-scroll");
             sw.set_policy (Gtk.PolicyType.NEVER, Gtk.PolicyType.NEVER);
             sw.add (icon_view);
-            add (sw);
+
+            overlay = new Gtk.Overlay ();
+            overlay.add (sw);
+
+            /* Classic Ubuntu bottom-right corner: Home folder above Trash (Recycle Bin) */
+            corner_box = new Gtk.Box (Gtk.Orientation.VERTICAL, 6);
+            corner_box.halign = Gtk.Align.END;
+            corner_box.valign = Gtk.Align.END;
+            corner_box.margin_end = 16;
+            corner_box.margin_bottom = 16;
+
+            home_tile = make_corner_tile ("user-home", "Home",
+                File.new_for_path (Environment.get_home_dir ()).get_uri (), false);
+            trash_tile = make_corner_tile ("user-trash", "Trash", "trash:///", true);
+            corner_box.pack_start (home_tile, false, false, 0);
+            corner_box.pack_start (trash_tile, false, false, 0);
+
+            overlay.add_overlay (corner_box);
+            add (overlay);
+        }
+
+        public void apply_icon_prefs () {
+            icon_view.column_spacing = icon_spacing;
+            icon_view.row_spacing = icon_spacing;
+            icon_view.set_visible (show_icons);
+            corner_box.set_visible (show_icons);
+            queue_draw ();
         }
 
         private void load_wallpaper () {
@@ -242,7 +442,7 @@ namespace UnityDesktop {
             return false;
         }
 
-        private Gdk.Pixbuf load_icon_named (string icon_name, int size = 48) {
+        private Gdk.Pixbuf load_icon_named (string icon_name, int size = 42) {
             var theme = Gtk.IconTheme.get_default ();
             if (icon_name.has_prefix ("/") && FileUtils.test (icon_name, FileTest.IS_REGULAR)) {
                 try {
@@ -260,7 +460,7 @@ namespace UnityDesktop {
             }
         }
 
-        private Gdk.Pixbuf load_gicon (Icon? icon, int size = 48) {
+        private Gdk.Pixbuf load_gicon (Icon? icon, int size = 42) {
             if (icon != null) {
                 var theme = Gtk.IconTheme.get_default ();
                 var info = theme.lookup_by_gicon (icon, size, Gtk.IconLookupFlags.FORCE_SIZE);
@@ -271,7 +471,15 @@ namespace UnityDesktop {
             return load_icon_named ("text-x-generic", size);
         }
 
-        private void setup_monitor () {
+        private bool is_archive_name (string name) {
+            string low = name.down ();
+            return low.has_suffix (".zip") || low.has_suffix (".tar") ||
+                   low.has_suffix (".tar.gz") || low.has_suffix (".tgz") ||
+                   low.has_suffix (".tar.bz2") || low.has_suffix (".tar.xz") ||
+                   low.has_suffix (".tar.zst") || low.has_suffix (".7z") || low.has_suffix (".rar");
+        }
+
+        private void setup_monitors () {
             if (!desktop_dir.query_exists ()) {
                 try { desktop_dir.make_directory_with_parents (null); } catch (Error e) {}
             }
@@ -285,23 +493,23 @@ namespace UnityDesktop {
                     }
                 });
             } catch (Error e) {}
+
+            try {
+                var cfg_dir_f = File.new_for_path (GLib.Path.get_dirname (cfg_path));
+                cfg_monitor = cfg_dir_f.monitor_directory (FileMonitorFlags.NONE, null);
+                cfg_monitor.changed.connect ((f, other, ev) => {
+                    if (f.get_path () == cfg_path &&
+                        (ev == FileMonitorEvent.CHANGED || ev == FileMonitorEvent.CREATED ||
+                         ev == FileMonitorEvent.CHANGES_DONE_HINT)) {
+                        load_tweak_prefs ();
+                        apply_icon_prefs ();
+                    }
+                });
+            } catch (Error e) {}
         }
 
         private void reload_desktop_icons () {
             store.clear ();
-
-            /* Virtual Home & Trash icons */
-            Gtk.TreeIter it;
-            store.append (out it);
-            store.set (it, DCol.ICON, load_icon_named ("user-home"), DCol.NAME, "Home",
-                DCol.URI, File.new_for_path (Environment.get_home_dir ()).get_uri (),
-                DCol.IS_DESKTOP_FILE, false, DCol.IS_VIRTUAL, true);
-
-            store.append (out it);
-            store.set (it, DCol.ICON, load_icon_named ("user-trash"), DCol.NAME, "Trash",
-                DCol.URI, "trash:///", DCol.IS_DESKTOP_FILE, false, DCol.IS_VIRTUAL, true);
-
-            /* Real ~/Desktop entries */
             const string ATTRS = "standard::name,standard::display-name,standard::type,standard::icon,standard::content-type";
             try {
                 var en = desktop_dir.enumerate_children (ATTRS, FileQueryInfoFlags.NONE, null);
@@ -313,6 +521,7 @@ namespace UnityDesktop {
                     string disp = info.get_display_name ();
                     Gdk.Pixbuf pix;
                     bool is_df = name.has_suffix (".desktop");
+                    bool is_arch = is_archive_name (name);
 
                     if (is_df && child.get_path () != null) {
                         var kf = new KeyFile ();
@@ -320,17 +529,18 @@ namespace UnityDesktop {
                             kf.load_from_file (child.get_path (), KeyFileFlags.NONE);
                             if (kf.has_key ("Desktop Entry", "Name")) disp = kf.get_string ("Desktop Entry", "Name");
                             string iname = kf.has_key ("Desktop Entry", "Icon") ? kf.get_string ("Desktop Entry", "Icon") : "application-x-executable";
-                            pix = load_icon_named (iname);
+                            pix = load_icon_named (iname, icon_px);
                         } catch (Error e) {
-                            pix = load_gicon (info.get_icon ());
+                            pix = load_gicon (info.get_icon (), icon_px);
                         }
                     } else {
-                        pix = load_gicon (info.get_icon ());
+                        pix = load_gicon (info.get_icon (), icon_px);
                     }
 
+                    Gtk.TreeIter it;
                     store.append (out it);
                     store.set (it, DCol.ICON, pix, DCol.NAME, disp, DCol.URI, child.get_uri (),
-                        DCol.IS_DESKTOP_FILE, is_df, DCol.IS_VIRTUAL, false);
+                        DCol.IS_DESKTOP_FILE, is_df, DCol.IS_ARCHIVE, is_arch);
                 }
             } catch (Error e) {}
         }
@@ -356,10 +566,20 @@ namespace UnityDesktop {
                 spawn_cmd ({ "/opt/unity-7.8/bin/unity-files", uri });
                 return;
             }
+            string? fpath = target.get_path ();
+            if (fpath != null && is_archive_name (fpath)) {
+                spawn_cmd ({ "/opt/unity-7.8/bin/unity-archiver", fpath });
+                return;
+            }
             try {
-                var info = target.query_info ("standard::type", FileQueryInfoFlags.NONE, null);
+                var info = target.query_info ("standard::type,standard::content-type", FileQueryInfoFlags.NONE, null);
                 if (info.get_file_type () == FileType.DIRECTORY) {
-                    spawn_cmd ({ "/opt/unity-7.8/bin/unity-files", target.get_path () ?? uri });
+                    spawn_cmd ({ "/opt/unity-7.8/bin/unity-files", fpath ?? uri });
+                    return;
+                }
+                string ctype = info.get_content_type () ?? "";
+                if (fpath != null && ctype.has_prefix ("text/")) {
+                    spawn_cmd ({ "/opt/unity-7.8/bin/unity-notes", fpath });
                     return;
                 }
             } catch (Error e) {}
@@ -383,6 +603,8 @@ namespace UnityDesktop {
                 return true;
             }
             if (ev.keyval == Gdk.Key.F5) {
+                load_tweak_prefs ();
+                apply_icon_prefs ();
                 reload_desktop_icons ();
                 return true;
             }
@@ -394,14 +616,19 @@ namespace UnityDesktop {
                 Gtk.TreeIter it;
                 if (store.get_iter (out it, p)) {
                     string uri;
-                    bool is_virt;
-                    store.get (it, DCol.URI, out uri, DCol.IS_VIRTUAL, out is_virt);
-                    if (!is_virt) {
-                        try { File.new_for_uri (uri).trash (null); } catch (Error e) {}
-                    }
+                    store.get (it, DCol.URI, out uri);
+                    try { File.new_for_uri (uri).trash (null); } catch (Error e) {}
                 }
             }
             reload_desktop_icons ();
+        }
+
+        private bool on_window_button_press (Gdk.EventButton ev) {
+            if (ev.button == 3 && !show_icons) {
+                popup_desktop_menu (ev);
+                return true;
+            }
+            return false;
         }
 
         private bool on_button_press (Gdk.EventButton ev) {
@@ -434,15 +661,28 @@ namespace UnityDesktop {
             Gtk.TreeIter it;
             if (!store.get_iter (out it, path)) return;
             string uri;
-            bool is_df, is_virt;
-            store.get (it, DCol.URI, out uri, DCol.IS_DESKTOP_FILE, out is_df, DCol.IS_VIRTUAL, out is_virt);
+            bool is_df, is_arch;
+            store.get (it, DCol.URI, out uri, DCol.IS_DESKTOP_FILE, out is_df, DCol.IS_ARCHIVE, out is_arch);
+            string? fpath = File.new_for_uri (uri).get_path ();
 
             var menu = new Gtk.Menu ();
             add_mi (menu, "_Open", () => open_uri (uri, is_df));
-            if (!is_virt) {
-                menu.append (new Gtk.SeparatorMenuItem ());
-                add_mi (menu, "Move to _Trash", () => trash_selected ());
+            if (fpath != null) {
+                add_mi (menu, "Open with Unity _Notes", () => {
+                    spawn_cmd ({ "/opt/unity-7.8/bin/unity-notes", fpath });
+                });
+                if (is_arch) {
+                    add_mi (menu, "_Extract Here", () => {
+                        spawn_cmd ({ "/opt/unity-7.8/bin/unity-archiver", "--extract-here", fpath });
+                    });
+                } else {
+                    add_mi (menu, "_Compress…", () => {
+                        spawn_cmd ({ "/opt/unity-7.8/bin/unity-archiver", "--compress", fpath });
+                    });
+                }
             }
+            menu.append (new Gtk.SeparatorMenuItem ());
+            add_mi (menu, "Move to _Trash", () => trash_selected ());
             menu.show_all ();
             menu.popup_at_pointer (ev);
         }
@@ -482,16 +722,25 @@ namespace UnityDesktop {
                 spawn_cmd ({ "/opt/unity-7.8/bin/unity-files", desktop_dir.get_path () });
             });
             add_mi (menu, "_Refresh Desktop", () => {
+                load_tweak_prefs ();
+                apply_icon_prefs ();
                 load_wallpaper ();
                 reload_desktop_icons ();
                 queue_draw ();
             });
             menu.append (new Gtk.SeparatorMenuItem ());
+            var show_mi = new Gtk.CheckMenuItem.with_mnemonic ("Show Desktop _Icons");
+            show_mi.active = show_icons;
+            show_mi.toggled.connect (() => {
+                save_show_icons_pref (show_mi.active);
+            });
+            menu.append (show_mi);
+            menu.append (new Gtk.SeparatorMenuItem ());
             add_mi (menu, "Change Desktop _Background…", () => {
                 spawn_cmd ({ "/opt/unity-7.8/bin/unity-control-center", "appearance" });
             });
-            add_mi (menu, "_Display Settings…", () => {
-                spawn_cmd ({ "/opt/unity-7.8/bin/unity-control-center", "display" });
+            add_mi (menu, "Unity _Tweak Tool…", () => {
+                spawn_cmd ({ "/opt/unity-7.8/bin/unity-tweak-tool" });
             });
             add_mi (menu, "_System Settings…", () => {
                 spawn_cmd ({ "/opt/unity-7.8/bin/unity-control-center" });
@@ -506,6 +755,8 @@ namespace UnityDesktop {
         var win = new DesktopWindow ();
         win.destroy.connect (Gtk.main_quit);
         win.show_all ();
+        /* Re-apply show_icons after show_all() so disabled icons stay hidden */
+        win.apply_icon_prefs ();
         Gtk.main ();
         return 0;
     }

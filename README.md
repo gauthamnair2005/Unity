@@ -1,6 +1,6 @@
-# Unity 7.8.1 — Unified Classic Unity Desktop (Wayland & X11) for Modern Ubuntu (26.10+)
+# Unity 7.8.1 — Classic Unity Desktop on Native Rust Wayland DRM/KMS (Ubuntu 26.10+)
 
-**Unity 7.8.1** brings the classic Unity 7.5 desktop experience—now with a **native Wayland session (zero X11, zero Lomiri, 100% Unity 7.5 UI)** alongside X11/Compiz—plus a compact Control Center 7.8.1, native bundled **Files & Desktop Backend**, **Clock**, **Calculator**, **revamped Unity Tweak Tool**, **Windows-style 3- & 4-finger touchpad gestures**, virtual desktops, and smooth animations in a **100% self-contained `/opt/unity-7.8` prefix**.
+**Unity 7.8.1** brings the authentic Unity 7 desktop experience onto our own **memory-safe Rust Wayland DRM/KMS compositor** (zero `Xorg`, zero `labwc`, zero Lomiri) hosting the real C++ Unity 7.8 shell over hardware-accelerated fullscreen GLAMOR `Xwayland` — complete with Launcher hover effects, smooth window animations, native multi-touch touchpad gestures, full Logout/Power session management, compact Control Center 7.8.1 with Mouse & Touchpad Reverse Scrolling, and bundled native **Unity Files**, **Unity Desktop** (bottom-right Home & Trash, toggleable icons), **Unity Notes**, **Unity Archive Manager**, **Unity Clock**, **Unity Calculator**, and **Unity Tweak Tool** in a **100% self-contained `/opt/unity-7.8` prefix**.
 
 ---
 
@@ -22,12 +22,14 @@
   - **Keyless Free AI Chat Lens**: Account-free, stateless AI Q&A inside Home Dash and the AI Chat lens with Concise / Detailed / Code style filters.
   - **Zero-Disk-Cache Dash Cleaner**: Event-driven daemon clears in-memory caches and frees RAM automatically when the Dash or Preview closes (while preserving active background Dash music until stopped).
 - **Own Native Rust Wayland Compositor (`Unity 7.8 (Wayland)` — `wayland-rs/`)**: Built in memory-safe Rust (`smithay 0.7.1` + DRM/KMS + GBM + EGL/GLES2 + `zwp_linux_dmabuf_v1` v4 GPU feedback + `wp_viewporter` + `libseat` + `libinput`) right alongside **Unity 7.8 (X11)** in one unified source tree—zero `Xorg`, zero `labwc`, zero Lomiri. By default (`--host-unity`), it hosts the **100% real unmodified `/opt/unity-7.8/` C++ Unity 7.8 stack** (Compiz + Nux `libunityshell.so`, real hover/accordion animations, real `unity-panel-service`, all 11 real indicators, real Global AppMenus, real HUD, real Dash & 12 scopes, and all X11 + Wayland apps) over hardware-accelerated fullscreen GLAMOR `Xwayland` while dispatching native Rust `libinput` 3- & 4-finger touchpad gestures directly to Compiz/Unity D-Bus. (An experimental pure-Rust `--native-shell` mode is also included.)
-- **Bundled Native Unity 7.8.1 Apps (GTK3 / GIO — Wayland & X11 Ready)**:
-  - **Unity Files & Desktop Backend** (`unity-files` + `unity-desktop` with dual `GDK_WINDOW_TYPE_HINT_DESKTOP` / `gtk-layer-shell` `LAYER_BACKGROUND`).
+- **Bundled Native Unity 7.8.1 Apps (GTK3 / GIO)**:
+  - **Unity Files & Desktop Backend** (`unity-files` with recursive copy/delete, Duplicate, Copy Path, Extract/Compress, smart file opening + `unity-desktop` with bottom-right Home & Trash, compact spacing, and live Show/Hide Desktop Icons toggle).
+  - **Unity Notes** (`unity-notes` — Gedit-style multi-tab text & code editor with Find & Replace, Undo/Redo, Word Wrap, Font Zoom, and Global Menu/HUD integration).
+  - **Unity Archive Manager** (`unity-archiver` — native archiver supporting `.zip`, `.tar*`, `.7z`, `.rar` with Extract Here, Compress, and Integrity Testing).
   - **Unity Clock** (World Clocks, Alarms, Stopwatch, Countdown Timer with Cairo progress ring).
   - **Unity Calculator** (Basic, Scientific, and Programmer HEX/DEC/OCT/BIN modes).
-  - **Revamped Unity Tweak Tool 7.8.1** (Launcher, Panel, Virtual Desktops, 3/4-Finger Touchpad Gestures, Animations, Themes).
-- **Modern Multi-Finger Touchpad Gestures & Virtual Desktops**: Windows-style 3-finger & 4-finger swipe/pinch gestures (`unity-78-gestures`), configurable virtual desktops & Expo overview, and smooth window animations/snapping.
+  - **Unity Tweak Tool 7.8.1** (Launcher, Panel, Virtual Desktops, 3/4-Finger Touchpad Gestures, Animations, Themes, Desktop Icons & Spacing).
+- **Native Multi-Finger Touchpad Gestures, Hover Effects & Animations**: 3- & 4-finger swipe/pinch gestures dispatched directly by our Rust Wayland compositor (`libinput`), luminous Launcher icon hover lift/glow, smooth Compiz Glide/Zoom/Fade animations, and working Session Manager power controls (Log Out, Suspend, Restart, Shut Down).
 - **Compact Settings App (7.8.1) & Wallpaper Chameleon Sync**: Tightened `unity-control-center 7.8.1` fitting cleanly on 1366×768 displays without unnecessary scrollbars, updated `unity 7.8.1` Details branding, and automatic wallpaper/accent-color sync (`unity-78-bghash-sync`).
 
 ---
