@@ -480,13 +480,12 @@ public class SoundMenu: Object
 	}
 
 	MenuItem create_slider_menu_item (string label, string action, double min, double max, double step, string min_icon_name, string max_icon_name, bool sync_action) {
-		var min_icon = new ThemedIcon.with_default_fallbacks (min_icon_name);
-		var max_icon = new ThemedIcon.with_default_fallbacks (max_icon_name);
+		/* Keep a single crisp icon on the left end of the slider (no duplicate icon on the right) */
+		var single_icon = new ThemedIcon.with_default_fallbacks (max_icon_name);
 
 		var slider = new MenuItem (label, action);
 		slider.set_attribute ("x-canonical-type", "s", "com.canonical.unity.slider");
-		slider.set_attribute_value ("min-icon", min_icon.serialize ());
-		slider.set_attribute_value ("max-icon", max_icon.serialize ());
+		slider.set_attribute_value ("min-icon", single_icon.serialize ());
 		slider.set_attribute ("min-value", "d", min);
 		slider.set_attribute ("max-value", "d", max);
 		slider.set_attribute ("step", "d", step);
