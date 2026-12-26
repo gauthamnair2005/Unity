@@ -298,13 +298,15 @@ pub fn run_drm(host_unity: bool) -> anyhow::Result<()> {
             if Path::new(&xs_path).exists() && xw_launch_time.elapsed() >= Duration::from_millis(300) {
                 session_launched = true;
                 let disp = format!(":{x_disp_num}");
-                tracing::info!("Launching REAL Unity 7.8 session on hosted GLAMOR Xwayland {disp}");
+                let target_mode = format!("{w}x{h}");
+                tracing::info!("Launching REAL Unity 7.8 session on hosted GLAMOR Xwayland {disp} (native mode {target_mode})");
                 let mut cmd = Command::new("/opt/unity-7.8/bin/unity-7.8-session");
                 cmd.env("DISPLAY", &disp)
                     .env("WAYLAND_DISPLAY", &sock_name)
                     .env("GDK_BACKEND", "x11")
                     .env("QT_QPA_PLATFORM", "xcb")
-                    .env("UNITY_78_WAYLAND_HOSTED", "1");
+                    .env("UNITY_78_WAYLAND_HOSTED", "1")
+                    .env("UNITY_78_TARGET_MODE", &target_mode);
                 if let Some(ref xp) = xauth_path {
                     cmd.env("XAUTHORITY", xp);
                 } else {
