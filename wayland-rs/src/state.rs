@@ -130,6 +130,10 @@ pub struct UnityState {
     pub hosted_x_display: Option<String>,
     pub hosted_x_auth: Option<String>,
     pub cursor_status: CursorImageStatus,
+    pub led_caps: bool,
+    pub led_num: bool,
+    pub leds_dirty: bool,
+    pub pending_vt: Option<i32>,
 
     pub space: Space<Window>,
     pub seat: Seat<Self>,
@@ -228,6 +232,10 @@ impl UnityState {
             hosted_x_display: None,
             hosted_x_auth: None,
             cursor_status: CursorImageStatus::default_named(),
+            led_caps: false,
+            led_num: false,
+            leds_dirty: false,
+            pending_vt: None,
             space: Space::default(),
             seat,
             output: None,
@@ -806,8 +814,20 @@ impl UnityState {
                     let mut is_escape = false;
 
                     kb.input::<(), _>(self, code, state, serial, time, |st, mods, handle| {
+                        // Sync hardware keyboard LEDs (Caps Lock / Num Lock) on every key transition
+                        if st.led_caps != mods.caps_lock || st.led_num != mods.num_lock {
+                            st.led_caps = mods.caps_lock;
+                            st.led_num = mods.num_lock;
+                            st.leds_dirty = true;
+                        }
                         let sym = handle.modified_sym();
                         if state == KeyState::Pressed {
+                            // Standard Linux TTY/VT switch: Ctrl+Alt+F1..F12 (XF86_Switch_VT_1..12)
+                            let raw_sym = sym.raw();
+                            if (0x1008_FE01..=0x1008_FE0C).contains(&raw_sym) {
+                                st.pending_vt = Some((raw_sym - 0x1008_FE01 + 1) as i32);
+                                return FilterResult::Intercept(());
+                            }
                             // Emergency / clean logout: Ctrl+Alt+Backspace
                             if mods.ctrl && mods.alt && sym == Keysym::BackSpace {
                                 intercept_action = Some("logout".into());
@@ -1077,9 +1097,11 @@ impl UnityState {
 
         if self.host_unity_mode {
             let serial = SERIAL_COUNTER.next_serial();
+            // Always deliver pointer enter/motion/button directly to the fullscreen Xwayland
+            // surface at (0, 0) — never let bbox/input-region mismatches drop clicks!
             let under = self.space.elements().last().and_then(|win| {
-                win.surface_under(self.pointer_pos, WindowSurfaceType::ALL)
-                    .map(|(s, sloc)| (s, sloc.to_f64()))
+                win.toplevel()
+                    .map(|t| (t.wl_surface().clone(), Point::<f64, Logical>::from((0.0, 0.0))))
             });
             if let Some(ptr) = self.seat.get_pointer() {
                 ptr.motion(self, under, &MotionEvent { location: self.pointer_pos, serial, time });

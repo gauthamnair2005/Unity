@@ -16,24 +16,27 @@ use smithay::backend::drm::compositor::DrmCompositor;
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
 use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmEvent};
 use smithay::backend::egl::{EGLContext, EGLDevice, EGLDisplay};
+use smithay::backend::input::InputEvent;
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::{ImportDma, ImportEgl};
-use smithay::wayland::dmabuf::DmabufFeedbackBuilder;
 use smithay::backend::session::libseat::LibSeatSession;
-use smithay::backend::session::Session;
+use smithay::backend::session::{Event as SessionEvent, Session};
 use smithay::backend::udev::{all_gpus, primary_gpu};
 use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
 use smithay::reexports::drm::control::{connector, Device as ControlDevice};
-use smithay::reexports::input::Libinput;
+use smithay::reexports::input::{Device as InputDevice, Led, Libinput};
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_server::{Display, ListeningSocket};
 use smithay::utils::{DeviceFd, Transform};
+use smithay::wayland::dmabuf::DmabufFeedbackBuilder;
+use std::cell::RefCell;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsFd;
 use std::path::Path;
 use std::process::{Child, Command};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -240,15 +243,56 @@ pub fn run_drm(host_unity: bool) -> anyhow::Result<()> {
     libinput_ctx
         .udev_assign_seat(&seat_name)
         .map_err(|_| anyhow::anyhow!("Failed to assign libinput seat {seat_name}"))?;
+    let mut libinput_handle = libinput_ctx.clone();
     let libinput_backend = LibinputInputBackend::new(libinput_ctx);
 
+    let input_devices: Rc<RefCell<Vec<InputDevice>>> = Rc::new(RefCell::new(Vec::new()));
+    let devs_for_input = Rc::clone(&input_devices);
     loop_handle
-        .insert_source(libinput_backend, |ev, _, st| {
+        .insert_source(libinput_backend, move |ev, _, st| {
+            match &ev {
+                InputEvent::DeviceAdded { device } => {
+                    let mut dev = device.clone();
+                    // Enable touchpad tap-to-click, tap-and-drag, and palm rejection (DWT)
+                    let _ = dev.config_tap_set_enabled(true);
+                    let _ = dev.config_tap_set_drag_enabled(true);
+                    let _ = dev.config_dwt_set_enabled(true);
+                    let mut leds = Led::empty();
+                    if st.led_caps {
+                        leds |= Led::CAPSLOCK;
+                    }
+                    if st.led_num {
+                        leds |= Led::NUMLOCK;
+                    }
+                    dev.led_update(leds);
+                    devs_for_input.borrow_mut().push(dev);
+                }
+                InputEvent::DeviceRemoved { device } => {
+                    devs_for_input.borrow_mut().retain(|d| d != device);
+                }
+                _ => {}
+            }
             st.process_input_event(ev);
         })
         .map_err(|e| anyhow::anyhow!("libinput source error: {e}"))?;
+
+    let session_paused = Arc::new(AtomicBool::new(false));
+    let session_just_paused = Arc::new(AtomicBool::new(false));
+    let session_just_activated = Arc::new(AtomicBool::new(false));
+    let sp_flag = Arc::clone(&session_paused);
+    let sjp_flag = Arc::clone(&session_just_paused);
+    let sja_flag = Arc::clone(&session_just_activated);
     loop_handle
-        .insert_source(notifier, |_, _, _| {})
+        .insert_source(notifier, move |ev, _, _| match ev {
+            SessionEvent::PauseSession => {
+                sp_flag.store(true, Ordering::SeqCst);
+                sjp_flag.store(true, Ordering::SeqCst);
+            }
+            SessionEvent::ActivateSession => {
+                sp_flag.store(false, Ordering::SeqCst);
+                sja_flag.store(true, Ordering::SeqCst);
+            }
+        })
         .map_err(|e| anyhow::anyhow!("session notifier error: {e}"))?;
 
     let vblank_arrived = Arc::new(AtomicBool::new(false));
@@ -301,10 +345,14 @@ pub fn run_drm(host_unity: bool) -> anyhow::Result<()> {
                 let target_mode = format!("{w}x{h}");
                 tracing::info!("Launching REAL Unity 7.8 session on hosted GLAMOR Xwayland {disp} (native mode {target_mode})");
                 let mut cmd = Command::new("/opt/unity-7.8/bin/unity-7.8-session");
+                // Keep WAYLAND_DISPLAY private to Xwayland so Electron/GTK/Qt apps (e.g. Antigravity,
+                // Chrome, Firefox) render inside Compiz + Unity 7.8 with Launcher, Top Panel,
+                // Global Menu, and HUD instead of opening fullscreen native Wayland surfaces on top!
                 cmd.env("DISPLAY", &disp)
-                    .env("WAYLAND_DISPLAY", &sock_name)
+                    .env_remove("WAYLAND_DISPLAY")
                     .env("GDK_BACKEND", "x11")
                     .env("QT_QPA_PLATFORM", "xcb")
+                    .env("ELECTRON_OZONE_PLATFORM_HINT", "x11")
                     .env("UNITY_78_WAYLAND_HOSTED", "1")
                     .env("UNITY_78_TARGET_MODE", &target_mode);
                 if let Some(ref xp) = xauth_path {
@@ -329,6 +377,41 @@ pub fn run_drm(host_unity: bool) -> anyhow::Result<()> {
         let _ = event_loop.dispatch(Some(Duration::from_millis(6)), &mut state);
         state.tick_periodic();
 
+        // Sync Caps Lock / Num Lock hardware keyboard LEDs immediately
+        if state.leds_dirty {
+            state.leds_dirty = false;
+            let mut leds = Led::empty();
+            if state.led_caps {
+                leds |= Led::CAPSLOCK;
+            }
+            if state.led_num {
+                leds |= Led::NUMLOCK;
+            }
+            for dev in input_devices.borrow_mut().iter_mut() {
+                dev.led_update(leds);
+            }
+        }
+
+        // Handle Ctrl+Alt+F1..F12 VT switching via libseat
+        if let Some(vt) = state.pending_vt.take() {
+            tracing::info!("Switching TTY to VT {vt}");
+            let _ = session.change_vt(vt);
+        }
+
+        // Pause / resume DRM + libinput cleanly on VT switch
+        if session_just_paused.swap(false, Ordering::SeqCst) {
+            libinput_handle.suspend();
+            drm.pause();
+            pending_vblank = false;
+        }
+        if session_just_activated.swap(false, Ordering::SeqCst) {
+            let _ = drm.activate(false);
+            let _ = drm_comp.reset_state();
+            let _ = libinput_handle.resume();
+            pending_vblank = false;
+            state.leds_dirty = true;
+        }
+
         if vblank_arrived.swap(false, Ordering::SeqCst) {
             let _ = drm_comp.frame_submitted();
             pending_vblank = false;
@@ -337,7 +420,7 @@ pub fn run_drm(host_unity: bool) -> anyhow::Result<()> {
             pending_vblank = false;
         }
 
-        if !pending_vblank {
+        if !session_paused.load(Ordering::SeqCst) && !pending_vblank {
             let elems = state.build_render_elements(&mut renderer);
             match drm_comp.render_frame(
                 &mut renderer,
