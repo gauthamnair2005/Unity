@@ -98,6 +98,7 @@ const std::string SCROLL_TIMEOUT = "scroll-timeout";
 const std::string SCALE_DESATURATE_IDLE = "scale-desaturate-idle";
 const std::string URGENT_TIMEOUT = "urgent-timeout";
 const std::string LAST_ANIMATION_URGENT_IDLE = "last-animation-urgent-idle";
+const std::string ICON_HOVER_FADE_TIMEOUT = "icon-hover-fade-timeout";
 }
 
 NUX_IMPLEMENT_OBJECT_TYPE(Launcher);
@@ -315,6 +316,69 @@ void Launcher::SetIconUnderMouse(AbstractLauncherIcon::Ptr const& icon)
     icon->mouse_enter.emit(monitor);
 
   icon_under_mouse_ = icon;
+  EnsureHoverFadeTimer();
+  QueueDraw();
+}
+
+void Launcher::EnsureHoverFadeTimer()
+{
+  if (!sources_.GetSource(ICON_HOVER_FADE_TIMEOUT))
+  {
+    sources_.AddTimeout(16, sigc::mem_fun(this, &Launcher::OnHoverFadeTick), ICON_HOVER_FADE_TIMEOUT);
+  }
+}
+
+float Launcher::GetIconHoverProgress(AbstractLauncherIcon* icon) const
+{
+  if (!icon)
+    return 0.0f;
+  auto it = icon_hover_progress_.find(icon);
+  if (it == icon_hover_progress_.end())
+    return 0.0f;
+  float t = CLAMP(it->second, 0.0f, 1.0f);
+  // Smoothstep easing for silky glass-tile colorization
+  return t * t * (3.0f - 2.0f * t);
+}
+
+bool Launcher::OnHoverFadeTick()
+{
+  AbstractLauncherIcon* active_hover = (hovered_ && !IsInKeyNavMode()) ? icon_under_mouse_.GetPointer() : nullptr;
+  bool keep_running = false;
+
+  // Immediately ramp the newly hovered icon UP without waiting for previous icons to fade out
+  if (active_hover)
+  {
+    float& cur = icon_hover_progress_[active_hover];
+    if (cur < 1.0f)
+    {
+      cur = std::min(1.0f, cur + 0.18f);
+      if (cur < 1.0f)
+        keep_running = true;
+    }
+  }
+
+  // Concurrently fade OUT all previously hovered icons so rapid sweeps create a smooth multi-icon trail
+  for (auto it = icon_hover_progress_.begin(); it != icon_hover_progress_.end(); )
+  {
+    if (it->first == active_hover)
+    {
+      ++it;
+      continue;
+    }
+    it->second -= 0.08f;
+    if (it->second <= 0.001f)
+    {
+      it = icon_hover_progress_.erase(it);
+    }
+    else
+    {
+      keep_running = true;
+      ++it;
+    }
+  }
+
+  QueueDraw();
+  return keep_running;
 }
 
 bool Launcher::MouseBeyondDragThreshold() const
@@ -635,13 +699,17 @@ void Launcher::SetupRenderArg(AbstractLauncherIcon::Ptr const& icon, RenderArg& 
     if (icon == model_->Selection())
       arg.keyboard_nav_hl = true;
   }
-  else if (hovered_ && icon && icon == icon_under_mouse_)
+  else if (icon)
   {
-    // Subtle Unity 7 glass-tile colorization on hover (no macOS zoom/lift):
-    // illuminates the squircle tile background like a gentler open-app tint.
-    arg.colorify_background = true;
-    arg.backlight_intensity = std::max(arg.backlight_intensity, 0.56f);
-    arg.glow_intensity = std::max(arg.glow_intensity, 0.18f);
+    float h = GetIconHoverProgress(icon.GetPointer());
+    if (h > 0.001f)
+    {
+      // Multi-icon concurrent Unity 7 glass-tile colorization on hover (no macOS zoom/lift):
+      // smoothly illuminates each hovered squircle tile independently without blocking others.
+      arg.colorify_background = true;
+      arg.backlight_intensity = std::max(arg.backlight_intensity, 0.14f + 0.50f * h);
+      arg.glow_intensity = std::max(arg.glow_intensity, 0.22f * h);
+    }
   }
 }
 
@@ -1440,6 +1508,8 @@ void Launcher::SetHover(bool hovered)
     return;
 
   hovered_ = hovered;
+  EnsureHoverFadeTimer();
+  QueueDraw();
 
   if (!IsInKeyNavMode() && hovered_)
   {
@@ -1741,6 +1811,7 @@ void Launcher::OnIconRemoved(AbstractLauncherIcon::Ptr const& icon)
     drag_icon_ = nullptr;
 
   animating_urgent_icons_.erase(icon);
+  icon_hover_progress_.erase(icon.GetPointer());
 
   if (icon->IsVisibleOnMonitor(monitor()))
     QueueDraw();

@@ -377,26 +377,26 @@ namespace UnityTweak {
             box.margin = 16;
 
             add_category (box, "Desktop Shell", {
-                make_icon_tile ("preferences-desktop-launch-feedback", "Launcher", "launcher"),
-                make_icon_tile ("preferences-desktop-display", "Panel & Menu", "panel"),
-                make_icon_tile ("user-desktop", "Desktop Icons", "desktop")
+                make_icon_tile ("unity-tweak-launcher", "Launcher", "launcher"),
+                make_icon_tile ("unity-tweak-panel", "Panel & Menu", "panel"),
+                make_icon_tile ("unity-tweak-desktop", "Desktop Icons", "desktop")
             });
 
             add_category (box, "Window Manager", {
-                make_icon_tile ("preferences-system-windows", "Animations", "animations"),
-                make_icon_tile ("preferences-desktop-workspaces", "Workspaces", "desktops"),
-                make_icon_tile ("input-touchpad", "Gestures", "gestures")
+                make_icon_tile ("unity-tweak-animations", "Animations", "animations"),
+                make_icon_tile ("unity-tweak-workspaces", "Workspaces", "desktops"),
+                make_icon_tile ("unity-tweak-gestures", "Gestures", "gestures")
             });
 
             add_category (box, "Appearance", {
-                make_icon_tile ("preferences-desktop-theme", "Theme", "theme"),
-                make_icon_tile ("preferences-desktop-icons", "Icons", "icons"),
-                make_icon_tile ("input-mouse", "Cursors", "cursors"),
-                make_icon_tile ("preferences-desktop-font", "Fonts", "fonts")
+                make_icon_tile ("unity-tweak-theme", "Theme", "theme"),
+                make_icon_tile ("unity-tweak-icons", "Icons", "icons"),
+                make_icon_tile ("unity-tweak-cursors", "Cursors", "cursors"),
+                make_icon_tile ("unity-tweak-fonts", "Fonts", "fonts")
             });
 
             add_category (box, "System & Input", {
-                make_icon_tile ("preferences-desktop-peripherals", "Scrolling", "scrolling")
+                make_icon_tile ("unity-tweak-scrolling", "Scrolling", "scrolling")
             });
 
             return box;

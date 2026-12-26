@@ -1,9 +1,21 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#1e88e5"/><stop offset="100%" stop-color="#154360"/></linearGradient></defs>
-  <rect x="4" y="4" width="120" height="120" rx="22" fill="url(#g)"/>
-  <rect x="30" y="24" width="68" height="80" rx="8" fill="#ffffff" fill-opacity="0.95"/>
-  <rect x="30" y="24" width="14" height="80" rx="4" fill="#0d47a1"/>
-  <rect x="52" y="40" width="36" height="8" rx="3" fill="#1e88e5"/>
-  <rect x="52" y="56" width="28" height="6" rx="2" fill="#90a4ae"/>
-  <rect x="52" y="68" width="32" height="6" rx="2" fill="#b0bec5"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="amb-bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#4B4944"/>
+      <stop offset="100%" stop-color="#2E2D2A"/>
+    </linearGradient>
+    <linearGradient id="amb-hi" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.14"/>
+      <stop offset="45%" stop-color="#FFFFFF" stop-opacity="0.0"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="22" fill="url(#amb-bg)" stroke="#1E1D1B" stroke-width="2"/>
+  <rect x="7" y="7" width="114" height="114" rx="21" fill="url(#amb-hi)" stroke="#63605A" stroke-opacity="0.35" stroke-width="1"/>
+  
+  <rect x="34" y="28" width="60" height="74" rx="7" fill="none" stroke="#DFD8C8" stroke-width="5.5"/>
+  <line x1="48" y1="28" x2="48" y2="102" stroke="#DFD8C8" stroke-width="4.5"/>
+  <path d="M68 28 V58 L76 51 L84 58 V28 Z" fill="#DD4814"/>
+  <line x1="56" y1="74" x2="84" y2="74" stroke="#DFD8C8" stroke-width="4" stroke-linecap="round" opacity="0.7"/>
+  <line x1="56" y1="86" x2="78" y2="86" stroke="#DFD8C8" stroke-width="4" stroke-linecap="round" opacity="0.5"/>
+
 </svg>

@@ -2,7 +2,7 @@
 DBusName=com.canonical.Unity.Scope.Unity78.Knowledge
 DBusPath=/com/canonical/unity/scope/unity78/knowledge
 Timeout=-1
-Icon=/usr/share/icons/unity-icon-theme/places/svg/service-wikipedia.svg
+Icon=/opt/unity-7.8/share/unity/icons/provider-wikipedia.svg
 Name=Knowledge & Wikipedia
 Description=Free account-free knowledge cards from Wikipedia, Wikidata, and DuckDuckGo.
 Type=reference

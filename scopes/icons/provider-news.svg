@@ -1,10 +1,22 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#d9383a"/><stop offset="100%" stop-color="#8e1b24"/></linearGradient></defs>
-  <rect x="4" y="4" width="120" height="120" rx="22" fill="url(#g)"/>
-  <rect x="24" y="28" width="80" height="72" rx="8" fill="#ffffff" fill-opacity="0.95"/>
-  <rect x="34" y="38" width="60" height="14" rx="3" fill="#b71c1c"/>
-  <rect x="34" y="60" width="28" height="28" rx="3" fill="#d9383a" fill-opacity="0.75"/>
-  <rect x="68" y="60" width="26" height="6" rx="2" fill="#555"/>
-  <rect x="68" y="71" width="26" height="6" rx="2" fill="#777"/>
-  <rect x="68" y="82" width="20" height="6" rx="2" fill="#999"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="amb-bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#4B4944"/>
+      <stop offset="100%" stop-color="#2E2D2A"/>
+    </linearGradient>
+    <linearGradient id="amb-hi" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.14"/>
+      <stop offset="45%" stop-color="#FFFFFF" stop-opacity="0.0"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="22" fill="url(#amb-bg)" stroke="#1E1D1B" stroke-width="2"/>
+  <rect x="7" y="7" width="114" height="114" rx="21" fill="url(#amb-hi)" stroke="#63605A" stroke-opacity="0.35" stroke-width="1"/>
+  
+  <rect x="26" y="30" width="76" height="68" rx="7" fill="none" stroke="#DFD8C8" stroke-width="5.5"/>
+  <rect x="36" y="42" width="56" height="10" rx="2.5" fill="#DD4814"/>
+  <rect x="36" y="60" width="24" height="26" rx="3" fill="#DFD8C8" fill-opacity="0.85"/>
+  <line x1="68" y1="64" x2="92" y2="64" stroke="#DFD8C8" stroke-width="4.5" stroke-linecap="round"/>
+  <line x1="68" y1="74" x2="92" y2="74" stroke="#DFD8C8" stroke-width="4.5" stroke-linecap="round" opacity="0.75"/>
+  <line x1="68" y1="84" x2="84" y2="84" stroke="#DFD8C8" stroke-width="4.5" stroke-linecap="round" opacity="0.6"/>
+
 </svg>

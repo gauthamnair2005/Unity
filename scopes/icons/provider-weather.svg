@@ -1,6 +1,24 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#38bdf8"/><stop offset="100%" stop-color="#1d4ed8"/></linearGradient></defs>
-  <rect x="4" y="4" width="120" height="120" rx="22" fill="url(#g)"/>
-  <circle cx="52" cy="48" r="18" fill="#fbbf24"/>
-  <path d="M40 88 H88 C97 88 104 81 104 73 C104 65 98 59 90 58 C87 47 77 40 65 40 C52 40 42 50 41 62 C33 63 27 69 27 77 C27 83 33 88 40 88 Z" fill="#ffffff" fill-opacity="0.96"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="amb-bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#4B4944"/>
+      <stop offset="100%" stop-color="#2E2D2A"/>
+    </linearGradient>
+    <linearGradient id="amb-hi" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.14"/>
+      <stop offset="45%" stop-color="#FFFFFF" stop-opacity="0.0"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="22" fill="url(#amb-bg)" stroke="#1E1D1B" stroke-width="2"/>
+  <rect x="7" y="7" width="114" height="114" rx="21" fill="url(#amb-hi)" stroke="#63605A" stroke-opacity="0.35" stroke-width="1"/>
+  
+  <circle cx="52" cy="50" r="14" fill="#DD4814"/>
+  <g stroke="#DFD8C8" stroke-width="4" stroke-linecap="round" opacity="0.85">
+    <line x1="52" y1="26" x2="52" y2="31"/>
+    <line x1="28" y1="50" x2="33" y2="50"/>
+    <line x1="35" y1="33" x2="39" y2="37"/>
+    <line x1="69" y1="33" x2="65" y2="37"/>
+  </g>
+  <path d="M42 88 H90 C98 88 104 82 104 75 C104 68 98 63 91 63 C89 53 80 46 69 46 C58 46 49 54 48 64 C40 65 34 71 34 77 C34 83 37 88 42 88 Z" fill="#DFD8C8"/>
+
 </svg>

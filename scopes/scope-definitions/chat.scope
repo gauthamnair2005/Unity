@@ -1,8 +1,8 @@
 [Scope]
 GroupName=com.canonical.Unity.Scope.Home
 UniqueName=/com/canonical/unity/masterscope/chat
-Icon=/usr/share/unity/icons/lens-nav-gwibber.svg
-CategoryIcon=/usr/share/unity/icons/lens-nav-gwibber.svg
+Icon=/opt/unity-7.8/share/unity/icons/provider-chat.svg
+CategoryIcon=/opt/unity-7.8/share/unity/icons/provider-chat.svg
 Name=AI Chat
 Description=Free account-free stateless AI chatbot inside the Unity Dash
 Type=chat
@@ -16,7 +16,7 @@ X-Ubuntu-Gettext-Domain=unity-scope-home
 
 [Category chat]
 Name=AI Chat (Free, No-Context)
-Icon=/usr/share/unity/icons/lens-nav-gwibber.svg
+Icon=/opt/unity-7.8/share/unity/icons/provider-chat.svg
 DedupField=uri
 ContentType=social
 

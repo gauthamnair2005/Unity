@@ -68,7 +68,7 @@ namespace UnityClock {
         public ClockWindow (Gtk.Application app, string? initial_tab = null) {
             Object (application: app, title: "Clock");
             set_default_size (640, 480);
-            set_icon_name ("preferences-system-time");
+            set_icon_name ("unity-clock");
 
             string cfg_dir = GLib.Path.build_filename (Environment.get_user_config_dir (), "unity-7.8");
             DirUtils.create_with_parents (cfg_dir, 0755);
@@ -168,7 +168,7 @@ namespace UnityClock {
                 dlg.program_name = "Clock";
                 dlg.version = "7.8.0";
                 dlg.comments = "World Clocks, Alarms, Stopwatch & Timer";
-                dlg.logo_icon_name = "preferences-system-time";
+                dlg.logo_icon_name = "unity-clock";
                 dlg.run ();
                 dlg.destroy ();
             });
@@ -662,7 +662,7 @@ namespace UnityClock {
 
         private void fire_alert (string summary, string body) {
             try {
-                var n = new Notify.Notification (summary, body, "preferences-system-time");
+                var n = new Notify.Notification (summary, body, "unity-clock");
                 n.set_urgency (Notify.Urgency.CRITICAL);
                 n.show ();
             } catch (Error e) {}

@@ -30,7 +30,7 @@ namespace UnityArchiver {
         public ArchiverWindow (Gtk.Application app, string? archive_path = null) {
             Object (application: app, title: "Archive Manager");
             set_default_size (780, 520);
-            set_icon_name ("file-roller");
+            set_icon_name ("unity-archiver");
 
             build_ui ();
             if (archive_path != null && FileUtils.test (archive_path, FileTest.IS_REGULAR)) {
@@ -80,7 +80,7 @@ namespace UnityArchiver {
                 dlg.program_name = "Archive Manager";
                 dlg.version = "7.8.1";
                 dlg.comments = "Native GTK3 Archive Manager (zip, tar, gz, bz2, xz, zst, 7z)";
-                dlg.logo_icon_name = "file-roller";
+                dlg.logo_icon_name = "unity-archiver";
                 dlg.run ();
                 dlg.destroy ();
             });

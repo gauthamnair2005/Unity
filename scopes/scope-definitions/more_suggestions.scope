@@ -1,7 +1,7 @@
 [Scope]
 GroupName=com.canonical.Unity.Scope.Home
 UniqueName=/com/canonical/unity/masterscope/moresuggestions
-Icon=/usr/share/icons/unity-icon-theme/places/svg/service-amazon.svg
+Icon=/opt/unity-7.8/share/unity/icons/provider-amazon.svg
 CategoryIcon=/usr/share/icons/unity-icon-theme/places/svg/group-purchase.svg
 Name=Shopping
 Type=moresug
@@ -12,6 +12,6 @@ X-Ubuntu-Gettext-Domain=unity-scope-home
 
 [Category more_suggestions]
 Name=Amazon Shopping
-Icon=/usr/share/icons/unity-icon-theme/places/svg/service-amazon.svg
+Icon=/opt/unity-7.8/share/unity/icons/provider-amazon.svg
 SortField=uri
 ContentType=social

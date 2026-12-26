@@ -41,7 +41,7 @@ ContentType=video
 
 [Category more]
 Name=Rent & Buy Movies
-Icon=/usr/share/icons/unity-icon-theme/places/svg/service-imdb.svg
+Icon=/opt/unity-7.8/share/unity/icons/provider-video.svg
 DedupField=uri
 ContentType=video
 RendererHint=portrait

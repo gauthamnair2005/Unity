@@ -2,7 +2,7 @@
 DBusName=com.canonical.Unity.Scope.Unity78.Weather
 DBusPath=/com/canonical/unity/scope/unity78/weather
 Timeout=-1
-Icon=/usr/share/icons/unity-icon-theme/places/svg/service-openweathermap.svg
+Icon=/opt/unity-7.8/share/unity/icons/provider-weather.svg
 Name=Weather (Open-Meteo)
 Description=Live weather and 5-day forecast powered by Open-Meteo (account-free).
 Type=weather

@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="amb-bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#4B4944"/>
+      <stop offset="100%" stop-color="#2E2D2A"/>
+    </linearGradient>
+    <linearGradient id="amb-hi" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.14"/>
+      <stop offset="45%" stop-color="#FFFFFF" stop-opacity="0.0"/>
+    </linearGradient>
+  </defs>
+  <rect x="3" y="3" width="58" height="58" rx="11" fill="url(#amb-bg)" stroke="#1E1D1B" stroke-width="1.5"/>
+  <rect x="4" y="4" width="56" height="56" rx="10" fill="url(#amb-hi)" stroke="#63605A" stroke-opacity="0.35" stroke-width="1"/>
+  
+  <circle cx="32" cy="32" r="18" fill="none" stroke="#DFD8C8" stroke-width="2.8"/>
+  <circle cx="24" cy="27" r="3.5" fill="#DD4814"/>
+  <circle cx="34" cy="22" r="3.5" fill="#DFD8C8"/>
+  <circle cx="42" cy="30" r="3.5" fill="#AD7FA8"/>
+  <circle cx="34" cy="40" r="4" fill="#2E2D2A" stroke="#DFD8C8" stroke-width="2.2"/>
+
+</svg>

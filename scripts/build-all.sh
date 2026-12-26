@@ -202,6 +202,8 @@ rsync -a "$ROOT/scopes/scope-definitions/" "$STAGE/share/unity/scopes/"
 install -d "$STAGE/share/dbus-1/services"
 install -m 644 "$ROOT/scopes/dbus-services"/com.canonical.Unity.Scope.Unity78.*.service "$STAGE/share/dbus-1/services/"
 install -m 644 "$ROOT/scopes/icons"/provider-*.svg "$STAGE/share/unity/icons/"
+install -d "$STAGE/share/icons/hicolor/scalable/apps"
+install -m 644 "$ROOT/apps/icons"/*.svg "$STAGE/share/icons/hicolor/scalable/apps/"
 install -m 644 "$ROOT/scopes/applications/unity-dash-music.desktop" "$STAGE/share/applications/unity-dash-music.desktop"
 
 echo "=== [6/7] Building Native Unity 7.8.1 Apps (Files, Desktop, Notes, Archiver, Clock, Calculator, Tweak Tool) ==="

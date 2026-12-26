@@ -13,7 +13,7 @@ X-Ubuntu-Gettext-Domain=unity-scope-home
 
 [Category results]
 Name=Results
-Icon=/usr/share/icons/unity-icon-theme/places/svg/service-wikipedia.svg
+Icon=/opt/unity-7.8/share/unity/icons/provider-wikipedia.svg
 DedupField=uri
 
 [Category locations]

@@ -211,6 +211,8 @@ pub fn spawn_host_xwayland(
         cmd.args(["-auth", xp]);
     }
     cmd.env("WAYLAND_DISPLAY", wl_sock)
+        .env("XCURSOR_THEME", "DMZ-White")
+        .env("XCURSOR_SIZE", "24")
         .env_remove("DISPLAY")
         .env_remove("XAUTHORITY");
     let child = cmd.spawn()?;
@@ -485,7 +487,9 @@ pub fn run_drm(host_unity: bool) -> anyhow::Result<()> {
                     .env("GTK_CSD", "0")
                     .env("LD_PRELOAD", "libgtk-nocsd.so.0")
                     .env("UNITY_78_WAYLAND_HOSTED", "1")
-                    .env("UNITY_78_TARGET_MODE", &target_mode);
+                    .env("UNITY_78_TARGET_MODE", &target_mode)
+                    .env("XCURSOR_THEME", "DMZ-White")
+                    .env("XCURSOR_SIZE", "24");
                 if let Some(ref xp) = xauth_path {
                     cmd.env("XAUTHORITY", xp);
                 } else {
@@ -582,6 +586,18 @@ pub fn run_drm(host_unity: bool) -> anyhow::Result<()> {
 
         for win in state.space.elements() {
             win.send_frame(&output, state.start_time.elapsed(), Some(Duration::ZERO), |_, _| Some(output.clone()));
+        }
+        // CRITICAL for Xwayland cursors: xwayland-cursor.c attaches a wl_surface.frame callback
+        // to the cursor WlSurface on every cursor change (e.g. arrow -> I-beam -> arrow) and will
+        // NOT commit subsequent cursor updates until that frame callback fires!
+        if let smithay::input::pointer::CursorImageStatus::Surface(ref surf) = state.cursor_status {
+            smithay::desktop::utils::send_frames_surface_tree(
+                surf,
+                &output,
+                state.start_time.elapsed(),
+                Some(Duration::ZERO),
+                |_, _| Some(output.clone()),
+            );
         }
 
         let _ = display.dispatch_clients(&mut state);

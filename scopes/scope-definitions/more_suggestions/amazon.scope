@@ -2,7 +2,7 @@
 DBusName=com.canonical.Unity.Scope.Unity78.Amazon
 DBusPath=/com/canonical/unity/scope/unity78/amazon
 Timeout=-1
-Icon=/usr/share/icons/unity-icon-theme/places/svg/service-amazon.svg
+Icon=/opt/unity-7.8/share/unity/icons/provider-amazon.svg
 Name=Amazon Shopping
 Description=Search Amazon products directly from Unity Dash.
 Type=moresug

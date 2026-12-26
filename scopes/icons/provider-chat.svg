@@ -1,7 +1,20 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#e95420"/><stop offset="100%" stop-color="#77216f"/></linearGradient></defs>
-  <rect x="4" y="4" width="120" height="120" rx="22" fill="url(#g)"/>
-  <path d="M26 36 C26 28 32 22 40 22 H88 C96 22 102 28 102 36 V74 C102 82 96 88 88 88 H56 L34 106 V88 H40 C32 88 26 82 26 74 Z" fill="#ffffff" fill-opacity="0.95"/>
-  <path d="M64 36 L68 48 L80 52 L68 56 L64 68 L60 56 L48 52 L60 48 Z" fill="#e95420"/>
-  <circle cx="84" cy="40" r="4" fill="#77216f"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="amb-bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#4B4944"/>
+      <stop offset="100%" stop-color="#2E2D2A"/>
+    </linearGradient>
+    <linearGradient id="amb-hi" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.14"/>
+      <stop offset="45%" stop-color="#FFFFFF" stop-opacity="0.0"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="22" fill="url(#amb-bg)" stroke="#1E1D1B" stroke-width="2"/>
+  <rect x="7" y="7" width="114" height="114" rx="21" fill="url(#amb-hi)" stroke="#63605A" stroke-opacity="0.35" stroke-width="1"/>
+  
+  <path d="M26 40 C26 32 32 26 40 26 H88 C96 26 102 32 102 40 V74 C102 82 96 88 88 88 H54 L34 102 V88 H40 C32 88 26 82 26 74 Z" fill="none" stroke="#DFD8C8" stroke-width="5.5" stroke-linejoin="round"/>
+  <circle cx="48" cy="57" r="5" fill="#DFD8C8"/>
+  <circle cx="64" cy="57" r="5" fill="#DD4814"/>
+  <circle cx="80" cy="57" r="5" fill="#DFD8C8"/>
+
 </svg>

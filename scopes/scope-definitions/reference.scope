@@ -1,7 +1,7 @@
 [Scope]
 GroupName=com.canonical.Unity.Scope.Home
 UniqueName=/com/canonical/unity/masterscope/reference
-Icon=/usr/share/icons/unity-icon-theme/places/svg/service-wikipedia.svg
+Icon=/opt/unity-7.8/share/unity/icons/provider-wikipedia.svg
 CategoryIcon=/usr/share/icons/unity-icon-theme/places/svg/group-reference.svg
 Name=Reference
 Type=reference
@@ -13,19 +13,19 @@ X-Ubuntu-Gettext-Domain=unity-scope-home
 
 [Category encyclopedia]
 Name=Encyclopedia
-Icon=/usr/share/icons/unity-icon-theme/places/svg/service-wikipedia.svg
+Icon=/opt/unity-7.8/share/unity/icons/provider-wikipedia.svg
 DedupField=uri
 ContentType=social
 
 [Category vocabulary]
 Name=Vocabulary
-Icon=/usr/share/icons/unity-icon-theme/places/svg/service-wikipedia.svg
+Icon=/opt/unity-7.8/share/unity/icons/provider-wikipedia.svg
 DedupField=uri
 ContentType=social
 
 [Category scholar]
 Name=Scholar
-Icon=/usr/share/icons/unity-icon-theme/places/svg/service-wikipedia.svg
+Icon=/opt/unity-7.8/share/unity/icons/provider-wikipedia.svg
 DedupField=uri
 ContentType=social
 

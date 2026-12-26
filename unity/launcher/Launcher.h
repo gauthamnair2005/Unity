@@ -21,6 +21,7 @@
 #ifndef LAUNCHER_H
 #define LAUNCHER_H
 
+#include <unordered_map>
 #include <Nux/View.h>
 #include <Nux/TimerProc.h>
 #include <NuxCore/Animation.h>
@@ -223,6 +224,9 @@ private:
 
   void SetMousePosition(int x, int y);
   void SetIconUnderMouse(AbstractLauncherIcon::Ptr const& icon);
+  void EnsureHoverFadeTimer();
+  bool OnHoverFadeTick();
+  float GetIconHoverProgress(AbstractLauncherIcon* icon) const;
 
   void SetStateMouseOverLauncher(bool over_launcher);
 
@@ -320,6 +324,7 @@ private:
   ui::AbstractIconRenderer::Ptr icon_renderer_;
   nux::ObjectPtr<nux::View> active_tooltip_;
   std::set<AbstractLauncherIcon::Ptr> animating_urgent_icons_;
+  std::unordered_map<AbstractLauncherIcon*, float> icon_hover_progress_;
 
   // used by keyboard/a11y-navigation
   AbstractLauncherIcon::Ptr icon_under_mouse_;
