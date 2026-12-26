@@ -1,0 +1,28 @@
+[Desktop Entry]
+Type=Application
+Name=Unity Tweak Tool
+GenericName=Unity 7.8.1 Configuration Tool
+Comment=Customize Unity 7.8.1 launcher, panel, virtual desktops, 3/4-finger gestures, animations, and themes
+Exec=/opt/unity-7.8/bin/unity-tweak-tool
+Icon=preferences-desktop
+Terminal=false
+Categories=Settings;DesktopSettings;GTK;
+StartupNotify=true
+StartupWMClass=unity-tweak-tool
+Actions=Gestures;Desktops;Animations;Appearance;
+
+[Desktop Action Gestures]
+Name=Touchpad Gestures
+Exec=/opt/unity-7.8/bin/unity-tweak-tool --page gestures
+
+[Desktop Action Desktops]
+Name=Virtual Desktops
+Exec=/opt/unity-7.8/bin/unity-tweak-tool --page desktops
+
+[Desktop Action Animations]
+Name=Animations & Effects
+Exec=/opt/unity-7.8/bin/unity-tweak-tool --page animations
+
+[Desktop Action Appearance]
+Name=Theme & Fonts
+Exec=/opt/unity-7.8/bin/unity-tweak-tool --page theme

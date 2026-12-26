@@ -68,9 +68,16 @@ if id "$TARGET_USER" >/dev/null 2>&1; then
   chown -R "$TARGET_USER:$TARGET_USER" "$PREFIX"
 fi
 
-# LightDM session entry (distinct from Host 'unity.desktop' and Bleeding Edge 'unity-legacy.desktop')
-install -d /usr/share/xsessions
+# LightDM X11 + Native Wayland session entries (distinct from Host 'unity.desktop' and Bleeding Edge 'unity-legacy.desktop')
+install -d /usr/share/xsessions /usr/share/wayland-sessions
 install -m 644 "$ROOT/session/unity-7.8.desktop" /usr/share/xsessions/unity-7.8.desktop
+install -m 644 "$ROOT/wayland/unity-7.8.1-wayland.desktop" /usr/share/wayland-sessions/unity-7.8.1-wayland.desktop
+install -m 755 "$ROOT/wayland/unity-7.8-wayland-session" "$PREFIX/bin/unity-7.8-wayland-session"
+install -m 755 "$ROOT/wayland/unity-wl-shell" "$PREFIX/libexec/unity-wl-shell"
+install -m 755 "$ROOT/wayland/unity-78-wl-apply-config" "$PREFIX/libexec/unity-78-wl-apply-config"
+install -m 755 "$ROOT/apps/unity-gestures/unity-78-gestures" "$PREFIX/libexec/unity-78-gestures"
+install -d "$PREFIX/share/themes/Unity-7.8-Ambiance/openbox-3"
+install -m 644 "$ROOT/wayland/theme/openbox-3/themerc" "$PREFIX/share/themes/Unity-7.8-Ambiance/openbox-3/themerc"
 
 # Dedicated unity-78-* systemd user units
 install -d /usr/lib/systemd/user /usr/lib/systemd/user/unity-78-scope-home.service.d

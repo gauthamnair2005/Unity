@@ -2,5 +2,5 @@
 Description=Unity 7.8 Self-Contained Graphical Session
 Requires=graphical-session-pre.target unity-78-shell.service xdg-desktop-autostart.target
 BindsTo=graphical-session.target unity-78-session.service
-Wants=unity-settings-daemon.service bamfdaemon.service unity-78-panel-service.service unity-78-hud.service unity-78-window-stack-bridge.service unity-78-desktop.service unity-78-scope-daemon.service unity-78-scope-home.service unity-78-music-player.service unity-78-dash-cleaner.service unity-78-bghash-sync.service unity-78-indicator-network.service
+Wants=unity-settings-daemon.service bamfdaemon.service unity-78-panel-service.service unity-78-hud.service unity-78-window-stack-bridge.service unity-78-desktop.service unity-78-gestures.service unity-78-scope-daemon.service unity-78-scope-home.service unity-78-music-player.service unity-78-dash-cleaner.service unity-78-bghash-sync.service unity-78-indicator-network.service
 Before=xdg-desktop-autostart.target

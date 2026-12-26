@@ -214,8 +214,20 @@ valac -X -w --pkg gtk+-3.0 --pkg gio-2.0 --pkg gdk-3.0 \
   -o "$STAGE/bin/unity-calculator" \
   "$ROOT/apps/unity-calculator/unity-calculator.vala"
 
+valac -X -w --pkg gtk+-3.0 --pkg gio-2.0 --pkg gdk-3.0 --pkg json-glib-1.0 \
+  -X -lm \
+  -o "$STAGE/bin/unity-tweak-tool" \
+  "$ROOT/apps/unity-tweak-tool/unity-tweak-tool.vala"
+
+install -m 755 "$ROOT/apps/unity-gestures/unity-78-gestures" "$STAGE/libexec/unity-78-gestures"
+install -m 755 "$ROOT/wayland/unity-wl-shell" "$STAGE/libexec/unity-wl-shell"
+install -m 755 "$ROOT/wayland/unity-78-wl-apply-config" "$STAGE/libexec/unity-78-wl-apply-config"
+install -m 755 "$ROOT/wayland/unity-7.8-wayland-session" "$STAGE/bin/unity-7.8-wayland-session"
+install -d "$STAGE/share/themes/Unity-7.8-Ambiance/openbox-3"
+install -m 644 "$ROOT/wayland/theme/openbox-3/themerc" "$STAGE/share/themes/Unity-7.8-Ambiance/openbox-3/themerc"
+
 install -m 644 "$ROOT/apps/applications"/unity-*.desktop "$STAGE/share/applications/"
 install -d "$STAGE/etc/xdg/autostart"
 install -m 644 "$ROOT/session/autostart/nemo-unity-autostart.desktop" "$STAGE/etc/xdg/autostart/nemo-unity-autostart.desktop"
 
-echo "ALL_UNITY_78_BUILT_OK -> $STAGE"
+echo "ALL_UNITY_781_BUILT_OK -> $STAGE"

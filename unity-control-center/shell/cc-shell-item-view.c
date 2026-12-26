@@ -165,7 +165,7 @@ cc_shell_item_view_update_cells (CcShellItemView *view)
 			/* We only have one text cell */
 			break;
 		}
-		gtk_cell_renderer_set_padding(cell, 10, 10);
+		gtk_cell_renderer_set_padding(cell, 4, 2);
 	}
 }
 

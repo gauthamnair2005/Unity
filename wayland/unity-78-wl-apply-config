@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""
+Generates ~/.config/unity-7.8/wayland/rc.xml & autostart from Unity Tweak Tool 7.8.1 settings
+and triggers live `labwc --reconfigure` + `unity-wl-shell` IPC reload.
+"""
+
+import json
+import os
+import socket
+import subprocess
+
+CFG_DIR = os.path.expanduser("~/.config/unity-7.8")
+WL_DIR = os.path.join(CFG_DIR, "wayland")
+TWEAK_PATH = os.path.join(CFG_DIR, "tweak.json")
+WL_SOCK = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "unity-78-wl.sock")
+PREFIX = "/opt/unity-7.8"
+
+os.makedirs(WL_DIR, exist_ok=True)
+
+tweak = {
+    "desktops_count": "4",
+    "window_shadows": "true",
+    "window_snapping": "true",
+    "animations_enabled": "true",
+}
+try:
+    with open(TWEAK_PATH, "r", encoding="utf-8") as f:
+        tweak.update({k: str(v) for k, v in json.load(f).items()})
+except Exception:
+    pass
+
+desktops = max(1, min(8, int(tweak.get("desktops_count", "4"))))
+shadows = "yes" if tweak.get("window_shadows", "true") != "false" else "no"
+snap_range = "10" if tweak.get("window_snapping", "true") != "false" else "0"
+
+desktop_binds = "\n".join(
+    f'    <keybind key="W-{i}"><action name="GoToDesktop" to="{i}" /></keybind>'
+    for i in range(1, desktops + 1)
+)
+
+rc_xml = f"""<?xml version="1.0"?>
+<labwc_config>
+  <core>
+    <decoration>server</decoration>
+    <gap>0</gap>
+  </core>
+
+  <theme>
+    <name>Unity-7.8-Ambiance</name>
+    <cornerRadius>6</cornerRadius>
+    <dropShadows>{shadows}</dropShadows>
+    <titlebar>
+      <layout>close,iconify,maximize:label</layout>
+      <showTitle>yes</showTitle>
+    </titlebar>
+    <font place="ActiveWindow">
+      <name>Ubuntu</name>
+      <size>10</size>
+      <weight>bold</weight>
+    </font>
+  </theme>
+
+  <desktops number="{desktops}">
+    <popupTime>600</popupTime>
+  </desktops>
+
+  <snapping>
+    <range>{snap_range}</range>
+    <overlay enabled="yes" />
+    <topMaximize>yes</topMaximize>
+  </snapping>
+
+  <libinput>
+    <device category="touchpad">
+      <naturalScroll>yes</naturalScroll>
+      <tap>yes</tap>
+      <pointerSpeed>0.15</pointerSpeed>
+    </device>
+  </libinput>
+
+  <keyboard>
+    <!-- Classic Unity 7 Shortcuts -->
+    <keybind key="Super_L">
+      <action name="Execute" command="{PREFIX}/libexec/unity-78-gestures --trigger toggle-dash" />
+    </keybind>
+    <keybind key="A-Space">
+      <action name="Execute" command="{PREFIX}/libexec/unity-78-gestures --trigger toggle-hud" />
+    </keybind>
+    <keybind key="W-h">
+      <action name="Execute" command="{PREFIX}/libexec/unity-78-gestures --trigger toggle-hud" />
+    </keybind>
+    <keybind key="W-s">
+      <action name="Execute" command="{PREFIX}/libexec/unity-78-gestures --trigger expo" />
+    </keybind>
+    <keybind key="W-d">
+      <action name="ToggleShowDesktop" />
+    </keybind>
+    <keybind key="C-W-d">
+      <action name="ToggleShowDesktop" />
+    </keybind>
+    <keybind key="C-A-t">
+      <action name="Execute" command="gnome-terminal" />
+    </keybind>
+    <keybind key="W-e">
+      <action name="Execute" command="{PREFIX}/bin/unity-files" />
+    </keybind>
+
+    <!-- Virtual Desktops (Ctrl+Alt+Left/Right + Super+1..N) -->
+    <keybind key="C-A-Left">
+      <action name="GoToDesktop" to="left" wrap="yes" />
+    </keybind>
+    <keybind key="C-A-Right">
+      <action name="GoToDesktop" to="right" wrap="yes" />
+    </keybind>
+    <keybind key="C-A-S-Left">
+      <action name="SendToDesktop" to="left" follow="yes" wrap="yes" />
+    </keybind>
+    <keybind key="C-A-S-Right">
+      <action name="SendToDesktop" to="right" follow="yes" wrap="yes" />
+    </keybind>
+{desktop_binds}
+
+    <!-- Window Management & Grid Snapping -->
+    <keybind key="A-Tab">
+      <action name="NextWindow" />
+    </keybind>
+    <keybind key="A-S-Tab">
+      <action name="PreviousWindow" />
+    </keybind>
+    <keybind key="A-F4">
+      <action name="Close" />
+    </keybind>
+    <keybind key="W-Left">
+      <action name="SnapToEdge" direction="left" />
+    </keybind>
+    <keybind key="W-Right">
+      <action name="SnapToEdge" direction="right" />
+    </keybind>
+    <keybind key="W-Up">
+      <action name="ToggleMaximize" />
+    </keybind>
+    <keybind key="W-Down">
+      <action name="Unmaximize" />
+    </keybind>
+  </keyboard>
+
+  <mouse>
+    <context name="Titlebar">
+      <mousebind button="Left" action="Drag"><action name="Move" /></mousebind>
+      <mousebind button="Left" action="DoubleClick"><action name="ToggleMaximize" /></mousebind>
+    </context>
+    <context name="Close">
+      <mousebind button="Left" action="Click"><action name="Close" /></mousebind>
+    </context>
+    <context name="Maximize">
+      <mousebind button="Left" action="Click"><action name="ToggleMaximize" /></mousebind>
+    </context>
+    <context name="Iconify">
+      <mousebind button="Left" action="Click"><action name="Iconify" /></mousebind>
+    </context>
+    <context name="Frame">
+      <mousebind button="A-Left" action="Drag"><action name="Move" /></mousebind>
+      <mousebind button="A-Right" action="Drag"><action name="Resize" /></mousebind>
+    </context>
+  </mouse>
+</labwc_config>
+"""
+
+with open(os.path.join(WL_DIR, "rc.xml"), "w", encoding="utf-8") as f:
+    f.write(rc_xml)
+
+autostart = f"""#!/usr/bin/env bash
+# Unity 7.8.1 Pure Wayland Session Autostart (Zero X11, Zero Lomiri)
+{PREFIX}/libexec/unity-78-scope-daemon &
+{PREFIX}/libexec/unity-78-music-player &
+{PREFIX}/libexec/unity-desktop &
+{PREFIX}/libexec/unity-wl-shell &
+{PREFIX}/libexec/unity-78-gestures &
+"""
+auto_path = os.path.join(WL_DIR, "autostart")
+with open(auto_path, "w", encoding="utf-8") as f:
+    f.write(autostart)
+os.chmod(auto_path, 0o755)
+
+# Live reload labwc & unity-wl-shell if running
+if os.environ.get("WAYLAND_DISPLAY"):
+    subprocess.Popen(["labwc", "--reconfigure"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+if os.path.exists(WL_SOCK):
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(0.5)
+            s.connect(WL_SOCK)
+            s.sendall(b"reload-config\n")
+    except Exception:
+        pass

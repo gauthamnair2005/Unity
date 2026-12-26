@@ -946,8 +946,8 @@ maybe_add_category_view (GnomeControlCenter *shell,
     {
       GtkWidget *separator;
       separator = gtk_separator_new (GTK_ORIENTATION_HORIZONTAL);
-      gtk_widget_set_margin_top (separator, 11);
-      gtk_widget_set_margin_bottom (separator, 10);
+      gtk_widget_set_margin_top (separator, 4);
+      gtk_widget_set_margin_bottom (separator, 4);
       gtk_box_pack_start (GTK_BOX (shell->priv->main_vbox), separator, FALSE, FALSE, 0);
       gtk_widget_show (separator);
     }
@@ -1050,10 +1050,10 @@ setup_model (GnomeControlCenter *shell)
 {
   GnomeControlCenterPrivate *priv = shell->priv;
 
-  gtk_widget_set_margin_top (shell->priv->main_vbox, 8);
-  gtk_widget_set_margin_bottom (shell->priv->main_vbox, 8);
-  gtk_widget_set_margin_left (shell->priv->main_vbox, 12);
-  gtk_widget_set_margin_right (shell->priv->main_vbox, 12);
+  gtk_widget_set_margin_top (shell->priv->main_vbox, 4);
+  gtk_widget_set_margin_bottom (shell->priv->main_vbox, 4);
+  gtk_widget_set_margin_left (shell->priv->main_vbox, 8);
+  gtk_widget_set_margin_right (shell->priv->main_vbox, 8);
   gtk_container_set_focus_vadjustment (GTK_CONTAINER (shell->priv->main_vbox),
                                        gtk_scrolled_window_get_vadjustment (GTK_SCROLLED_WINDOW (shell->priv->scrolled_window)));
 

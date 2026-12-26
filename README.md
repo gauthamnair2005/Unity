@@ -1,6 +1,6 @@
-# Unity 7.8 — Unified Classic Unity Desktop for Modern Ubuntu (26.10+)
+# Unity 7.8.1 — Unified Classic Unity Desktop (Wayland & X11) for Modern Ubuntu (26.10+)
 
-**Unity 7.8** brings the classic Unity 7 desktop experience—Compiz shell, HUD with global app menu, multi-lens Dash, own Control Center, and full panel indicator suite—to modern Ubuntu (26.10+) in a **100% self-contained `/opt/unity-7.8` prefix**, running cleanly alongside Host Ubuntu Unity (`/usr`) and Bleeding Edge Unity Legacy (`/opt/unity-legacy`).
+**Unity 7.8.1** brings the classic Unity 7.5 desktop experience—now with a **native Wayland session (zero X11, zero Lomiri, 100% Unity 7.5 UI)** alongside X11/Compiz—plus a compact Control Center 7.8.1, native bundled **Files & Desktop Backend**, **Clock**, **Calculator**, **revamped Unity Tweak Tool**, **Windows-style 3- & 4-finger touchpad gestures**, virtual desktops, and smooth animations in a **100% self-contained `/opt/unity-7.8` prefix**.
 
 ---
 
@@ -21,7 +21,14 @@
   - **Full-Song In-Dash Audio Player**: Streams full-length songs right inside Dash Preview or in background mode via GStreamer 1.0 + MPRIS2 (controlled from the top-panel Sound Indicator).
   - **Keyless Free AI Chat Lens**: Account-free, stateless AI Q&A inside Home Dash and the AI Chat lens with Concise / Detailed / Code style filters.
   - **Zero-Disk-Cache Dash Cleaner**: Event-driven daemon clears in-memory caches and frees RAM automatically when the Dash or Preview closes (while preserving active background Dash music until stopped).
-- **Classic Settings & Wallpaper Chameleon Sync**: Legacy `unity-control-center` mapped to modern Ubuntu 26.10 libraries plus automatic wallpaper/accent-color synchronization (`unity-legacy-bghash-sync`).
+- **Native Wayland Session (`Unity 7.8.1 (Wayland)`)**: Drops X11 completely without adopting Lomiri—pure GTK3 + `libgtk-layer-shell` Top Panel, Chameleon Launcher (with dynamic Host OS Logo), Frosted Dash (wired to `unity-78-scopes.sock`), HUD, 4-Desktop Expo Overview, Ambiance left-aligned window decorations, and native `unity-desktop` background surface.
+- **Bundled Native Unity 7.8.1 Apps (GTK3 / GIO — Wayland & X11 Ready)**:
+  - **Unity Files & Desktop Backend** (`unity-files` + `unity-desktop` with dual `GDK_WINDOW_TYPE_HINT_DESKTOP` / `gtk-layer-shell` `LAYER_BACKGROUND`).
+  - **Unity Clock** (World Clocks, Alarms, Stopwatch, Countdown Timer with Cairo progress ring).
+  - **Unity Calculator** (Basic, Scientific, and Programmer HEX/DEC/OCT/BIN modes).
+  - **Revamped Unity Tweak Tool 7.8.1** (Launcher, Panel, Virtual Desktops, 3/4-Finger Touchpad Gestures, Animations, Themes).
+- **Modern Multi-Finger Touchpad Gestures & Virtual Desktops**: Windows-style 3-finger & 4-finger swipe/pinch gestures (`unity-78-gestures`), configurable virtual desktops & Expo overview, and smooth window animations/snapping.
+- **Compact Settings App (7.8.1) & Wallpaper Chameleon Sync**: Tightened `unity-control-center 7.8.1` fitting cleanly on 1366×768 displays without unnecessary scrollbars, updated `unity 7.8.1` Details branding, and automatic wallpaper/accent-color sync (`unity-78-bghash-sync`).
 
 ---
 
@@ -33,7 +40,9 @@ Unity_7.8/
 ├── unity-control-center/  # Legacy Unity Settings app updated for modern system libraries
 ├── indicators/            # Full panel indicator suite & HUD service sources
 ├── scopes/                # Multi-threaded scope daemon, Vala host, Home order shim, music player, cleaner, icons & .scope files
-├── session/               # LightDM xsession, Compiz/session launchers, and systemd user units
+├── apps/                  # Native Unity 7.8.1 apps (Files + Desktop backend, Clock, Calculator, Tweak Tool, Gestures)
+├── wayland/               # Native Wayland Unity 7.8.1 shell (gtk-layer-shell), Ambiance theme, labwc config & session
+├── session/               # LightDM xsession, Compiz/session launchers, autostart overrides, and systemd user units
 ├── scripts/               # Dependency installer, unified build script, and LightDM session installer
 └── docs/                  # Detailed architecture, scopes reference, and build documentation
 ```

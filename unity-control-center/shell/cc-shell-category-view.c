@@ -136,7 +136,10 @@ cc_shell_category_view_constructed (GObject *object)
                                  "pixbuf", COL_PIXBUF);
 
   gtk_icon_view_set_text_column (GTK_ICON_VIEW (iconview), COL_NAME);
-  gtk_icon_view_set_item_width (GTK_ICON_VIEW (iconview), 100);
+  gtk_icon_view_set_item_width (GTK_ICON_VIEW (iconview), 92);
+  gtk_icon_view_set_row_spacing (GTK_ICON_VIEW (iconview), 2);
+  gtk_icon_view_set_column_spacing (GTK_ICON_VIEW (iconview), 4);
+  gtk_icon_view_set_item_padding (GTK_ICON_VIEW (iconview), 2);
   cc_shell_item_view_update_cells (CC_SHELL_ITEM_VIEW (iconview));
   gtk_icon_view_set_columns (GTK_ICON_VIEW (iconview), 7);
 
@@ -147,9 +150,9 @@ cc_shell_category_view_constructed (GObject *object)
       PangoAttrList *attrs;
 
       label = gtk_label_new (priv->name);
-      gtk_widget_set_margin_top(label, 10);
-      gtk_widget_set_margin_bottom(label, 20);
-      gtk_widget_set_margin_left(label, 10);
+      gtk_widget_set_margin_top(label, 4);
+      gtk_widget_set_margin_bottom(label, 6);
+      gtk_widget_set_margin_left(label, 8);
       attrs = pango_attr_list_new ();
       pango_attr_list_insert (attrs, pango_attr_weight_new (PANGO_WEIGHT_BOLD));
       gtk_label_set_attributes (GTK_LABEL (label), attrs);

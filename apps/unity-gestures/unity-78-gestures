@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""
+Unity 7.8.1 Multi-Finger Touchpad Gestures Daemon (3-Finger & 4-Finger, Windows-style)
+Works across BOTH Native Wayland (via Unity 7.8.1 Wayland IPC socket) and X11 (Compiz D-Bus / xdotool).
+Also supports `--trigger <action>` for direct invocation from labwc rc.xml / Unity Tweak Tool!
+"""
+
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+CFG_PATH = os.path.expanduser("~/.config/unity-7.8/gestures.json")
+WL_SOCK = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "unity-78-wl.sock")
+
+DEFAULTS = {
+    "enabled": "true",
+    "swipe_3_up": "overview",
+    "swipe_3_down": "show-desktop",
+    "swipe_3_left": "next-window",
+    "swipe_3_right": "prev-window",
+    "swipe_4_left": "desktop-next",
+    "swipe_4_right": "desktop-prev",
+    "swipe_4_up": "expo",
+    "swipe_4_down": "toggle-dash",
+    "pinch_in": "expo",
+    "pinch_out": "toggle-dash",
+}
+
+config = dict(DEFAULTS)
+
+
+def load_config(*_):
+    global config
+    config = dict(DEFAULTS)
+    try:
+        with open(CFG_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, dict):
+                for k, v in data.items():
+                    config[k] = str(v)
+    except Exception:
+        pass
+
+
+def send_wl_ipc(cmd: str) -> bool:
+    if not os.path.exists(WL_SOCK):
+        return False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(0.5)
+            s.connect(WL_SOCK)
+            s.sendall((cmd + "\n").encode("utf-8"))
+        return True
+    except Exception:
+        return False
+
+
+def dispatch_action(action: str):
+    if not action or action == "none":
+        return
+
+    is_wayland = os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland" or bool(os.environ.get("WAYLAND_DISPLAY"))
+
+    if is_wayland:
+        if action == "toggle-dash":
+            send_wl_ipc("toggle-dash")
+            return
+        if action == "toggle-hud":
+            send_wl_ipc("toggle-hud")
+            return
+        if action in ("expo", "overview"):
+            send_wl_ipc("toggle-overview")
+            return
+        if action in ("desktop-next", "desktop-prev", "show-desktop", "next-window", "prev-window"):
+            send_wl_ipc(action)
+            return
+
+    # X11 / Compiz dispatch via D-Bus + xdotool fallback
+    if action == "toggle-dash":
+        subprocess.Popen(["gdbus", "call", "--session", "--dest", "com.canonical.Unity",
+                          "--object-path", "/com/canonical/Unity/Dash",
+                          "--method", "com.canonical.Unity.Dash.Toggle"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+    if action == "toggle-hud":
+        subprocess.Popen(["gdbus", "call", "--session", "--dest", "com.canonical.Unity",
+                          "--object-path", "/com/canonical/Unity/Hud",
+                          "--method", "com.canonical.Unity.Hud.Toggle"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+    if action == "expo":
+        subprocess.Popen(["gdbus", "call", "--session", "--dest", "org.freedesktop.compiz",
+                          "--object-path", "/org/freedesktop/compiz/expo/screen0/expo_key",
+                          "--method", "org.freedesktop.compiz.activate", "root", "int32:0"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+    if action == "overview":
+        subprocess.Popen(["gdbus", "call", "--session", "--dest", "org.freedesktop.compiz",
+                          "--object-path", "/org/freedesktop/compiz/scale/screen0/initiate_key",
+                          "--method", "org.freedesktop.compiz.activate", "root", "int32:0"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+    if action == "show-desktop":
+        subprocess.Popen(["gdbus", "call", "--session", "--dest", "org.freedesktop.compiz",
+                          "--object-path", "/org/freedesktop/compiz/core/screen0/show_desktop_key",
+                          "--method", "org.freedesktop.compiz.activate", "root", "int32:0"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+    if action == "desktop-next":
+        subprocess.Popen(["gdbus", "call", "--session", "--dest", "org.freedesktop.compiz",
+                          "--object-path", "/org/freedesktop/compiz/wall/screen0/right_key",
+                          "--method", "org.freedesktop.compiz.activate", "root", "int32:0"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+    if action == "desktop-prev":
+        subprocess.Popen(["gdbus", "call", "--session", "--dest", "org.freedesktop.compiz",
+                          "--object-path", "/org/freedesktop/compiz/wall/screen0/left_key",
+                          "--method", "org.freedesktop.compiz.activate", "root", "int32:0"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+    if action == "next-window" and shutil.which("xdotool"):
+        subprocess.Popen(["xdotool", "key", "Alt+Tab"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+    if action == "prev-window" and shutil.which("xdotool"):
+        subprocess.Popen(["xdotool", "key", "Alt+Shift+Tab"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+
+
+def run_daemon():
+    signal.signal(signal.SIGHUP, load_config)
+    load_config()
+
+    libinput = shutil.which("libinput")
+    if not libinput:
+        print("unity-78-gestures: 'libinput' CLI not installed; standing by for --trigger calls.", flush=True)
+        while True:
+            time.sleep(3600)
+
+    proc = subprocess.Popen(
+        [libinput, "debug-events"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+
+    swipe_fingers = 0
+    dx_sum = 0.0
+    dy_sum = 0.0
+    pinch_scale = 1.0
+    re_swipe_begin = re.compile(r"GESTURE_SWIPE_BEGIN\s+\S+\s+(\d+)")
+    re_swipe_upd = re.compile(r"GESTURE_SWIPE_UPDATE\s+\S+\s+(\d+)\s+([-\d.]+)/([-\d.]+)")
+    re_pinch_upd = re.compile(r"GESTURE_PINCH_UPDATE\s+\S+\s+\d+\s+[-\d.]+/[-\d.]+\s+\([^)]+\)\s+([-\d.]+)")
+
+    for line in proc.stdout:
+        if config.get("enabled", "true") == "false":
+            continue
+        if "GESTURE_SWIPE_BEGIN" in line:
+            m = re_swipe_begin.search(line)
+            swipe_fingers = int(m.group(1)) if m else 0
+            dx_sum = 0.0
+            dy_sum = 0.0
+        elif "GESTURE_SWIPE_UPDATE" in line:
+            m = re_swipe_upd.search(line)
+            if m:
+                swipe_fingers = int(m.group(1))
+                dx_sum += float(m.group(2))
+                dy_sum += float(m.group(3))
+        elif "GESTURE_SWIPE_END" in line:
+            if "cancelled" not in line and swipe_fingers in (3, 4):
+                if abs(dx_sum) >= 35.0 or abs(dy_sum) >= 35.0:
+                    if abs(dx_sum) > abs(dy_sum):
+                        direction = "right" if dx_sum > 0 else "left"
+                    else:
+                        direction = "down" if dy_sum > 0 else "up"
+                    key = f"swipe_{swipe_fingers}_{direction}"
+                    dispatch_action(config.get(key, "none"))
+            swipe_fingers = 0
+            dx_sum = 0.0
+            dy_sum = 0.0
+        elif "GESTURE_PINCH_BEGIN" in line:
+            pinch_scale = 1.0
+        elif "GESTURE_PINCH_UPDATE" in line:
+            m = re_pinch_upd.search(line)
+            if m:
+                pinch_scale = float(m.group(1))
+        elif "GESTURE_PINCH_END" in line:
+            if "cancelled" not in line:
+                if pinch_scale < 0.78:
+                    dispatch_action(config.get("pinch_in", "none"))
+                elif pinch_scale > 1.28:
+                    dispatch_action(config.get("pinch_out", "none"))
+            pinch_scale = 1.0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 3 and sys.argv[1] == "--trigger":
+        load_config()
+        dispatch_action(sys.argv[2])
+    else:
+        run_daemon()

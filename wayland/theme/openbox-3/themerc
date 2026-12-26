@@ -1,0 +1,58 @@
+# Unity 7.8.1 Ambiance Window Theme for Native Wayland (labwc / Openbox-3)
+# Classic Unity 7.5 dark charcoal-aubergine titlebars + Ubuntu orange Close button
+
+border.width: 1
+border.color: #2B2A28
+padding.width: 6
+padding.height: 4
+window.handle.width: 0
+window.client.padding.width: 0
+window.client.padding.height: 0
+window.label.text.justify: left
+
+# Active Window Titlebar (Ambiance gradient)
+window.active.title.bg: flat vertical gradient
+window.active.title.bg.color: #575652
+window.active.title.bg.colorTo: #3E3D39
+window.active.label.bg: parentrelative
+window.active.label.text.color: #F2F1F0
+window.active.border.color: #2C2B29
+
+# Active Window Buttons (Close = Classic Ubuntu Orange #E95420)
+window.active.button.unpressed.bg: parentrelative
+window.active.button.unpressed.image.color: #DFDBD2
+window.active.button.close.unpressed.image.color: #E95420
+window.active.button.hover.bg: flat solid
+window.active.button.hover.bg.color: #E95420
+window.active.button.hover.image.color: #FFFFFF
+window.active.button.pressed.bg: flat solid
+window.active.button.pressed.bg.color: #C74316
+window.active.button.pressed.image.color: #FFFFFF
+
+# Inactive Window Titlebar
+window.inactive.title.bg: flat solid
+window.inactive.title.bg.color: #3C3B37
+window.inactive.label.bg: parentrelative
+window.inactive.label.text.color: #9B9891
+window.inactive.border.color: #2A2927
+window.inactive.button.unpressed.bg: parentrelative
+window.inactive.button.unpressed.image.color: #88857F
+
+# Menus & OSD (Ambiance dark)
+menu.border.width: 1
+menu.border.color: #2B2A28
+menu.items.bg: flat solid
+menu.items.bg.color: #3C3B37
+menu.items.text.color: #EEEEEC
+menu.items.active.bg: flat solid
+menu.items.active.bg.color: #E95420
+menu.items.active.text.color: #FFFFFF
+menu.separator.color: #52514C
+
+osd.bg: flat solid
+osd.bg.color: #2C1225
+osd.border.width: 1
+osd.border.color: #E95420
+osd.label.text.color: #FFFFFF
+osd.window-switcher.width: 560
+osd.window-switcher.padding: 10
