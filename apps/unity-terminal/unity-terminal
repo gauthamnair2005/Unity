@@ -1,0 +1,1420 @@
+#!/usr/bin/env python3
+"""
+Native Terminal (GNOME Terminal 3.xx CLI-compatible, VTE 2.91 + GTK3)
+- Classic Ubuntu Aubergine (#300A24) background, crisp white foreground,
+  Ubuntu Tango 16-color palette, and Ubuntu Mono font.
+- Full Unity HUD / Global Menu (File, Edit, View, Search, Terminal, Tabs, Help).
+- Multi-tabbed with CWD inheritance, clickable URLs, inline Find bar,
+  Save Contents (via native unity-file-dialog), and live Preferences.
+- Supports GNOME Terminal 3.xx flags: --working-directory, --title/-t,
+  --command/-e, --execute/-x, --, --tab, --window, --maximize,
+  --full-screen, --hide-menubar, --show-menubar, --geometry, --zoom,
+  --profile, --wait, --preferences, --version.
+"""
+
+import configparser
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import urllib.parse
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("Pango", "1.0")
+gi.require_version("Vte", "2.91")
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango, Vte
+
+APP_VERSION = "3.54.0"
+CONFIG_DIR = os.path.join(GLib.get_user_config_dir(), "unity-7.8")
+CONFIG_PATH = os.path.join(CONFIG_DIR, "terminal.ini")
+FILE_DIALOG_BIN = "/opt/unity-7.8/bin/unity-file-dialog"
+
+# Authentic Ubuntu Tango 16-color ANSI palette (GNOME Terminal 3.xx Ubuntu default)
+TANGO_PALETTE = [
+    "#2E3436", "#CC0000", "#4E9A06", "#C4A000",
+    "#3465A4", "#75507B", "#06989A", "#D3D7CF",
+    "#555753", "#EF2929", "#8AE234", "#FCE94F",
+    "#729FCF", "#AD7FA8", "#34E2E2", "#EEEEEC",
+]
+
+SOLARIZED_PALETTE = [
+    "#073642", "#DC322F", "#859900", "#B58900",
+    "#268BD2", "#D33682", "#2AA198", "#EEE8D5",
+    "#002B36", "#CB4B16", "#586E75", "#657B83",
+    "#839496", "#6C71C4", "#93A1A1", "#FDF6E3",
+]
+
+COLOR_SCHEMES = {
+    "Ubuntu Aubergine": {
+        "bg": "#300A24",
+        "fg": "#FFFFFF",
+        "bold": "#FFFFFF",
+        "cursor": "#FFFFFF",
+        "palette": TANGO_PALETTE,
+    },
+    "Ubuntu Aubergine (Deep)": {
+        "bg": "#2C001E",
+        "fg": "#F2F1F0",
+        "bold": "#FFFFFF",
+        "cursor": "#E95420",
+        "palette": TANGO_PALETTE,
+    },
+    "Ambiance Dark": {
+        "bg": "#1E1E1E",
+        "fg": "#EEEEEC",
+        "bold": "#FFFFFF",
+        "cursor": "#E95420",
+        "palette": TANGO_PALETTE,
+    },
+    "Tango Light": {
+        "bg": "#EEEEEC",
+        "fg": "#2E3436",
+        "bold": "#000000",
+        "cursor": "#2E3436",
+        "palette": TANGO_PALETTE,
+    },
+    "Solarized Dark": {
+        "bg": "#002B36",
+        "fg": "#839496",
+        "bold": "#93A1A1",
+        "cursor": "#93A1A1",
+        "palette": SOLARIZED_PALETTE,
+    },
+    "Green on Black": {
+        "bg": "#000000",
+        "fg": "#00FF00",
+        "bold": "#66FF66",
+        "cursor": "#00FF00",
+        "palette": TANGO_PALETTE,
+    },
+}
+
+DEFAULT_SETTINGS = {
+    "scheme": "Ubuntu Aubergine",
+    "bg_color": "#300A24",
+    "fg_color": "#FFFFFF",
+    "use_custom_colors": False,
+    "font": "Ubuntu Mono 11",
+    "opacity": 100,
+    "scrollback_lines": 10000,
+    "unlimited_scrollback": False,
+    "show_scrollbar": True,
+    "show_menubar": True,
+    "cursor_shape": "block",  # block, ibeam, underline
+    "cursor_blink": "system",  # system, on, off
+    "audible_bell": False,
+    "bold_is_bright": True,
+    "rewrap_on_resize": True,
+    "confirm_close": True,
+    "default_cols": 80,
+    "default_rows": 24,
+}
+
+URL_REGEX_STR = (
+    r"(https?|ftps?|file)://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+"
+    r"|www\.[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+"
+)
+PCRE2_MULTILINE = 0x00000400
+PCRE2_CASELESS = 0x00000008
+
+
+def parse_rgba(spec, alpha=1.0):
+    rgba = Gdk.RGBA()
+    if not rgba.parse(spec):
+        rgba.parse("#300A24")
+    rgba.alpha = max(0.15, min(1.0, alpha))
+    return rgba
+
+
+def load_settings():
+    cfg = dict(DEFAULT_SETTINGS)
+    cp = configparser.ConfigParser()
+    if os.path.exists(CONFIG_PATH):
+        try:
+            cp.read(CONFIG_PATH, encoding="utf-8")
+            if cp.has_section("terminal"):
+                s = cp["terminal"]
+                for k, default in DEFAULT_SETTINGS.items():
+                    if k not in s:
+                        continue
+                    if isinstance(default, bool):
+                        cfg[k] = s.getboolean(k, fallback=default)
+                    elif isinstance(default, int):
+                        cfg[k] = s.getint(k, fallback=default)
+                    else:
+                        cfg[k] = s.get(k, fallback=default)
+        except Exception:
+            pass
+    return cfg
+
+
+def save_settings(cfg):
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        cp = configparser.ConfigParser()
+        cp["terminal"] = {k: str(v) for k, v in cfg.items()}
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            cp.write(f)
+    except Exception:
+        pass
+
+
+def get_default_shell():
+    sh = os.environ.get("SHELL")
+    if sh and os.path.isfile(sh) and os.access(sh, os.X_OK):
+        return sh
+    for cand in ("/bin/bash", "/usr/bin/bash", "/bin/sh"):
+        if os.path.isfile(cand):
+            return cand
+    return "/bin/sh"
+
+
+def install_aubergine_css():
+    css = b"""
+    window.terminal-window {
+        background-color: #24071B;
+    }
+    window.terminal-window notebook > header {
+        background-color: #26081D;
+        border-bottom: 1px solid #4A193B;
+        padding: 0px;
+    }
+    window.terminal-window notebook > header tab {
+        background-color: #26081D;
+        color: #D8C7D3;
+        border: none;
+        border-right: 1px solid #3F1432;
+        padding: 3px 8px;
+        min-height: 24px;
+    }
+    window.terminal-window notebook > header tab:checked {
+        background-color: #300A24;
+        color: #FFFFFF;
+        box-shadow: inset 0 -2px #E95420;
+    }
+    window.terminal-window notebook > header tab button {
+        padding: 0px 2px;
+        min-width: 16px;
+        min-height: 16px;
+        color: #BFA8B8;
+        background: transparent;
+        border: none;
+        box-shadow: none;
+    }
+    window.terminal-window notebook > header tab button:hover {
+        color: #FFFFFF;
+        background-color: rgba(233, 84, 32, 0.35);
+        border-radius: 3px;
+    }
+    box.terminal-find-bar {
+        background-color: #26081D;
+        color: #FFFFFF;
+        border-bottom: 1px solid #4A193B;
+        padding: 4px 8px;
+    }
+    box.terminal-find-bar entry {
+        background-color: #3A102D;
+        color: #FFFFFF;
+        border: 1px solid #662952;
+        caret-color: #FFFFFF;
+    }
+    box.terminal-find-bar button {
+        color: #F2F1F0;
+    }
+    """
+    provider = Gtk.CssProvider()
+    provider.load_from_data(css)
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(),
+        provider,
+        Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+    )
+
+
+class TerminalTab(Gtk.Box):
+    def __init__(self, window, settings, working_dir=None, command=None, custom_title=None, zoom=1.0):
+        super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        self.window = window
+        self.settings = settings
+        self.child_pid = -1
+        self.custom_title = custom_title
+        self.url_tag = -1
+        self._last_url = None
+
+        self.vte = Vte.Terminal()
+        self.vte.set_allow_hyperlink(True)
+        self.vte.set_mouse_autohide(True)
+        self.vte.set_scroll_on_output(False)
+        self.vte.set_scroll_on_keystroke(True)
+        self.vte.set_font_scale(max(0.4, min(4.0, zoom)))
+
+        # URL hover & Ctrl+Click detection
+        try:
+            url_rx = Vte.Regex.new_for_match(URL_REGEX_STR, -1, PCRE2_MULTILINE | PCRE2_CASELESS)
+            self.url_tag = self.vte.match_add_regex(url_rx, 0)
+            self.vte.match_set_cursor_name(self.url_tag, "pointer")
+        except Exception:
+            self.url_tag = -1
+
+        self.scrollbar = Gtk.Scrollbar(orientation=Gtk.Orientation.VERTICAL, adjustment=self.vte.get_vadjustment())
+        self.pack_start(self.vte, True, True, 0)
+        self.pack_end(self.scrollbar, False, False, 0)
+
+        self.apply_settings(settings)
+
+        self.vte.connect("child-exited", self._on_child_exited)
+        self.vte.connect("window-title-changed", self._on_title_changed)
+        self.vte.connect("button-press-event", self._on_button_press)
+        self.vte.connect("increase-font-size", lambda *_: self.window.zoom_delta(0.1))
+        self.vte.connect("decrease-font-size", lambda *_: self.window.zoom_delta(-0.1))
+
+        self.show_all()
+        self.scrollbar.set_visible(bool(settings.get("show_scrollbar", True)))
+
+        self._spawn_shell(working_dir, command)
+
+    def _spawn_shell(self, working_dir, command):
+        cwd = working_dir if (working_dir and os.path.isdir(working_dir)) else os.path.expanduser("~")
+        argv = command if (command and len(command) > 0) else [get_default_shell()]
+
+        env_dict = dict(os.environ)
+        env_dict["TERM"] = "xterm-256color"
+        env_dict["COLORTERM"] = "truecolor"
+        env_dict["VTE_VERSION"] = str(
+            Vte.get_major_version() * 10000 + Vte.get_minor_version() * 100 + Vte.get_micro_version()
+        )
+        envv = [f"{k}={v}" for k, v in env_dict.items()]
+
+        def on_spawned(_term, pid, err):
+            if err is not None:
+                msg = f"\r\n[Failed to start {' '.join(argv)}: {err.message}]\r\n"
+                self.vte.feed(msg.encode("utf-8", errors="replace"))
+            else:
+                self.child_pid = pid
+
+        self.vte.spawn_async(
+            Vte.PtyFlags.DEFAULT,
+            cwd,
+            argv,
+            envv,
+            GLib.SpawnFlags.SEARCH_PATH,
+            None,
+            None,
+            -1,
+            None,
+            on_spawned,
+        )
+
+    def apply_settings(self, settings):
+        self.settings = settings
+        scheme_name = settings.get("scheme", "Ubuntu Aubergine")
+        scheme = COLOR_SCHEMES.get(scheme_name, COLOR_SCHEMES["Ubuntu Aubergine"])
+
+        bg_hex = settings.get("bg_color", scheme["bg"]) if settings.get("use_custom_colors") else scheme["bg"]
+        fg_hex = settings.get("fg_color", scheme["fg"]) if settings.get("use_custom_colors") else scheme["fg"]
+        alpha = max(20, min(100, int(settings.get("opacity", 100)))) / 100.0
+
+        bg_rgba = parse_rgba(bg_hex, alpha)
+        fg_rgba = parse_rgba(fg_hex, 1.0)
+        palette = [parse_rgba(c, 1.0) for c in scheme["palette"]]
+        self.vte.set_colors(fg_rgba, bg_rgba, palette)
+        self.vte.set_color_bold(parse_rgba(scheme.get("bold", fg_hex), 1.0))
+        self.vte.set_color_cursor(parse_rgba(scheme.get("cursor", fg_hex), 1.0))
+
+        font_desc = Pango.FontDescription.from_string(settings.get("font", "Ubuntu Mono 11"))
+        self.vte.set_font(font_desc)
+
+        if settings.get("unlimited_scrollback", False):
+            self.vte.set_scrollback_lines(-1)
+        else:
+            self.vte.set_scrollback_lines(max(100, int(settings.get("scrollback_lines", 10000))))
+
+        shape_map = {
+            "block": Vte.CursorShape.BLOCK,
+            "ibeam": Vte.CursorShape.IBEAM,
+            "underline": Vte.CursorShape.UNDERLINE,
+        }
+        self.vte.set_cursor_shape(shape_map.get(settings.get("cursor_shape", "block"), Vte.CursorShape.BLOCK))
+
+        blink_map = {
+            "system": Vte.CursorBlinkMode.SYSTEM,
+            "on": Vte.CursorBlinkMode.ON,
+            "off": Vte.CursorBlinkMode.OFF,
+        }
+        self.vte.set_cursor_blink_mode(blink_map.get(settings.get("cursor_blink", "system"), Vte.CursorBlinkMode.SYSTEM))
+
+        self.vte.set_audible_bell(bool(settings.get("audible_bell", False)))
+        self.vte.set_bold_is_bright(bool(settings.get("bold_is_bright", True)))
+        self.vte.set_rewrap_on_resize(bool(settings.get("rewrap_on_resize", True)))
+        self.scrollbar.set_visible(bool(settings.get("show_scrollbar", True)))
+
+    def get_current_directory(self):
+        # 1. Try OSC 7 URI reported by VTE
+        uri = self.vte.get_current_directory_uri()
+        if uri:
+            try:
+                parsed = urllib.parse.urlparse(uri)
+                if parsed.scheme == "file" and parsed.path:
+                    p = urllib.parse.unquote(parsed.path)
+                    if os.path.isdir(p):
+                        return p
+            except Exception:
+                pass
+        # 2. Try /proc/<pid>/cwd
+        if self.child_pid > 0:
+            try:
+                p = os.readlink(f"/proc/{self.child_pid}/cwd")
+                if os.path.isdir(p):
+                    return p
+            except Exception:
+                pass
+        return os.path.expanduser("~")
+
+    def has_foreground_process(self):
+        pty = self.vte.get_pty()
+        if pty is None or self.child_pid <= 0:
+            return False
+        try:
+            fg_pgrp = os.tcgetpgrp(pty.get_fd())
+            return fg_pgrp > 0 and fg_pgrp != self.child_pid
+        except Exception:
+            return False
+
+    def get_display_title(self):
+        if self.custom_title:
+            return self.custom_title
+        t = self.vte.get_window_title()
+        if t and t.strip():
+            return t.strip()
+        user = os.environ.get("USER", "user")
+        host = os.uname().nodename
+        cwd = self.get_current_directory()
+        home = os.path.expanduser("~")
+        if cwd.startswith(home):
+            cwd = "~" + cwd[len(home):]
+        return f"{user}@{host}: {cwd}"
+
+    def _on_title_changed(self, _vte):
+        self.window.update_tab_title(self)
+
+    def _on_child_exited(self, _vte, _status):
+        self.child_pid = -1
+        self.window.close_tab(self, force=True)
+
+    def _match_url_at_event(self, event):
+        if self.url_tag < 0:
+            return None
+        try:
+            res = self.vte.match_check_event(event)
+            if isinstance(res, tuple):
+                url = res[0]
+            else:
+                url = res
+            if url:
+                return url if "://" in url else f"https://{url}"
+        except Exception:
+            pass
+        return None
+
+    def _open_url(self, url):
+        try:
+            subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
+
+    def _on_button_press(self, _vte, event):
+        url = self._match_url_at_event(event)
+        # Ctrl+Left Click opens URL
+        if event.button == 1 and (event.state & Gdk.ModifierType.CONTROL_MASK) and url:
+            self._open_url(url)
+            return True
+
+        # Right-click context menu
+        if event.button == 3:
+            self._show_context_menu(event, url)
+            return True
+        return False
+
+    def _show_context_menu(self, event, url):
+        menu = Gtk.Menu()
+        if url:
+            mi_open = Gtk.MenuItem(label="Open Link")
+            mi_open.connect("activate", lambda *_: self._open_url(url))
+            menu.append(mi_open)
+
+            mi_copy_url = Gtk.MenuItem(label="Copy Link Address")
+            mi_copy_url.connect(
+                "activate",
+                lambda *_: Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(url, -1),
+            )
+            menu.append(mi_copy_url)
+            menu.append(Gtk.SeparatorMenuItem())
+
+        has_sel = self.vte.get_has_selection()
+        mi_copy = Gtk.MenuItem(label="Copy")
+        mi_copy.set_sensitive(has_sel)
+        mi_copy.connect("activate", lambda *_: self.vte.copy_clipboard_format(Vte.Format.TEXT))
+        menu.append(mi_copy)
+
+        mi_paste = Gtk.MenuItem(label="Paste")
+        mi_paste.connect("activate", lambda *_: self.vte.paste_clipboard())
+        menu.append(mi_paste)
+
+        menu.append(Gtk.SeparatorMenuItem())
+
+        mi_tab = Gtk.MenuItem(label="New Tab")
+        mi_tab.connect("activate", lambda *_: self.window.new_tab(working_dir=self.get_current_directory()))
+        menu.append(mi_tab)
+
+        mi_win = Gtk.MenuItem(label="New Window")
+        mi_win.connect("activate", lambda *_: self.window.app.open_window(working_dir=self.get_current_directory()))
+        menu.append(mi_win)
+
+        menu.append(Gtk.SeparatorMenuItem())
+
+        mi_find = Gtk.MenuItem(label="Find…")
+        mi_find.connect("activate", lambda *_: self.window.show_find_bar())
+        menu.append(mi_find)
+
+        mi_clear = Gtk.MenuItem(label="Reset and Clear")
+        mi_clear.connect("activate", lambda *_: self.vte.reset(True, True))
+        menu.append(mi_clear)
+
+        mi_ro = Gtk.CheckMenuItem(label="Read-Only")
+        mi_ro.set_active(not self.vte.get_input_enabled())
+        mi_ro.connect("toggled", lambda w: self.vte.set_input_enabled(not w.get_active()))
+        menu.append(mi_ro)
+
+        menu.append(Gtk.SeparatorMenuItem())
+
+        mi_prefs = Gtk.MenuItem(label="Preferences…")
+        mi_prefs.connect("activate", lambda *_: self.window.show_preferences())
+        menu.append(mi_prefs)
+
+        menu.show_all()
+        menu.popup_at_pointer(event)
+
+
+class PreferencesDialog(Gtk.Dialog):
+    def __init__(self, parent, app):
+        super().__init__(title="Terminal Preferences", transient_for=parent, modal=True)
+        self.app = app
+        self.set_default_size(480, 440)
+        self.set_border_width(8)
+        self.add_button("Close", Gtk.ResponseType.CLOSE)
+
+        nb = Gtk.Notebook()
+        self.get_content_area().pack_start(nb, True, True, 0)
+
+        # --- Tab 1: Appearance & Colors ---
+        g1 = Gtk.Grid(column_spacing=12, row_spacing=10)
+        g1.set_border_width(14)
+        row = 0
+
+        g1.attach(Gtk.Label(label="Color Scheme:", xalign=0), 0, row, 1, 1)
+        self.cb_scheme = Gtk.ComboBoxText()
+        for name in COLOR_SCHEMES:
+            self.cb_scheme.append_text(name)
+        cur_scheme = app.settings.get("scheme", "Ubuntu Aubergine")
+        keys = list(COLOR_SCHEMES.keys())
+        self.cb_scheme.set_active(keys.index(cur_scheme) if cur_scheme in keys else 0)
+        self.cb_scheme.connect("changed", self._on_scheme_changed)
+        g1.attach(self.cb_scheme, 1, row, 1, 1)
+        row += 1
+
+        self.chk_custom = Gtk.CheckButton(label="Use custom background & text colors")
+        self.chk_custom.set_active(bool(app.settings.get("use_custom_colors", False)))
+        self.chk_custom.connect("toggled", self._on_changed)
+        g1.attach(self.chk_custom, 0, row, 2, 1)
+        row += 1
+
+        g1.attach(Gtk.Label(label="Background Color:", xalign=0), 0, row, 1, 1)
+        self.btn_bg = Gtk.ColorButton.new_with_rgba(parse_rgba(app.settings.get("bg_color", "#300A24")))
+        self.btn_bg.connect("color-set", self._on_changed)
+        g1.attach(self.btn_bg, 1, row, 1, 1)
+        row += 1
+
+        g1.attach(Gtk.Label(label="Text Color:", xalign=0), 0, row, 1, 1)
+        self.btn_fg = Gtk.ColorButton.new_with_rgba(parse_rgba(app.settings.get("fg_color", "#FFFFFF")))
+        self.btn_fg.connect("color-set", self._on_changed)
+        g1.attach(self.btn_fg, 1, row, 1, 1)
+        row += 1
+
+        g1.attach(Gtk.Label(label="Font:", xalign=0), 0, row, 1, 1)
+        self.btn_font = Gtk.FontButton.new_with_font(app.settings.get("font", "Ubuntu Mono 11"))
+        self.btn_font.set_use_font(True)
+        self.btn_font.connect("font-set", self._on_changed)
+        g1.attach(self.btn_font, 1, row, 1, 1)
+        row += 1
+
+        g1.attach(Gtk.Label(label="Background Opacity (%):", xalign=0), 0, row, 1, 1)
+        self.sc_opacity = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 30, 100, 5)
+        self.sc_opacity.set_value(int(app.settings.get("opacity", 100)))
+        self.sc_opacity.set_value_pos(Gtk.PositionType.RIGHT)
+        self.sc_opacity.connect("value-changed", self._on_changed)
+        g1.attach(self.sc_opacity, 1, row, 1, 1)
+        row += 1
+
+        self.chk_bold = Gtk.CheckButton(label="Show bold text in bright colors")
+        self.chk_bold.set_active(bool(app.settings.get("bold_is_bright", True)))
+        self.chk_bold.connect("toggled", self._on_changed)
+        g1.attach(self.chk_bold, 0, row, 2, 1)
+        row += 1
+
+        btn_reset = Gtk.Button(label="Restore Classic Ubuntu Aubergine")
+        btn_reset.connect("clicked", self._restore_aubergine)
+        g1.attach(btn_reset, 0, row, 2, 1)
+
+        nb.append_page(g1, Gtk.Label(label="Colors & Font"))
+
+        # --- Tab 2: Cursor, Scrolling & Behavior ---
+        g2 = Gtk.Grid(column_spacing=12, row_spacing=10)
+        g2.set_border_width(14)
+        row = 0
+
+        g2.attach(Gtk.Label(label="Cursor Shape:", xalign=0), 0, row, 1, 1)
+        self.cb_cursor = Gtk.ComboBoxText()
+        for cid, clbl in [("block", "Block"), ("ibeam", "I-Beam"), ("underline", "Underline")]:
+            self.cb_cursor.append(cid, clbl)
+        self.cb_cursor.set_active_id(app.settings.get("cursor_shape", "block"))
+        self.cb_cursor.connect("changed", self._on_changed)
+        g2.attach(self.cb_cursor, 1, row, 1, 1)
+        row += 1
+
+        g2.attach(Gtk.Label(label="Cursor Blinking:", xalign=0), 0, row, 1, 1)
+        self.cb_blink = Gtk.ComboBoxText()
+        for bid, blbl in [("system", "Follow System"), ("on", "Enabled"), ("off", "Disabled")]:
+            self.cb_blink.append(bid, blbl)
+        self.cb_blink.set_active_id(app.settings.get("cursor_blink", "system"))
+        self.cb_blink.connect("changed", self._on_changed)
+        g2.attach(self.cb_blink, 1, row, 1, 1)
+        row += 1
+
+        g2.attach(Gtk.Label(label="Scrollback Lines:", xalign=0), 0, row, 1, 1)
+        self.sp_scroll = Gtk.SpinButton.new_with_range(500, 1000000, 500)
+        self.sp_scroll.set_value(int(app.settings.get("scrollback_lines", 10000)))
+        self.sp_scroll.connect("value-changed", self._on_changed)
+        g2.attach(self.sp_scroll, 1, row, 1, 1)
+        row += 1
+
+        self.chk_unlim = Gtk.CheckButton(label="Unlimited scrollback")
+        self.chk_unlim.set_active(bool(app.settings.get("unlimited_scrollback", False)))
+        self.chk_unlim.connect("toggled", self._on_changed)
+        g2.attach(self.chk_unlim, 0, row, 2, 1)
+        row += 1
+
+        self.chk_scrollbar = Gtk.CheckButton(label="Show scrollbar")
+        self.chk_scrollbar.set_active(bool(app.settings.get("show_scrollbar", True)))
+        self.chk_scrollbar.connect("toggled", self._on_changed)
+        g2.attach(self.chk_scrollbar, 0, row, 2, 1)
+        row += 1
+
+        self.chk_bell = Gtk.CheckButton(label="Terminal audible bell")
+        self.chk_bell.set_active(bool(app.settings.get("audible_bell", False)))
+        self.chk_bell.connect("toggled", self._on_changed)
+        g2.attach(self.chk_bell, 0, row, 2, 1)
+        row += 1
+
+        self.chk_rewrap = Gtk.CheckButton(label="Rewrap text on window resize")
+        self.chk_rewrap.set_active(bool(app.settings.get("rewrap_on_resize", True)))
+        self.chk_rewrap.connect("toggled", self._on_changed)
+        g2.attach(self.chk_rewrap, 0, row, 2, 1)
+        row += 1
+
+        self.chk_confirm = Gtk.CheckButton(label="Confirm before closing running processes")
+        self.chk_confirm.set_active(bool(app.settings.get("confirm_close", True)))
+        self.chk_confirm.connect("toggled", self._on_changed)
+        g2.attach(self.chk_confirm, 0, row, 2, 1)
+
+        nb.append_page(g2, Gtk.Label(label="Scrolling & Behavior"))
+        self._sync_sensitivity()
+        self.show_all()
+
+    def _sync_sensitivity(self):
+        custom = self.chk_custom.get_active()
+        self.btn_bg.set_sensitive(custom)
+        self.btn_fg.set_sensitive(custom)
+        self.sp_scroll.set_sensitive(not self.chk_unlim.get_active())
+
+    def _on_scheme_changed(self, _cb):
+        name = self.cb_scheme.get_active_text()
+        if name in COLOR_SCHEMES:
+            sc = COLOR_SCHEMES[name]
+            self.chk_custom.set_active(False)
+            self.btn_bg.set_rgba(parse_rgba(sc["bg"]))
+            self.btn_fg.set_rgba(parse_rgba(sc["fg"]))
+        self._on_changed()
+
+    def _restore_aubergine(self, _btn):
+        self.cb_scheme.set_active(0)
+        self.chk_custom.set_active(False)
+        self.btn_bg.set_rgba(parse_rgba("#300A24"))
+        self.btn_fg.set_rgba(parse_rgba("#FFFFFF"))
+        self.btn_font.set_font("Ubuntu Mono 11")
+        self.sc_opacity.set_value(100)
+        self.chk_bold.set_active(True)
+        self._on_changed()
+
+    def _rgba_hex(self, rgba):
+        return f"#{int(rgba.red * 255):02X}{int(rgba.green * 255):02X}{int(rgba.blue * 255):02X}"
+
+    def _on_changed(self, *_args):
+        self._sync_sensitivity()
+        s = self.app.settings
+        s["scheme"] = self.cb_scheme.get_active_text() or "Ubuntu Aubergine"
+        s["use_custom_colors"] = self.chk_custom.get_active()
+        s["bg_color"] = self._rgba_hex(self.btn_bg.get_rgba())
+        s["fg_color"] = self._rgba_hex(self.btn_fg.get_rgba())
+        s["font"] = self.btn_font.get_font()
+        s["opacity"] = int(self.sc_opacity.get_value())
+        s["bold_is_bright"] = self.chk_bold.get_active()
+        s["cursor_shape"] = self.cb_cursor.get_active_id() or "block"
+        s["cursor_blink"] = self.cb_blink.get_active_id() or "system"
+        s["scrollback_lines"] = int(self.sp_scroll.get_value())
+        s["unlimited_scrollback"] = self.chk_unlim.get_active()
+        s["show_scrollbar"] = self.chk_scrollbar.get_active()
+        s["audible_bell"] = self.chk_bell.get_active()
+        s["rewrap_on_resize"] = self.chk_rewrap.get_active()
+        s["confirm_close"] = self.chk_confirm.get_active()
+        save_settings(s)
+        self.app.apply_settings_all()
+
+
+class TerminalWindow(Gtk.ApplicationWindow):
+    def __init__(self, app, tabs_spec=None, geometry=None, maximize=False, fullscreen=False, show_menubar=None, zoom=1.0):
+        super().__init__(application=app, title="Terminal")
+        self.app = app
+        self.is_fullscreen = False
+        self.set_icon_name("utilities-terminal")
+        self.set_wmclass("unity-terminal", "Terminal")
+        self.get_style_context().add_class("terminal-window")
+
+        # Enable RGBA visual for optional background transparency
+        screen = self.get_screen()
+        visual = screen.get_rgba_visual()
+        if visual is not None and screen.is_composited():
+            self.set_visual(visual)
+        self.set_app_paintable(True)
+
+        self.accel_group = Gtk.AccelGroup()
+        self.add_accel_group(self.accel_group)
+
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.add(vbox)
+
+        # Full Unity HUD / Global Menu Bar (GNOME Terminal 3.xx layout)
+        self.menubar = self._build_menubar()
+        vbox.pack_start(self.menubar, False, False, 0)
+
+        # Inline Find Bar (hidden by default)
+        self.find_bar = self._build_find_bar()
+        vbox.pack_start(self.find_bar, False, False, 0)
+
+        # Tabbed Notebook
+        self.notebook = Gtk.Notebook()
+        self.notebook.set_scrollable(True)
+        self.notebook.set_show_border(False)
+        self.notebook.set_show_tabs(False)
+        self.notebook.connect("switch-page", self._on_switch_page)
+        vbox.pack_start(self.notebook, True, True, 0)
+
+        # Keyboard shortcuts (GNOME Terminal 3.xx standard bindings)
+        self.connect("key-press-event", self._on_key_press)
+        self.connect("delete-event", self._on_delete_event)
+        self.connect("window-state-event", self._on_window_state)
+
+        # Populate initial tabs
+        specs = tabs_spec if tabs_spec else [{}]
+        for sp in specs:
+            self.new_tab(
+                working_dir=sp.get("cwd"),
+                command=sp.get("cmd"),
+                custom_title=sp.get("title"),
+                zoom=sp.get("zoom", zoom),
+            )
+
+        # Default geometry: 80x24 classic terminal size (approx 740x460 with Ubuntu Mono 11)
+        cols = int(app.settings.get("default_cols", 80))
+        rows = int(app.settings.get("default_rows", 24))
+        pos_x = pos_y = None
+        if geometry:
+            m = re.match(r"^(\d+)x(\d+)(?:([+-]\d+)([+-]\d+))?$", geometry.strip())
+            if m:
+                cols = max(20, min(300, int(m.group(1))))
+                rows = max(5, min(120, int(m.group(2))))
+                if m.group(3) and m.group(4):
+                    pos_x, pos_y = int(m.group(3)), int(m.group(4))
+
+        cur = self.current_tab()
+        if cur is not None:
+            cw = max(7, cur.vte.get_char_width())
+            ch = max(14, cur.vte.get_char_height())
+            self.set_default_size(cols * cw + 20, rows * ch + 38)
+        else:
+            self.set_default_size(740, 460)
+
+        if pos_x is not None and pos_y is not None:
+            self.move(max(0, pos_x), max(0, pos_y))
+
+        self.show_all()
+        self.find_bar.hide()
+
+        want_mb = app.settings.get("show_menubar", True) if show_menubar is None else show_menubar
+        self.mi_menubar.set_active(bool(want_mb))
+        self.menubar.set_visible(bool(want_mb))
+
+        if maximize:
+            self.maximize()
+        if fullscreen:
+            self.fullscreen()
+
+    def _add_item(self, menu, label, cb, accel=None):
+        mi = Gtk.MenuItem.new_with_mnemonic(label)
+        if accel:
+            key, mods = Gtk.accelerator_parse(accel)
+            if key:
+                mi.add_accelerator("activate", self.accel_group, key, mods, Gtk.AccelFlags.VISIBLE)
+        mi.connect("activate", cb)
+        menu.append(mi)
+        return mi
+
+    def _build_menubar(self):
+        mb = Gtk.MenuBar()
+
+        # File
+        m_file = Gtk.Menu()
+        self._add_item(m_file, "New _Tab", lambda *_: self.new_tab(working_dir=self.current_cwd()), "<Control><Shift>T")
+        self._add_item(m_file, "New _Window", lambda *_: self.app.open_window(working_dir=self.current_cwd()), "<Control><Shift>N")
+        m_file.append(Gtk.SeparatorMenuItem())
+        self._add_item(m_file, "_Save Contents…", lambda *_: self.save_contents())
+        m_file.append(Gtk.SeparatorMenuItem())
+        self._add_item(m_file, "_Close Tab", lambda *_: self.close_current_tab(), "<Control><Shift>W")
+        self._add_item(m_file, "Close _Window", lambda *_: self.try_close_window(), "<Control><Shift>Q")
+        mi_file = Gtk.MenuItem.new_with_mnemonic("_File")
+        mi_file.set_submenu(m_file)
+        mb.append(mi_file)
+
+        # Edit
+        m_edit = Gtk.Menu()
+        self._add_item(m_edit, "_Copy", lambda *_: self._vte_call("copy_clipboard_format", Vte.Format.TEXT), "<Control><Shift>C")
+        self._add_item(m_edit, "Copy as _HTML", lambda *_: self._vte_call("copy_clipboard_format", Vte.Format.HTML))
+        self._add_item(m_edit, "_Paste", lambda *_: self._vte_call("paste_clipboard"), "<Control><Shift>V")
+        self._add_item(m_edit, "Select _All", lambda *_: self._vte_call("select_all"), "<Control><Shift>A")
+        m_edit.append(Gtk.SeparatorMenuItem())
+        self._add_item(m_edit, "P_references…", lambda *_: self.show_preferences())
+        mi_edit = Gtk.MenuItem.new_with_mnemonic("_Edit")
+        mi_edit.set_submenu(m_edit)
+        mb.append(mi_edit)
+
+        # View
+        m_view = Gtk.Menu()
+        self.mi_menubar = Gtk.CheckMenuItem.new_with_mnemonic("Show _Menubar")
+        self.mi_menubar.set_active(bool(self.app.settings.get("show_menubar", True)))
+        self.mi_menubar.connect("toggled", self._on_toggle_menubar)
+        m_view.append(self.mi_menubar)
+        self._add_item(m_view, "_Full Screen", lambda *_: self.toggle_fullscreen(), "F11")
+        m_view.append(Gtk.SeparatorMenuItem())
+        self._add_item(m_view, "Zoom _In", lambda *_: self.zoom_delta(0.1), "<Control>plus")
+        self._add_item(m_view, "Zoom _Out", lambda *_: self.zoom_delta(-0.1), "<Control>minus")
+        self._add_item(m_view, "_Normal Size", lambda *_: self.zoom_reset(), "<Control>0")
+        mi_view = Gtk.MenuItem.new_with_mnemonic("_View")
+        mi_view.set_submenu(m_view)
+        mb.append(mi_view)
+
+        # Search
+        m_search = Gtk.Menu()
+        self._add_item(m_search, "_Find…", lambda *_: self.show_find_bar(), "<Control><Shift>F")
+        self._add_item(m_search, "Find _Next", lambda *_: self.find_next(), "<Control><Shift>G")
+        self._add_item(m_search, "Find _Previous", lambda *_: self.find_prev(), "<Control><Shift>H")
+        self._add_item(m_search, "_Clear Highlight", lambda *_: self.clear_search())
+        mi_search = Gtk.MenuItem.new_with_mnemonic("_Search")
+        mi_search.set_submenu(m_search)
+        mb.append(mi_search)
+
+        # Terminal
+        m_term = Gtk.Menu()
+        self._add_item(m_term, "Set _Title…", lambda *_: self.prompt_set_title())
+        self.mi_readonly = Gtk.CheckMenuItem.new_with_mnemonic("_Read-Only")
+        self.mi_readonly.connect("toggled", self._on_toggle_readonly)
+        m_term.append(self.mi_readonly)
+        m_term.append(Gtk.SeparatorMenuItem())
+        self._add_item(m_term, "_Reset", lambda *_: self._vte_call("reset", True, False))
+        self._add_item(m_term, "Reset and _Clear", lambda *_: self._vte_call("reset", True, True), "<Control><Shift>K")
+        m_term.append(Gtk.SeparatorMenuItem())
+
+        m_schemes = Gtk.Menu()
+        for sc_name in COLOR_SCHEMES:
+            mi_sc = Gtk.MenuItem(label=sc_name)
+            mi_sc.connect("activate", lambda _w, n=sc_name: self.app.set_color_scheme(n))
+            m_schemes.append(mi_sc)
+        mi_scheme = Gtk.MenuItem.new_with_mnemonic("Color _Scheme")
+        mi_scheme.set_submenu(m_schemes)
+        m_term.append(mi_scheme)
+
+        mi_term = Gtk.MenuItem.new_with_mnemonic("_Terminal")
+        mi_term.set_submenu(m_term)
+        mb.append(mi_term)
+
+        # Tabs
+        m_tabs = Gtk.Menu()
+        self._add_item(m_tabs, "_Previous Tab", lambda *_: self.step_tab(-1), "<Control>Page_Up")
+        self._add_item(m_tabs, "_Next Tab", lambda *_: self.step_tab(1), "<Control>Page_Down")
+        m_tabs.append(Gtk.SeparatorMenuItem())
+        self._add_item(m_tabs, "Move Tab _Left", lambda *_: self.move_tab(-1), "<Control><Shift>Page_Up")
+        self._add_item(m_tabs, "Move Tab _Right", lambda *_: self.move_tab(1), "<Control><Shift>Page_Down")
+        mi_tabs = Gtk.MenuItem.new_with_mnemonic("Ta_bs")
+        mi_tabs.set_submenu(m_tabs)
+        mb.append(mi_tabs)
+
+        # Help
+        m_help = Gtk.Menu()
+        self._add_item(m_help, "_About", lambda *_: self.show_about())
+        mi_help = Gtk.MenuItem.new_with_mnemonic("_Help")
+        mi_help.set_submenu(m_help)
+        mb.append(mi_help)
+
+        return mb
+
+    def _build_find_bar(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        box.get_style_context().add_class("terminal-find-bar")
+
+        self.find_entry = Gtk.SearchEntry()
+        self.find_entry.set_placeholder_text("Find in terminal…")
+        self.find_entry.set_width_chars(28)
+        self.find_entry.connect("search-changed", lambda *_: self._apply_search())
+        self.find_entry.connect("activate", lambda *_: self.find_prev())
+        box.pack_start(self.find_entry, True, True, 0)
+
+        self.chk_find_case = Gtk.CheckButton(label="Match case")
+        self.chk_find_case.connect("toggled", lambda *_: self._apply_search())
+        box.pack_start(self.chk_find_case, False, False, 0)
+
+        self.chk_find_regex = Gtk.CheckButton(label="Regex")
+        self.chk_find_regex.connect("toggled", lambda *_: self._apply_search())
+        box.pack_start(self.chk_find_regex, False, False, 0)
+
+        btn_prev = Gtk.Button.new_from_icon_name("go-up-symbolic", Gtk.IconSize.BUTTON)
+        btn_prev.set_tooltip_text("Find Previous")
+        btn_prev.connect("clicked", lambda *_: self.find_prev())
+        box.pack_start(btn_prev, False, False, 0)
+
+        btn_next = Gtk.Button.new_from_icon_name("go-down-symbolic", Gtk.IconSize.BUTTON)
+        btn_next.set_tooltip_text("Find Next")
+        btn_next.connect("clicked", lambda *_: self.find_next())
+        box.pack_start(btn_next, False, False, 0)
+
+        btn_close = Gtk.Button.new_from_icon_name("window-close-symbolic", Gtk.IconSize.BUTTON)
+        btn_close.set_relief(Gtk.ReliefStyle.NONE)
+        btn_close.connect("clicked", lambda *_: self.hide_find_bar())
+        box.pack_end(btn_close, False, False, 0)
+
+        return box
+
+    def current_tab(self):
+        idx = self.notebook.get_current_page()
+        if idx < 0:
+            return None
+        return self.notebook.get_nth_page(idx)
+
+    def current_cwd(self):
+        t = self.current_tab()
+        return t.get_current_directory() if t else os.path.expanduser("~")
+
+    def _vte_call(self, method, *args):
+        t = self.current_tab()
+        if t is not None:
+            getattr(t.vte, method)(*args)
+
+    def new_tab(self, working_dir=None, command=None, custom_title=None, zoom=1.0):
+        tab = TerminalTab(self, self.app.settings, working_dir=working_dir, command=command, custom_title=custom_title, zoom=zoom)
+
+        tab_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        lbl = Gtk.Label(label=tab.get_display_title())
+        lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        lbl.set_max_width_chars(24)
+        btn_x = Gtk.Button.new_from_icon_name("window-close-symbolic", Gtk.IconSize.MENU)
+        btn_x.set_relief(Gtk.ReliefStyle.NONE)
+        btn_x.set_focus_on_click(False)
+        btn_x.connect("clicked", lambda *_: self.close_tab(tab))
+        tab_hdr.pack_start(lbl, True, True, 0)
+        tab_hdr.pack_end(btn_x, False, False, 0)
+        tab_hdr.show_all()
+
+        tab._header_label = lbl
+        idx = self.notebook.append_page(tab, tab_hdr)
+        self.notebook.set_tab_reorderable(tab, True)
+        self.notebook.set_current_page(idx)
+        self._update_tabs_visibility()
+        self.update_tab_title(tab)
+        tab.vte.grab_focus()
+        return tab
+
+    def _update_tabs_visibility(self):
+        self.notebook.set_show_tabs(self.notebook.get_n_pages() > 1)
+
+    def update_tab_title(self, tab):
+        title = tab.get_display_title()
+        if hasattr(tab, "_header_label"):
+            tab._header_label.set_text(title)
+            tab._header_label.set_tooltip_text(title)
+        if self.current_tab() is tab:
+            self.set_title(title)
+
+    def _on_switch_page(self, _nb, page, _idx):
+        if isinstance(page, TerminalTab):
+            self.set_title(page.get_display_title())
+            self.mi_readonly.set_active(not page.vte.get_input_enabled())
+            GLib.idle_add(page.vte.grab_focus)
+
+    def close_current_tab(self):
+        t = self.current_tab()
+        if t is not None:
+            self.close_tab(t)
+
+    def close_tab(self, tab, force=False):
+        if not force and self.app.settings.get("confirm_close", True) and tab.has_foreground_process():
+            dlg = Gtk.MessageDialog(
+                transient_for=self, modal=True,
+                message_type=Gtk.MessageType.WARNING,
+                buttons=Gtk.ButtonsType.NONE,
+                text="Close this terminal?",
+            )
+            dlg.format_secondary_text("There is still a process running in this terminal. Closing it will terminate it.")
+            dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+            btn_c = dlg.add_button("Close Terminal", Gtk.ResponseType.OK)
+            btn_c.get_style_context().add_class("destructive-action")
+            resp = dlg.run()
+            dlg.destroy()
+            if resp != Gtk.ResponseType.OK:
+                return
+        idx = self.notebook.page_num(tab)
+        if idx >= 0:
+            self.notebook.remove_page(idx)
+        self._update_tabs_visibility()
+        if self.notebook.get_n_pages() == 0:
+            self.destroy()
+
+    def try_close_window(self):
+        if self.app.settings.get("confirm_close", True):
+            busy = any(
+                self.notebook.get_nth_page(i).has_foreground_process()
+                for i in range(self.notebook.get_n_pages())
+            )
+            if busy:
+                dlg = Gtk.MessageDialog(
+                    transient_for=self, modal=True,
+                    message_type=Gtk.MessageType.WARNING,
+                    buttons=Gtk.ButtonsType.NONE,
+                    text="Close this terminal window?",
+                )
+                dlg.format_secondary_text("At least one tab still has a running process. Closing the window will terminate it.")
+                dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+                btn_c = dlg.add_button("Close Window", Gtk.ResponseType.OK)
+                btn_c.get_style_context().add_class("destructive-action")
+                resp = dlg.run()
+                dlg.destroy()
+                if resp != Gtk.ResponseType.OK:
+                    return True
+        self.destroy()
+        return False
+
+    def _on_delete_event(self, *_args):
+        return self.try_close_window()
+
+    def _on_window_state(self, _w, ev):
+        self.is_fullscreen = bool(ev.new_window_state & Gdk.WindowState.FULLSCREEN)
+
+    def toggle_fullscreen(self):
+        if self.is_fullscreen:
+            self.unfullscreen()
+        else:
+            self.fullscreen()
+
+    def _on_toggle_menubar(self, item):
+        vis = item.get_active()
+        self.menubar.set_visible(vis)
+        self.app.settings["show_menubar"] = vis
+        save_settings(self.app.settings)
+
+    def _on_toggle_readonly(self, item):
+        t = self.current_tab()
+        if t is not None:
+            t.vte.set_input_enabled(not item.get_active())
+
+    def zoom_delta(self, delta):
+        t = self.current_tab()
+        if t is not None:
+            t.vte.set_font_scale(max(0.4, min(4.0, t.vte.get_font_scale() + delta)))
+
+    def zoom_reset(self):
+        t = self.current_tab()
+        if t is not None:
+            t.vte.set_font_scale(1.0)
+
+    def step_tab(self, delta):
+        n = self.notebook.get_n_pages()
+        if n <= 1:
+            return
+        cur = self.notebook.get_current_page()
+        self.notebook.set_current_page((cur + delta) % n)
+
+    def move_tab(self, delta):
+        n = self.notebook.get_n_pages()
+        if n <= 1:
+            return
+        t = self.current_tab()
+        cur = self.notebook.get_current_page()
+        self.notebook.reorder_child(t, max(0, min(n - 1, cur + delta)))
+
+    def show_find_bar(self):
+        self.find_bar.show()
+        self.find_entry.grab_focus()
+        self.find_entry.select_region(0, -1)
+
+    def hide_find_bar(self):
+        self.find_bar.hide()
+        t = self.current_tab()
+        if t is not None:
+            t.vte.grab_focus()
+
+    def _apply_search(self):
+        t = self.current_tab()
+        if t is None:
+            return
+        pattern = self.find_entry.get_text()
+        if not pattern:
+            t.vte.search_set_regex(None, 0)
+            return
+        if not self.chk_find_regex.get_active():
+            pattern = re.escape(pattern)
+        flags = PCRE2_MULTILINE
+        if not self.chk_find_case.get_active():
+            flags |= PCRE2_CASELESS
+        try:
+            rx = Vte.Regex.new_for_search(pattern, -1, flags)
+            t.vte.search_set_regex(rx, 0)
+            t.vte.search_set_wrap_around(True)
+        except Exception:
+            pass
+
+    def find_next(self):
+        self._apply_search()
+        t = self.current_tab()
+        if t is not None:
+            t.vte.search_find_next()
+
+    def find_prev(self):
+        self._apply_search()
+        t = self.current_tab()
+        if t is not None:
+            t.vte.search_find_previous()
+
+    def clear_search(self):
+        self.find_entry.set_text("")
+        t = self.current_tab()
+        if t is not None:
+            t.vte.search_set_regex(None, 0)
+
+    def prompt_set_title(self):
+        t = self.current_tab()
+        if t is None:
+            return
+        dlg = Gtk.Dialog(title="Set Terminal Title", transient_for=self, modal=True)
+        dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        dlg.add_button("Set Title", Gtk.ResponseType.OK)
+        dlg.set_default_response(Gtk.ResponseType.OK)
+        entry = Gtk.Entry()
+        entry.set_text(t.custom_title or t.get_display_title())
+        entry.set_activates_default(True)
+        box = dlg.get_content_area()
+        box.set_border_width(12)
+        box.set_spacing(6)
+        box.pack_start(Gtk.Label(label="Title (leave blank to restore automatic title):", xalign=0), False, False, 0)
+        box.pack_start(entry, False, False, 0)
+        dlg.show_all()
+        if dlg.run() == Gtk.ResponseType.OK:
+            val = entry.get_text().strip()
+            t.custom_title = val if val else None
+            self.update_tab_title(t)
+        dlg.destroy()
+
+    def save_contents(self):
+        t = self.current_tab()
+        if t is None:
+            return
+        path = None
+        if os.path.isfile(FILE_DIALOG_BIN) and os.access(FILE_DIALOG_BIN, os.X_OK):
+            try:
+                out = subprocess.check_output(
+                    [FILE_DIALOG_BIN, "--save", "--title", "Save Terminal Contents",
+                     "--dir", self.current_cwd(), "--filename", "terminal-output.txt"],
+                    text=True,
+                ).strip()
+                if out:
+                    path = out.splitlines()[0]
+            except Exception:
+                return
+        else:
+            dlg = Gtk.FileChooserDialog(
+                title="Save Terminal Contents", parent=self, action=Gtk.FileChooserAction.SAVE,
+            )
+            dlg.add_button("Cancel", Gtk.ResponseType.CANCEL)
+            dlg.add_button("Save", Gtk.ResponseType.ACCEPT)
+            dlg.set_current_folder(self.current_cwd())
+            dlg.set_current_name("terminal-output.txt")
+            if dlg.run() == Gtk.ResponseType.ACCEPT:
+                path = dlg.get_filename()
+            dlg.destroy()
+
+        if not path:
+            return
+        try:
+            gfile = Gio.File.new_for_path(path)
+            stream = gfile.replace(None, False, Gio.FileCreateFlags.NONE, None)
+            t.vte.write_contents_sync(stream, Vte.WriteFlags.DEFAULT, None)
+            stream.close(None)
+        except Exception as e:
+            err = Gtk.MessageDialog(
+                transient_for=self, modal=True, message_type=Gtk.MessageType.ERROR,
+                buttons=Gtk.ButtonsType.CLOSE, text="Failed to save terminal contents",
+            )
+            err.format_secondary_text(str(e))
+            err.run()
+            err.destroy()
+
+    def show_preferences(self):
+        dlg = PreferencesDialog(self, self.app)
+        dlg.run()
+        dlg.destroy()
+
+    def show_about(self):
+        dlg = Gtk.AboutDialog(transient_for=self, modal=True)
+        dlg.set_program_name("Terminal")
+        dlg.set_version(APP_VERSION)
+        dlg.set_comments("Native GTK3/VTE Terminal Emulator (GNOME Terminal 3.xx compatible)")
+        dlg.set_logo_icon_name("utilities-terminal")
+        dlg.run()
+        dlg.destroy()
+
+    def apply_settings(self):
+        for i in range(self.notebook.get_n_pages()):
+            tab = self.notebook.get_nth_page(i)
+            if isinstance(tab, TerminalTab):
+                tab.apply_settings(self.app.settings)
+
+    def _on_key_press(self, _win, event):
+        if event.keyval == Gdk.KEY_Escape and self.find_bar.get_visible():
+            self.hide_find_bar()
+            return True
+        mods = event.state & Gtk.accelerator_get_default_mod_mask()
+        # Alt+1..9 jump to tab
+        if mods == Gdk.ModifierType.MOD1_MASK and Gdk.KEY_1 <= event.keyval <= Gdk.KEY_9:
+            idx = event.keyval - Gdk.KEY_1
+            if idx < self.notebook.get_n_pages():
+                self.notebook.set_current_page(idx)
+                return True
+        # Ctrl+= zoom in
+        if mods == Gdk.ModifierType.CONTROL_MASK and event.keyval in (Gdk.KEY_equal, Gdk.KEY_KP_Add):
+            self.zoom_delta(0.1)
+            return True
+        if mods == Gdk.ModifierType.CONTROL_MASK and event.keyval == Gdk.KEY_KP_Subtract:
+            self.zoom_delta(-0.1)
+            return True
+        return False
+
+
+def parse_gnome_terminal_args(argv):
+    """Parse GNOME Terminal 3.xx compatible CLI arguments."""
+    opts = {
+        "tabs": [],
+        "geometry": None,
+        "maximize": False,
+        "fullscreen": False,
+        "show_menubar": None,
+        "zoom": 1.0,
+        "profile": None,
+        "open_prefs": False,
+        "show_version": False,
+        "show_help": False,
+    }
+    cur_tab = {"cwd": None, "cmd": None, "title": None, "zoom": 1.0}
+    has_tab_data = False
+
+    def flush_tab():
+        nonlocal cur_tab, has_tab_data
+        opts["tabs"].append(cur_tab)
+        cur_tab = {"cwd": cur_tab["cwd"], "cmd": None, "title": None, "zoom": opts["zoom"]}
+        has_tab_data = False
+
+    i = 0
+    n = len(argv)
+    while i < n:
+        a = argv[i]
+        if a in ("--", "-x", "--execute"):
+            cur_tab["cmd"] = argv[i + 1:]
+            has_tab_data = True
+            break
+        elif a == "--version":
+            opts["show_version"] = True
+        elif a in ("-h", "--help", "--help-all"):
+            opts["show_help"] = True
+        elif a == "--preferences":
+            opts["open_prefs"] = True
+        elif a == "--tab":
+            if has_tab_data or opts["tabs"]:
+                flush_tab()
+            has_tab_data = True
+        elif a == "--window":
+            pass
+        elif a == "--maximize":
+            opts["maximize"] = True
+        elif a == "--full-screen":
+            opts["fullscreen"] = True
+        elif a == "--hide-menubar":
+            opts["show_menubar"] = False
+        elif a == "--show-menubar":
+            opts["show_menubar"] = True
+        elif a.startswith("--working-directory="):
+            cur_tab["cwd"] = a.split("=", 1)[1]
+            has_tab_data = True
+        elif a == "--working-directory" and i + 1 < n:
+            i += 1
+            cur_tab["cwd"] = argv[i]
+            has_tab_data = True
+        elif a.startswith("--title="):
+            cur_tab["title"] = a.split("=", 1)[1]
+            has_tab_data = True
+        elif a in ("-t", "--title") and i + 1 < n:
+            i += 1
+            cur_tab["title"] = argv[i]
+            has_tab_data = True
+        elif a.startswith("--command="):
+            cur_tab["cmd"] = shlex.split(a.split("=", 1)[1])
+            has_tab_data = True
+        elif a in ("-e", "--command") and i + 1 < n:
+            i += 1
+            cur_tab["cmd"] = shlex.split(argv[i])
+            has_tab_data = True
+        elif a.startswith("--geometry="):
+            opts["geometry"] = a.split("=", 1)[1]
+        elif a == "--geometry" and i + 1 < n:
+            i += 1
+            opts["geometry"] = argv[i]
+        elif a.startswith("--zoom="):
+            try:
+                opts["zoom"] = float(a.split("=", 1)[1])
+                cur_tab["zoom"] = opts["zoom"]
+            except ValueError:
+                pass
+        elif a == "--zoom" and i + 1 < n:
+            i += 1
+            try:
+                opts["zoom"] = float(argv[i])
+                cur_tab["zoom"] = opts["zoom"]
+            except ValueError:
+                pass
+        elif a.startswith("--profile="):
+            opts["profile"] = a.split("=", 1)[1]
+        elif a == "--profile" and i + 1 < n:
+            i += 1
+            opts["profile"] = argv[i]
+        elif a in ("--wait", "--active", "--load-config", "--save-config", "--role", "--class", "--name", "--app-id"):
+            if a in ("--load-config", "--save-config", "--role", "--class", "--name", "--app-id") and i + 1 < n:
+                i += 1
+        elif a.startswith(("--role=", "--class=", "--name=", "--app-id=", "--fd=")):
+            pass
+        i += 1
+
+    if has_tab_data or not opts["tabs"]:
+        opts["tabs"].append(cur_tab)
+    return opts
+
+
+class TerminalApplication(Gtk.Application):
+    def __init__(self, parsed_opts):
+        super().__init__(
+            application_id="org.unity78.Terminal",
+            flags=Gio.ApplicationFlags.NON_UNIQUE,
+        )
+        self.parsed_opts = parsed_opts
+        self.settings = load_settings()
+        if parsed_opts.get("profile") in COLOR_SCHEMES:
+            self.settings["scheme"] = parsed_opts["profile"]
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        install_aubergine_css()
+
+    def do_activate(self):
+        win = TerminalWindow(
+            self,
+            tabs_spec=self.parsed_opts["tabs"],
+            geometry=self.parsed_opts["geometry"],
+            maximize=self.parsed_opts["maximize"],
+            fullscreen=self.parsed_opts["fullscreen"],
+            show_menubar=self.parsed_opts["show_menubar"],
+            zoom=self.parsed_opts["zoom"],
+        )
+        win.present()
+        if self.parsed_opts.get("open_prefs"):
+            GLib.idle_add(win.show_preferences)
+
+    def open_window(self, working_dir=None):
+        win = TerminalWindow(self, tabs_spec=[{"cwd": working_dir}])
+        win.present()
+
+    def set_color_scheme(self, name):
+        if name in COLOR_SCHEMES:
+            self.settings["scheme"] = name
+            self.settings["use_custom_colors"] = False
+            self.settings["bg_color"] = COLOR_SCHEMES[name]["bg"]
+            self.settings["fg_color"] = COLOR_SCHEMES[name]["fg"]
+            save_settings(self.settings)
+            self.apply_settings_all()
+
+    def apply_settings_all(self):
+        for w in self.get_windows():
+            if isinstance(w, TerminalWindow):
+                w.apply_settings()
+
+
+def main():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    opts = parse_gnome_terminal_args(sys.argv[1:])
+    if opts["show_version"]:
+        print(f"Terminal {APP_VERSION} (GNOME Terminal 3.xx compatible)")
+        return 0
+    if opts["show_help"]:
+        print(
+            "Usage: unity-terminal [OPTION…] [-- COMMAND [ARGS…]]\n\n"
+            "Options (GNOME Terminal 3.xx compatible):\n"
+            "  --working-directory=DIR   Set the working directory\n"
+            "  -t, --title=TITLE         Set the initial terminal title\n"
+            "  -e, --command=STRING      Execute command string in terminal\n"
+            "  -x, --execute, --         Execute remainder of command line\n"
+            "  --tab                     Open a new tab\n"
+            "  --window                  Open a new window\n"
+            "  --geometry=GEOMETRY       Set window size (e.g. 80x24+100+100)\n"
+            "  --maximize                Maximize the window\n"
+            "  --full-screen             Full-screen the window\n"
+            "  --show-menubar            Show the menubar\n"
+            "  --hide-menubar            Hide the menubar\n"
+            "  --zoom=ZOOM               Set terminal font scale factor\n"
+            "  --profile=NAME            Select built-in color scheme\n"
+            "  --preferences             Open Preferences dialog on launch\n"
+            "  --version                 Show version information\n"
+        )
+        return 0
+
+    app = TerminalApplication(opts)
+    return app.run([])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

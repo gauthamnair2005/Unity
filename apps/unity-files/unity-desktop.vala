@@ -716,7 +716,7 @@ namespace UnityDesktop {
             });
             menu.append (new Gtk.SeparatorMenuItem ());
             add_mi (menu, "Open in _Terminal", () => {
-                spawn_cmd ({ "gnome-terminal" }, desktop_dir.get_path ());
+                spawn_cmd ({ "/opt/unity-7.8/bin/unity-terminal", "--working-directory", desktop_dir.get_path () }, desktop_dir.get_path ());
             });
             add_mi (menu, "Open _Files", () => {
                 spawn_cmd ({ "/opt/unity-7.8/bin/unity-files", desktop_dir.get_path () });

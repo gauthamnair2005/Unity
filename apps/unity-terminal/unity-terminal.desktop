@@ -1,0 +1,21 @@
+[Desktop Entry]
+Name=Terminal
+GenericName=Terminal
+Comment=Use the command line
+Keywords=shell;prompt;command;commandline;cmd;console;bash;zsh;
+Exec=/opt/unity-7.8/bin/unity-terminal
+Icon=utilities-terminal
+Type=Application
+Categories=GNOME;GTK;System;TerminalEmulator;
+StartupNotify=true
+StartupWMClass=unity-terminal
+X-ExecArg=--
+Actions=new-window;preferences;
+
+[Desktop Action new-window]
+Name=New Terminal Window
+Exec=/opt/unity-7.8/bin/unity-terminal --window
+
+[Desktop Action preferences]
+Name=Preferences
+Exec=/opt/unity-7.8/bin/unity-terminal --preferences

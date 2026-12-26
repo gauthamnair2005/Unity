@@ -1302,11 +1302,11 @@ namespace UnityFiles {
         private void open_in_terminal (File dir) {
             string? path = dir.get_path ();
             if (path == null) path = Environment.get_home_dir ();
-            string[] terms = { "gnome-terminal", "x-terminal-emulator", "xterm" };
+            string[] terms = { "/opt/unity-7.8/bin/unity-terminal", "unity-terminal", "gnome-terminal", "x-terminal-emulator", "xterm" };
             foreach (var t in terms) {
-                if (Environment.find_program_in_path (t) != null) {
+                if (t.has_prefix ("/") ? FileUtils.test (t, FileTest.IS_EXECUTABLE) : (Environment.find_program_in_path (t) != null)) {
                     try {
-                        Process.spawn_async (path, { t }, Environ.get (), SpawnFlags.SEARCH_PATH, null, null);
+                        Process.spawn_async (path, { t, "--working-directory", path }, Environ.get (), SpawnFlags.SEARCH_PATH, null, null);
                         return;
                     } catch (Error e) {}
                 }
