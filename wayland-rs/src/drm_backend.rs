@@ -1,5 +1,11 @@
 //! Native Hardware DRM/KMS + GBM + EGL + GLES2 + libseat + libinput TTY backend
-//! Runs `unity-compositor` natively from LightDM (`Unity 7.8.1 (Wayland)`) — zero X11, zero labwc, zero Lomiri!
+//! Supports TWO modes:
+//!   1. `--host-unity` (default for LightDM `Unity 7.8 (Wayland)`):
+//!      Drives GPU/KMS + libinput 3/4-finger gestures natively in Rust/Wayland (zero Xorg!)
+//!      and hosts the 100% REAL unmodified `/opt/unity-7.8/` C++ Unity 7.8 desktop
+//!      (Compiz + Nux + real hover animations + real unity-panel-service + all 11 real indicators
+//!      + real HUD + real Dash + all X11 & Wayland apps) via hardware GLAMOR fullscreen Xwayland!
+//!   2. `--native-shell`: Pure Rust Wayland shell without Xwayland.
 
 use crate::assets::spawn_detached;
 use crate::state::{UnityClientState, UnityState};
@@ -9,10 +15,11 @@ use smithay::backend::allocator::Fourcc;
 use smithay::backend::drm::compositor::DrmCompositor;
 use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
 use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmEvent};
-use smithay::backend::egl::{EGLContext, EGLDisplay};
+use smithay::backend::egl::{EGLContext, EGLDevice, EGLDisplay};
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
 use smithay::backend::renderer::gles::GlesRenderer;
-use smithay::backend::renderer::ImportDma;
+use smithay::backend::renderer::{ImportDma, ImportEgl};
+use smithay::wayland::dmabuf::DmabufFeedbackBuilder;
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::backend::session::Session;
 use smithay::backend::udev::{all_gpus, primary_gpu};
@@ -22,11 +29,86 @@ use smithay::reexports::input::Libinput;
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_server::{Display, ListeningSocket};
 use smithay::utils::{DeviceFd, Transform};
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsFd;
+use std::path::Path;
+use std::process::{Child, Command};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-pub fn run_drm() -> anyhow::Result<()> {
+pub fn pick_free_x_display() -> u32 {
+    for n in 10..64 {
+        let sock = format!("/tmp/.X11-unix/X{n}");
+        let lock = format!("/tmp/.X{n}-lock");
+        if !Path::new(&sock).exists() && !Path::new(&lock).exists() {
+            return n;
+        }
+    }
+    20
+}
+
+fn create_xauth_file(disp_num: u32) -> Option<String> {
+    let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
+    let path = format!("{runtime}/unity-78-wl-{disp_num}.xauth");
+    let _ = std::fs::remove_file(&path);
+
+    let mut rand_bytes = [0u8; 16];
+    let mut f = std::fs::File::open("/dev/urandom").ok()?;
+    f.read_exact(&mut rand_bytes).ok()?;
+    let cookie: String = rand_bytes.iter().map(|b| format!("{b:02x}")).collect();
+
+    // Pre-create 0600 file so only this user can read the Xauthority cookie
+    let _ = std::fs::File::create(&path);
+    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+
+    let status = Command::new("/usr/bin/xauth")
+        .args(["-f", &path, "add", &format!(":{disp_num}"), ".", &cookie])
+        .status()
+        .ok()?;
+    if status.success() {
+        Some(path)
+    } else {
+        let _ = std::fs::remove_file(&path);
+        None
+    }
+}
+
+pub fn spawn_host_xwayland(
+    wl_sock: &str,
+    disp_num: u32,
+    w: i32,
+    h: i32,
+) -> anyhow::Result<(Child, Option<String>)> {
+    let disp = format!(":{disp_num}");
+    let geom = format!("{w}x{h}");
+    let xauth = create_xauth_file(disp_num);
+    tracing::info!(
+        "Spawning hardware GLAMOR Xwayland {disp} ({geom}) on WAYLAND_DISPLAY={wl_sock} (xauth={xauth:?})"
+    );
+    let mut cmd = Command::new("/usr/bin/Xwayland");
+    cmd.args([
+        &disp,
+        "-br",
+        "-fullscreen",
+        "-geometry",
+        &geom,
+        "-glamor",
+        "gl",
+        "-noreset",
+    ]);
+    if let Some(ref xp) = xauth {
+        cmd.args(["-auth", xp]);
+    }
+    cmd.env("WAYLAND_DISPLAY", wl_sock)
+        .env_remove("DISPLAY")
+        .env_remove("XAUTHORITY");
+    let child = cmd.spawn()?;
+    Ok((child, xauth))
+}
+
+pub fn run_drm(host_unity: bool) -> anyhow::Result<()> {
     let mut event_loop: EventLoop<UnityState> = EventLoop::try_new()?;
     let loop_handle = event_loop.handle();
 
@@ -43,6 +125,7 @@ pub fn run_drm() -> anyhow::Result<()> {
         OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK,
     )?;
     let drm_fd = DrmDeviceFd::new(DeviceFd::from(fd));
+    let drm_dev_id = drm_fd.dev_id().ok();
 
     let (mut drm, drm_notifier) = DrmDevice::new(drm_fd.clone(), true)?;
     let gbm = GbmDevice::new(drm_fd)?;
@@ -50,7 +133,6 @@ pub fn run_drm() -> anyhow::Result<()> {
     let egl_ctx = EGLContext::new(&egl_display)?;
     let mut renderer = unsafe { GlesRenderer::new(egl_ctx)? };
 
-    // Pick first connected monitor & preferred mode
     let res = drm.resource_handles()?;
     let mut chosen = None;
     for &conn_h in res.connectors() {
@@ -66,9 +148,7 @@ pub fn run_drm() -> anyhow::Result<()> {
                 .encoders()
                 .iter()
                 .filter_map(|&eh| drm.get_encoder(eh).ok())
-                .find_map(|enc| {
-                    res.filter_crtcs(enc.possible_crtcs()).into_iter().next()
-                });
+                .find_map(|enc| res.filter_crtcs(enc.possible_crtcs()).into_iter().next());
             if let Some(crtc_h) = crtc {
                 chosen = Some((conn_h, crtc_h, mode, info.size().unwrap_or((344, 194))));
                 break;
@@ -80,10 +160,40 @@ pub fn run_drm() -> anyhow::Result<()> {
 
     let (w, h) = (drm_mode.size().0 as i32, drm_mode.size().1 as i32);
     let refresh = (drm_mode.vrefresh() * 1000) as i32;
-    tracing::info!("Active DRM output: {}x{} @ {}mHz", w, h, refresh);
+    tracing::info!("Active DRM output: {}x{} @ {}mHz (host_unity={})", w, h, refresh, host_unity);
 
     let mut display: Display<UnityState> = Display::new()?;
     let mut state = UnityState::new(&mut display, w, h)?;
+    state.host_unity_mode = host_unity;
+
+    // Bind hardware EGL & DMA-BUF v4 default feedback (with GPU render node)
+    // so GLAMOR Xwayland & Mesa Wayland clients initialize full hardware GPU acceleration!
+    let _ = renderer.bind_wl_display(&display.handle());
+    let dmabuf_formats = renderer.dmabuf_formats();
+    let render_dev_id = EGLDevice::device_for_display(&egl_display)
+        .ok()
+        .and_then(|d| d.try_get_render_node().ok().flatten())
+        .map(|n| n.dev_id())
+        .or(drm_dev_id);
+    if let Some(dev_id) = render_dev_id {
+        match DmabufFeedbackBuilder::new(dev_id, dmabuf_formats.clone()).build() {
+            Ok(feedback) => {
+                tracing::info!("Advertising zwp_linux_dmabuf_v1 v4 GPU feedback (dev_id={dev_id})");
+                state
+                    .dmabuf_state
+                    .create_global_with_default_feedback::<UnityState>(&display.handle(), &feedback);
+            }
+            Err(_) => {
+                state
+                    .dmabuf_state
+                    .create_global::<UnityState>(&display.handle(), dmabuf_formats.clone());
+            }
+        }
+    } else {
+        state
+            .dmabuf_state
+            .create_global::<UnityState>(&display.handle(), dmabuf_formats.clone());
+    }
 
     let listener = ListeningSocket::bind_auto("wayland", 1..33)?;
     let sock_name = listener
@@ -113,7 +223,6 @@ pub fn run_drm() -> anyhow::Result<()> {
     let allocator = GbmAllocator::new(gbm.clone(), GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT);
     let exporter = GbmFramebufferExporter::new(gbm.clone(), None);
     let color_formats = [Fourcc::Argb8888, Fourcc::Xrgb8888];
-    let renderer_formats = renderer.dmabuf_formats();
 
     let mut drm_comp = DrmCompositor::new(
         &output,
@@ -122,12 +231,11 @@ pub fn run_drm() -> anyhow::Result<()> {
         allocator,
         exporter,
         color_formats,
-        renderer_formats,
+        dmabuf_formats,
         drm.cursor_size(),
         Some(gbm.clone()),
     )?;
 
-    // Native libinput backend (keyboard + mouse + 3/4-finger touchpad gestures!)
     let mut libinput_ctx = Libinput::new_with_udev(LibinputSessionInterface::from(session.clone()));
     libinput_ctx
         .udev_assign_seat(&seat_name)
@@ -143,24 +251,40 @@ pub fn run_drm() -> anyhow::Result<()> {
         .insert_source(notifier, |_, _, _| {})
         .map_err(|e| anyhow::anyhow!("session notifier error: {e}"))?;
 
-    let vblank_ready = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let vb_clone = Arc::clone(&vblank_ready);
+    let vblank_arrived = Arc::new(AtomicBool::new(false));
+    let vb_clone = Arc::clone(&vblank_arrived);
     loop_handle
         .insert_source(drm_notifier, move |ev, _, _| {
             if let DrmEvent::VBlank(_) = ev {
-                vb_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+                vb_clone.store(true, Ordering::SeqCst);
             }
         })
         .map_err(|e| anyhow::anyhow!("drm notifier error: {e}"))?;
 
-    // Autostart Unity 7.8.1 background scope & music daemons
-    spawn_detached("/opt/unity-7.8/libexec/unity-78-scope-daemon");
-    spawn_detached("/opt/unity-7.8/libexec/unity-78-music-player");
-    let _ = std::process::Command::new("dbus-update-activation-environment")
-        .args(["--systemd", "WAYLAND_DISPLAY", "XDG_SESSION_TYPE", "GDK_BACKEND", "QT_QPA_PLATFORM"])
-        .spawn();
+    let mut pending_vblank = false;
+    let mut last_flip = Instant::now();
+    let mut xwayland_child: Option<Child> = None;
+    let mut xauth_path: Option<String> = None;
+    let mut unity_session_child: Option<Child> = None;
+    let mut x_disp_num: u32 = 0;
+    let mut session_launched = false;
+    let xw_launch_time = Instant::now();
 
-    // Main 60fps event + KMS scanout loop
+    if host_unity {
+        x_disp_num = pick_free_x_display();
+        state.hosted_x_display = Some(format!(":{x_disp_num}"));
+        let (ch, xp) = spawn_host_xwayland(&sock_name, x_disp_num, w, h)?;
+        xwayland_child = Some(ch);
+        xauth_path = xp.clone();
+        state.hosted_x_auth = xp;
+    } else {
+        spawn_detached("/opt/unity-7.8/libexec/unity-78-scope-daemon");
+        spawn_detached("/opt/unity-7.8/libexec/unity-78-music-player");
+        let _ = Command::new("dbus-update-activation-environment")
+            .args(["--systemd", "WAYLAND_DISPLAY", "XDG_SESSION_TYPE", "GDK_BACKEND", "QT_QPA_PLATFORM"])
+            .spawn();
+    }
+
     while state.running {
         while let Ok(Some(stream)) = listener.accept() {
             let _ = display
@@ -168,20 +292,65 @@ pub fn run_drm() -> anyhow::Result<()> {
                 .insert_client(stream, Arc::new(UnityClientState::default()));
         }
 
-        let _ = event_loop.dispatch(Some(Duration::from_millis(8)), &mut state);
+        // Launch REAL /opt/unity-7.8/bin/unity-7.8-session as soon as GLAMOR Xwayland socket is up!
+        if host_unity && !session_launched {
+            let xs_path = format!("/tmp/.X11-unix/X{x_disp_num}");
+            if Path::new(&xs_path).exists() && xw_launch_time.elapsed() >= Duration::from_millis(300) {
+                session_launched = true;
+                let disp = format!(":{x_disp_num}");
+                tracing::info!("Launching REAL Unity 7.8 session on hosted GLAMOR Xwayland {disp}");
+                let mut cmd = Command::new("/opt/unity-7.8/bin/unity-7.8-session");
+                cmd.env("DISPLAY", &disp)
+                    .env("WAYLAND_DISPLAY", &sock_name)
+                    .env("GDK_BACKEND", "x11")
+                    .env("QT_QPA_PLATFORM", "xcb")
+                    .env("UNITY_78_WAYLAND_HOSTED", "1");
+                if let Some(ref xp) = xauth_path {
+                    cmd.env("XAUTHORITY", xp);
+                } else {
+                    cmd.env_remove("XAUTHORITY");
+                }
+                if let Ok(ch) = cmd.spawn() {
+                    unity_session_child = Some(ch);
+                }
+            }
+        }
+
+        // Exit compositor cleanly when user clicks Log Out in real Unity 7.8 top bar!
+        if let Some(ref mut ch) = unity_session_child {
+            if let Ok(Some(_)) = ch.try_wait() {
+                tracing::info!("Hosted Unity 7.8 session exited — shutting down Rust Wayland compositor.");
+                state.running = false;
+            }
+        }
+
+        let _ = event_loop.dispatch(Some(Duration::from_millis(6)), &mut state);
         state.tick_periodic();
 
-        if vblank_ready.load(std::sync::atomic::Ordering::SeqCst) {
+        if vblank_arrived.swap(false, Ordering::SeqCst) {
+            let _ = drm_comp.frame_submitted();
+            pending_vblank = false;
+        } else if pending_vblank && last_flip.elapsed() > Duration::from_millis(250) {
+            let _ = drm_comp.frame_submitted();
+            pending_vblank = false;
+        }
+
+        if !pending_vblank {
             let elems = state.build_render_elements(&mut renderer);
-            match drm_comp.render_frame(&mut renderer, &elems, [0.10, 0.04, 0.09, 1.0], smithay::backend::drm::compositor::FrameFlags::empty()) {
+            match drm_comp.render_frame(
+                &mut renderer,
+                &elems,
+                [0.10, 0.04, 0.09, 1.0],
+                smithay::backend::drm::compositor::FrameFlags::empty(),
+            ) {
                 Ok(res) if !res.is_empty => {
                     if drm_comp.queue_frame(()).is_ok() {
-                        vblank_ready.store(false, std::sync::atomic::Ordering::SeqCst);
+                        pending_vblank = true;
+                        last_flip = Instant::now();
                     }
                 }
                 _ => {}
             }
-            let _ = drm_comp.frame_submitted();
         }
 
         for win in state.space.elements() {
@@ -191,6 +360,16 @@ pub fn run_drm() -> anyhow::Result<()> {
         let _ = display.dispatch_clients(&mut state);
         let _ = display.flush_clients();
         let _ = drm.as_fd();
+    }
+
+    if let Some(mut ch) = unity_session_child {
+        let _ = ch.kill();
+    }
+    if let Some(mut ch) = xwayland_child {
+        let _ = ch.kill();
+    }
+    if let Some(ref xp) = xauth_path {
+        let _ = std::fs::remove_file(xp);
     }
 
     Ok(())

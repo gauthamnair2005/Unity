@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Unity 7.8 (Wayland) — Memory-Safe Native Rust Compositor Session (Smithay + Cairo/GLES2)
-# Zero X11, Zero labwc, Zero Lomiri — 100% Unity 7.5/7.8 UI!
+# Unity 7.8 (Wayland) — Memory-Safe Rust Wayland Compositor (DRM/KMS + libinput 3/4-finger gestures)
+# hosting the 100% REAL unmodified /opt/unity-7.8/ C++ Unity 7.8 stack (Compiz + Nux + real Panel,
+# Launcher, Hover Animations, all 11 Indicators, Global Menu, HUD, Dash & Scopes) over hardware GLAMOR Xwayland!
 set -euo pipefail
 
 PREFIX="/opt/unity-7.8"
@@ -9,20 +10,10 @@ export PATH="${PREFIX}/bin:${PATH}"
 export LD_LIBRARY_PATH="${PREFIX}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 export XDG_DATA_DIRS="${PREFIX}/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 export XDG_CONFIG_DIRS="${PREFIX}/etc/xdg:${XDG_CONFIG_DIRS:-/etc/xdg}"
-
 export XDG_SESSION_TYPE="wayland"
 export XDG_CURRENT_DESKTOP="Unity:Unity78:Unity7:ubuntu"
 export DESKTOP_SESSION="unity-7.8-wayland"
-export GDK_BACKEND="wayland"
-export QT_QPA_PLATFORM="wayland"
-export MOZ_ENABLE_WAYLAND=1
-export SDL_VIDEODRIVER="wayland"
-export GTK_THEME="${GTK_THEME:-Ambiance}"
-export XCURSOR_THEME="${XCURSOR_THEME:-DMZ-White}"
 export UNITY_78_WAYLAND=1
 export RUST_LOG="${RUST_LOG:-info}"
 
-gsettings set org.gnome.desktop.interface gtk-theme 'Ambiance' 2>/dev/null || true
-gsettings set org.gnome.desktop.interface icon-theme 'ubuntu-mono-dark' 2>/dev/null || true
-
-exec "${PREFIX}/bin/unity-compositor" --drm
+exec "${PREFIX}/bin/unity-compositor" --drm --host-unity

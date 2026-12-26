@@ -107,12 +107,14 @@ fn main() -> anyhow::Result<()> {
 
     let force_nested = args.iter().any(|a| a == "--nested");
     let force_drm = args.iter().any(|a| a == "--drm");
+    let native_shell = args.iter().any(|a| a == "--native-shell");
+    let host_unity = args.iter().any(|a| a == "--host-unity") || (!native_shell && force_drm);
     let has_parent_display =
         std::env::var("DISPLAY").is_ok() || std::env::var("WAYLAND_DISPLAY").is_ok();
 
     if force_nested || (!force_drm && has_parent_display) {
-        winit_backend::run_winit()
+        winit_backend::run_winit(host_unity)
     } else {
-        drm_backend::run_drm()
+        drm_backend::run_drm(host_unity)
     }
 }

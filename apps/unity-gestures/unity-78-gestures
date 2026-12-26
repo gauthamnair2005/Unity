@@ -203,5 +203,10 @@ if __name__ == "__main__":
     if len(sys.argv) >= 3 and sys.argv[1] == "--trigger":
         load_config()
         dispatch_action(sys.argv[2])
+    elif os.environ.get("UNITY_78_WAYLAND_HOSTED") == "1":
+        # Native Rust Wayland compositor handles libinput 3/4-finger gestures directly;
+        # idle quietly so gestures are never double-fired.
+        while True:
+            time.sleep(3600)
     else:
         run_daemon()

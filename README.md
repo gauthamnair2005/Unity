@@ -21,7 +21,7 @@
   - **Full-Song In-Dash Audio Player**: Streams full-length songs right inside Dash Preview or in background mode via GStreamer 1.0 + MPRIS2 (controlled from the top-panel Sound Indicator).
   - **Keyless Free AI Chat Lens**: Account-free, stateless AI Q&A inside Home Dash and the AI Chat lens with Concise / Detailed / Code style filters.
   - **Zero-Disk-Cache Dash Cleaner**: Event-driven daemon clears in-memory caches and frees RAM automatically when the Dash or Preview closes (while preserving active background Dash music until stopped).
-- **Own Native Rust Wayland Compositor (`Unity 7.8 (Wayland)` — `wayland-rs/`)**: Built in memory-safe Rust (`smithay 0.7` + DRM/KMS + GBM + EGL/GLES2 + `libseat` + `libinput` + Cairo/Pango) right alongside **Unity 7.8 (X11)** in one unified source tree—zero `labwc`, zero Lomiri, 100% pixel-faithful Unity 7.5/7.8 UI (24px Ambiance Top Panel, 65px Chameleon Launcher w/ real `squircle_*.png` layers, 28px Ambiance SSD titlebars w/ real Metacity PNG buttons, Frosted Dash w/ `dash_sheen.png`, HUD, 4-Desktop Expo, and native 3/4-finger `libinput` gestures).
+- **Own Native Rust Wayland Compositor (`Unity 7.8 (Wayland)` — `wayland-rs/`)**: Built in memory-safe Rust (`smithay 0.7.1` + DRM/KMS + GBM + EGL/GLES2 + `zwp_linux_dmabuf_v1` v4 GPU feedback + `wp_viewporter` + `libseat` + `libinput`) right alongside **Unity 7.8 (X11)** in one unified source tree—zero `Xorg`, zero `labwc`, zero Lomiri. By default (`--host-unity`), it hosts the **100% real unmodified `/opt/unity-7.8/` C++ Unity 7.8 stack** (Compiz + Nux `libunityshell.so`, real hover/accordion animations, real `unity-panel-service`, all 11 real indicators, real Global AppMenus, real HUD, real Dash & 12 scopes, and all X11 + Wayland apps) over hardware-accelerated fullscreen GLAMOR `Xwayland` while dispatching native Rust `libinput` 3- & 4-finger touchpad gestures directly to Compiz/Unity D-Bus. (An experimental pure-Rust `--native-shell` mode is also included.)
 - **Bundled Native Unity 7.8.1 Apps (GTK3 / GIO — Wayland & X11 Ready)**:
   - **Unity Files & Desktop Backend** (`unity-files` + `unity-desktop` with dual `GDK_WINDOW_TYPE_HINT_DESKTOP` / `gtk-layer-shell` `LAYER_BACKGROUND`).
   - **Unity Clock** (World Clocks, Alarms, Stopwatch, Countdown Timer with Cairo progress ring).
@@ -41,7 +41,7 @@ Unity_7.8/
 ├── indicators/            # Full panel indicator suite & HUD service sources
 ├── scopes/                # Multi-threaded scope daemon, Vala host, Home order shim, music player, cleaner, icons & .scope files
 ├── apps/                  # Native Unity 7.8.1 apps (Files + Desktop backend, Clock, Calculator, Tweak Tool, Gestures)
-├── wayland-rs/            # Memory-safe Rust Wayland compositor (Smithay 0.7 + DRM/KMS + Cairo/GLES2 Unity 7.5/7.8 UI)
+├── wayland-rs/            # Memory-safe Rust Wayland compositor (Smithay 0.7 + DRM/KMS + DMA-BUF v4 GLAMOR host-Unity & native shell)
 ├── wayland/               # LightDM Wayland session launcher & desktop entry (`Unity 7.8 (Wayland)`)
 ├── session/               # LightDM X11 xsession (`Unity 7.8`), Compiz/session launchers, autostart overrides, and systemd units
 ├── scripts/               # Dependency installer, unified build script, and LightDM session installer

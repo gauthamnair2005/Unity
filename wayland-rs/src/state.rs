@@ -12,6 +12,7 @@ use crate::ui::{
     UiShellState, BORDER_W, LAUNCHER_W, PANEL_H, TITLEBAR_H,
 };
 use cairo::{Context, Format, ImageSurface};
+use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::input::{
     AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, GestureBeginEvent,
@@ -21,19 +22,25 @@ use smithay::backend::input::{
 use smithay::backend::renderer::element::memory::{
     MemoryRenderBuffer, MemoryRenderBufferRenderElement,
 };
-use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
+use smithay::backend::renderer::element::surface::{
+    render_elements_from_surface_tree, WaylandSurfaceRenderElement,
+};
 use smithay::backend::renderer::element::{AsRenderElements, Kind};
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::delegate_compositor;
 use smithay::delegate_data_device;
+use smithay::delegate_dmabuf;
 use smithay::delegate_output;
 use smithay::delegate_seat;
 use smithay::delegate_shm;
+use smithay::delegate_viewporter;
 use smithay::delegate_xdg_decoration;
 use smithay::delegate_xdg_shell;
 use smithay::desktop::{PopupManager, Space, Window, WindowSurfaceType};
 use smithay::input::keyboard::{FilterResult, Keysym, XkbConfig};
-use smithay::input::pointer::{AxisFrame, ButtonEvent, MotionEvent};
+use smithay::input::pointer::{
+    AxisFrame, ButtonEvent, CursorImageStatus, CursorImageSurfaceData, MotionEvent,
+};
 use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::output::Output;
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecoMode;
@@ -49,6 +56,7 @@ use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
     with_states, CompositorClientState, CompositorHandler, CompositorState,
 };
+use smithay::wayland::dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier};
 use smithay::wayland::output::{OutputHandler, OutputManagerState};
 use smithay::wayland::selection::data_device::{
     ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
@@ -60,6 +68,7 @@ use smithay::wayland::shell::xdg::{
     XdgToplevelSurfaceData,
 };
 use smithay::wayland::shm::{ShmHandler, ShmState};
+use smithay::wayland::viewporter::ViewporterState;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -108,10 +117,19 @@ pub struct UnityState {
     pub xdg_shell_state: XdgShellState,
     pub xdg_decoration_state: XdgDecorationState,
     pub shm_state: ShmState,
+    pub dmabuf_state: DmabufState,
+    pub viewporter_state: ViewporterState,
     pub output_manager_state: OutputManagerState,
     pub seat_state: SeatState<Self>,
     pub data_device_state: DataDeviceState,
     pub popups: PopupManager,
+
+    // Host-Unity mode: hosts REAL unmodified /opt/unity-7.8 (Compiz/Nux/Panel/Indicators/HUD/Dash)
+    // inside hardware-accelerated fullscreen GLAMOR Xwayland on top of our Rust Wayland compositor!
+    pub host_unity_mode: bool,
+    pub hosted_x_display: Option<String>,
+    pub hosted_x_auth: Option<String>,
+    pub cursor_status: CursorImageStatus,
 
     pub space: Space<Window>,
     pub seat: Seat<Self>,
@@ -178,6 +196,8 @@ impl UnityState {
         let xdg_shell_state = XdgShellState::new::<Self>(&dh);
         let xdg_decoration_state = XdgDecorationState::new::<Self>(&dh);
         let shm_state = ShmState::new::<Self>(&dh, vec![]);
+        let dmabuf_state = DmabufState::new();
+        let viewporter_state = ViewporterState::new::<Self>(&dh);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
         let data_device_state = DataDeviceState::new::<Self>(&dh);
         let mut seat_state = SeatState::new();
@@ -198,10 +218,16 @@ impl UnityState {
             xdg_shell_state,
             xdg_decoration_state,
             shm_state,
+            dmabuf_state,
+            viewporter_state,
             output_manager_state,
             seat_state,
             data_device_state,
             popups: PopupManager::default(),
+            host_unity_mode: false,
+            hosted_x_display: None,
+            hosted_x_auth: None,
+            cursor_status: CursorImageStatus::default_named(),
             space: Space::default(),
             seat,
             output: None,
@@ -309,6 +335,92 @@ impl UnityState {
 
     /// Builds the full layered Unity 7.8.1 frame for Smithay's GLES2 renderer (top-to-bottom).
     pub fn build_render_elements(&mut self, renderer: &mut GlesRenderer) -> Vec<UnityRenderElement> {
+        // In --host-unity mode, render the cursor on top and the hardware-accelerated fullscreen
+        // Xwayland surface directly at (0,0) with zero custom chrome — 100% real Unity 7.8 C++ UI!
+        if self.host_unity_mode {
+            let mut elems: Vec<UnityRenderElement> = Vec::new();
+
+            // 1. Topmost layer: Xwayland cursor surface (arrow, I-beam, resize, hand, etc.)
+            //    or our crisp DMZ-White fallback arrow cursor so the pointer is ALWAYS visible on DRM!
+            let mut drew_surface_cursor = false;
+            match &self.cursor_status {
+                CursorImageStatus::Hidden => {
+                    drew_surface_cursor = true;
+                }
+                CursorImageStatus::Surface(surf) => {
+                    let hotspot: Point<i32, Logical> = with_states(surf, |states| {
+                        states
+                            .data_map
+                            .get::<CursorImageSurfaceData>()
+                            .map(|d| d.lock().unwrap().hotspot)
+                            .unwrap_or_else(|| (0, 0).into())
+                    });
+                    let cur_loc: Point<i32, Logical> = (
+                        self.pointer_pos.x as i32 - hotspot.x,
+                        self.pointer_pos.y as i32 - hotspot.y,
+                    )
+                        .into();
+                    let cur_elems: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
+                        render_elements_from_surface_tree(
+                            renderer,
+                            surf,
+                            cur_loc.to_physical(1),
+                            1.0,
+                            1.0,
+                            Kind::Cursor,
+                        );
+                    if !cur_elems.is_empty() {
+                        drew_surface_cursor = true;
+                        for ce in cur_elems {
+                            elems.push(UnityRenderElement::Surface(ce));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if !drew_surface_cursor {
+                if let Ok(el) = MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    (self.pointer_pos.x, self.pointer_pos.y),
+                    &self.cursor_buf,
+                    None,
+                    None,
+                    None,
+                    Kind::Cursor,
+                ) {
+                    elems.push(UnityRenderElement::Memory(el));
+                }
+            }
+
+            // 2. Fullscreen hardware GLAMOR Xwayland surface (real Compiz + Nux + Unity 7.8!)
+            let windows: Vec<Window> = self.space.elements().rev().cloned().collect();
+            for win in windows {
+                let loc = self.space.element_location(&win).unwrap_or((0, 0).into());
+                let surf_elems: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
+                    win.render_elements(renderer, loc.to_physical(1), 1.0.into(), 1.0);
+                for se in surf_elems {
+                    elems.push(UnityRenderElement::Surface(se));
+                }
+            }
+            if elems.len() <= 1 {
+                self.ensure_buffers();
+                if let Some(ref wp) = self.wallpaper_buf {
+                    if let Ok(el) = MemoryRenderBufferRenderElement::from_buffer(
+                        renderer,
+                        (0.0, 0.0),
+                        wp,
+                        None,
+                        None,
+                        None,
+                        Kind::Unspecified,
+                    ) {
+                        elems.push(UnityRenderElement::Memory(el));
+                    }
+                }
+            }
+            return elems;
+        }
+
         self.ensure_buffers();
         let mut elems: Vec<UnityRenderElement> = Vec::new();
 
@@ -686,6 +798,7 @@ impl UnityState {
                 let state = event.state();
 
                 if let Some(kb) = self.seat.get_keyboard() {
+                    let host_mode = self.host_unity_mode;
                     let mut intercept_action: Option<String> = None;
                     let mut typed_char: Option<char> = None;
                     let mut is_backspace = false;
@@ -699,6 +812,11 @@ impl UnityState {
                             if mods.ctrl && mods.alt && sym == Keysym::BackSpace {
                                 intercept_action = Some("logout".into());
                                 return FilterResult::Intercept(());
+                            }
+                            // In --host-unity mode, forward ALL other keys (Super, Alt, HUD, Dash, shortcuts)
+                            // directly to the real Unity 7.8 Compiz + Nux session!
+                            if host_mode {
+                                return FilterResult::Forward;
                             }
                             // Super_L toggles Dash
                             if sym == Keysym::Super_L {
@@ -850,7 +968,7 @@ impl UnityState {
                     self.active_drag = None;
                 }
 
-                if st == ButtonState::Pressed && btn == 0x110 {
+                if st == ButtonState::Pressed && btn == 0x110 && !self.host_unity_mode {
                     // 1. Check Unity Shell chrome hit regions first
                     if self.try_handle_shell_click(self.pointer_pos.x, self.pointer_pos.y) {
                         return;
@@ -863,6 +981,18 @@ impl UnityState {
                     // 2. Check Ambiance SSD titlebars & window focus
                     if self.try_handle_window_click(serial) {
                         return;
+                    }
+                }
+
+                if self.host_unity_mode {
+                    // Ensure Xwayland has pointer focus even if user clicks before moving mouse
+                    let need_focus = self
+                        .seat
+                        .get_pointer()
+                        .map(|p| p.current_focus().is_none())
+                        .unwrap_or(false);
+                    if need_focus {
+                        self.update_pointer(self.pointer_pos.x, self.pointer_pos.y, time);
                     }
                 }
 
@@ -944,6 +1074,19 @@ impl UnityState {
 
     fn update_pointer(&mut self, x: f64, y: f64, time: u32) {
         self.pointer_pos = (x, y).into();
+
+        if self.host_unity_mode {
+            let serial = SERIAL_COUNTER.next_serial();
+            let under = self.space.elements().last().and_then(|win| {
+                win.surface_under(self.pointer_pos, WindowSurfaceType::ALL)
+                    .map(|(s, sloc)| (s, sloc.to_f64()))
+            });
+            if let Some(ptr) = self.seat.get_pointer() {
+                ptr.motion(self, under, &MotionEvent { location: self.pointer_pos, serial, time });
+                ptr.frame(self);
+            }
+            return;
+        }
 
         // Update Launcher hover tooltip
         let mut next_hov = None;
@@ -1203,6 +1346,42 @@ impl UnityState {
     }
 
     fn handle_wm_action(&mut self, act: &str) {
+        if act == "logout" {
+            self.running = false;
+            return;
+        }
+        // In --host-unity mode, forward native Wayland libinput 3/4-finger gestures directly
+        // to REAL Compiz & Unity 7.8 D-Bus (Expo, Scale, Wall, Show Desktop, Dash)!
+        if self.host_unity_mode {
+            let disp = self.hosted_x_display.clone().unwrap_or_else(|| ":10".to_string());
+            let xauth_prefix = self
+                .hosted_x_auth
+                .as_ref()
+                .map(|p| format!("XAUTHORITY='{p}' "))
+                .unwrap_or_default();
+            match act {
+                "toggle-dash" => spawn_detached(&format!(
+                    "{xauth_prefix}DISPLAY={disp} gdbus call --session --dest com.canonical.Unity --object-path /com/canonical/Unity/Dash --method com.canonical.Unity.Dash.Toggle"
+                )),
+                "toggle-expo" => spawn_detached(&format!(
+                    "{xauth_prefix}DISPLAY={disp} gdbus call --session --dest org.freedesktop.compiz --object-path /org/freedesktop/compiz/expo/screen0/expo_key --method org.freedesktop.compiz.activate root int32:0"
+                )),
+                "show-desktop" => spawn_detached(&format!(
+                    "{xauth_prefix}DISPLAY={disp} gdbus call --session --dest org.freedesktop.compiz --object-path /org/freedesktop/compiz/core/screen0/show_desktop_key --method org.freedesktop.compiz.activate root int32:0"
+                )),
+                "desktop-next" => spawn_detached(&format!(
+                    "{xauth_prefix}DISPLAY={disp} gdbus call --session --dest org.freedesktop.compiz --object-path /org/freedesktop/compiz/wall/screen0/right_key --method org.freedesktop.compiz.activate root int32:0"
+                )),
+                "desktop-prev" => spawn_detached(&format!(
+                    "{xauth_prefix}DISPLAY={disp} gdbus call --session --dest org.freedesktop.compiz --object-path /org/freedesktop/compiz/wall/screen0/left_key --method org.freedesktop.compiz.activate root int32:0"
+                )),
+                "cycle-window" => spawn_detached(&format!(
+                    "{xauth_prefix}DISPLAY={disp} gdbus call --session --dest org.freedesktop.compiz --object-path /org/freedesktop/compiz/scale/screen0/initiate_key --method org.freedesktop.compiz.activate root int32:0"
+                )),
+                _ => {}
+            }
+            return;
+        }
         match act {
             "logout" => self.running = false,
             "toggle-dash" => self.toggle_dash(),
@@ -1310,6 +1489,18 @@ impl CompositorHandler for UnityState {
                     top.send_configure();
                 }
             }
+            if self.host_unity_mode {
+                let serial = SERIAL_COUNTER.next_serial();
+                if let Some(kb) = self.seat.get_keyboard() {
+                    if kb.current_focus().is_none() {
+                        kb.set_focus(self, Some(surface.clone()), serial);
+                    }
+                }
+                if self.seat.get_pointer().map(|p| p.current_focus().is_none()).unwrap_or(false) {
+                    let t = self.start_time.elapsed().as_millis() as u32;
+                    self.update_pointer(self.pointer_pos.x, self.pointer_pos.y, t);
+                }
+            }
             self.update_active_title();
             self.overlay_dirty = true;
         }
@@ -1330,6 +1521,10 @@ impl SeatHandler for UnityState {
 
     fn seat_state(&mut self) -> &mut SeatState<Self> {
         &mut self.seat_state
+    }
+
+    fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
+        self.cursor_status = image;
     }
 }
 
@@ -1353,6 +1548,32 @@ impl XdgShellHandler for UnityState {
     }
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
+        if self.host_unity_mode {
+            let sz = self.screen_size;
+            surface.with_pending_state(|s| {
+                s.size = Some(sz);
+                s.states.set(xdg_toplevel::State::Fullscreen);
+                s.decoration_mode = Some(DecoMode::ServerSide);
+            });
+            surface.send_configure();
+            let win = Window::new_wayland_window(surface.clone());
+            self.space.map_element(win, (0, 0), true);
+            let serial = SERIAL_COUNTER.next_serial();
+            if let Some(kb) = self.seat.get_keyboard() {
+                kb.set_focus(self, Some(surface.wl_surface().clone()), serial);
+            }
+            if let Some(ptr) = self.seat.get_pointer() {
+                let loc = self.pointer_pos;
+                let t = self.start_time.elapsed().as_millis() as u32;
+                ptr.motion(
+                    self,
+                    Some((surface.wl_surface().clone(), (0.0, 0.0).into())),
+                    &MotionEvent { location: loc, serial, time: t },
+                );
+                ptr.frame(self);
+            }
+            return;
+        }
         surface.with_pending_state(|s| {
             s.decoration_mode = Some(DecoMode::ServerSide);
         });
@@ -1433,8 +1654,20 @@ impl XdgDecorationHandler for UnityState {
     }
 }
 
+impl DmabufHandler for UnityState {
+    fn dmabuf_state(&mut self) -> &mut DmabufState {
+        &mut self.dmabuf_state
+    }
+
+    fn dmabuf_imported(&mut self, _global: &DmabufGlobal, _dmabuf: Dmabuf, notifier: ImportNotifier) {
+        let _ = notifier.successful::<UnityState>();
+    }
+}
+
 delegate_compositor!(UnityState);
 delegate_shm!(UnityState);
+delegate_dmabuf!(UnityState);
+delegate_viewporter!(UnityState);
 delegate_seat!(UnityState);
 delegate_data_device!(UnityState);
 delegate_output!(UnityState);

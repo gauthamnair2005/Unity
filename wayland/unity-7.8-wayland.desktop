@@ -1,6 +1,6 @@
 [Desktop Entry]
 Name=Unity 7.8 (Wayland)
-Comment=Native Rust Wayland compositor (Smithay) with 100% Unity 7.5/7.8 UI — zero X11, zero labwc, zero Lomiri
+Comment=Memory-safe Rust Wayland DRM/KMS compositor hosting real Unity 7.8 (Compiz/Nux/Panel/HUD/Dash) over hardware GLAMOR Xwayland — zero Xorg, zero labwc, zero Lomiri
 Exec=/opt/unity-7.8/bin/unity-7.8-wayland-session
 Type=Application
 DesktopNames=Unity;Unity78;Wayland;

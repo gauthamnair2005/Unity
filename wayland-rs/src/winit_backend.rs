@@ -1,23 +1,54 @@
-//! Nested Winit + GLES2 backend (`unity-compositor --nested`) for testing inside X11/Wayland
-//! and capturing live visual screenshots.
+//! Nested Winit + GLES2 backend (`unity-compositor --nested [--host-unity]`)
+//! Supports testing hardware GLAMOR Xwayland + real Unity 7.8 OR native Rust shell in a window.
 
-use crate::state::UnityState;
+use crate::drm_backend::{pick_free_x_display, spawn_host_xwayland};
+use crate::state::{UnityClientState, UnityState};
+use smithay::backend::egl::EGLDevice;
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::backend::renderer::{ImportDma, ImportEgl};
+use smithay::wayland::dmabuf::DmabufFeedbackBuilder;
 use smithay::backend::winit::{self, WinitEvent};
 use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
 use smithay::reexports::wayland_server::{Display, ListeningSocket};
 use smithay::utils::{Rectangle, Transform};
+use std::process::Child;
 use std::sync::Arc;
 use std::time::Duration;
 
-pub fn run_winit() -> anyhow::Result<()> {
+pub fn run_winit(host_unity: bool) -> anyhow::Result<()> {
     let (mut backend, mut winit_loop) = winit::init::<GlesRenderer>()
         .map_err(|e| anyhow::anyhow!("Winit init failed: {e:?}"))?;
 
     let init_size = backend.window_size();
     let mut display: Display<UnityState> = Display::new()?;
     let mut state = UnityState::new(&mut display, init_size.w, init_size.h)?;
+    state.host_unity_mode = host_unity;
+
+    // Bind hardware EGL & DMA-BUF v4 default feedback (with GPU render node) for GLAMOR Xwayland
+    {
+        let (renderer, _) = backend
+            .bind()
+            .map_err(|e| anyhow::anyhow!("Winit bind failed: {e:?}"))?;
+        let _ = renderer.bind_wl_display(&display.handle());
+        let fmts = renderer.dmabuf_formats();
+        let render_dev_id = EGLDevice::device_for_display(renderer.egl_context().display())
+            .ok()
+            .and_then(|d| d.try_get_render_node().ok().flatten())
+            .map(|n| n.dev_id());
+        if let Some(dev_id) = render_dev_id {
+            if let Ok(feedback) = DmabufFeedbackBuilder::new(dev_id, fmts.clone()).build() {
+                tracing::info!("Advertising zwp_linux_dmabuf_v1 v4 GPU feedback (dev_id={dev_id})");
+                state
+                    .dmabuf_state
+                    .create_global_with_default_feedback::<UnityState>(&display.handle(), &feedback);
+            } else {
+                state.dmabuf_state.create_global::<UnityState>(&display.handle(), fmts);
+            }
+        } else {
+            state.dmabuf_state.create_global::<UnityState>(&display.handle(), fmts);
+        }
+    }
 
     let listener = ListeningSocket::bind_auto("wayland", 1..33)?;
     let sock_name = listener
@@ -26,7 +57,7 @@ pub fn run_winit() -> anyhow::Result<()> {
         .unwrap_or_else(|| "wayland-1".to_string());
     state.socket_name = sock_name.clone();
     std::env::set_var("WAYLAND_DISPLAY", &sock_name);
-    tracing::info!("Unity 7.8.1 Rust Wayland Compositor (nested) listening on WAYLAND_DISPLAY={sock_name}");
+    tracing::info!("Unity 7.8.1 Rust Wayland Compositor (nested, host_unity={host_unity}) on WAYLAND_DISPLAY={sock_name}");
 
     let mode = Mode {
         size: init_size,
@@ -47,17 +78,27 @@ pub fn run_winit() -> anyhow::Result<()> {
     state.space.map_output(&output, (0, 0));
     state.output = Some(output.clone());
 
+    let mut xwayland_child: Option<Child> = None;
+    let mut xauth_path: Option<String> = None;
+    if host_unity {
+        let dn = pick_free_x_display();
+        state.hosted_x_display = Some(format!(":{dn}"));
+        let (ch, xp) = spawn_host_xwayland(&sock_name, dn, init_size.w, init_size.h)?;
+        xwayland_child = Some(ch);
+        xauth_path = xp.clone();
+        state.hosted_x_auth = xp;
+        tracing::info!("Nested Xwayland ready at DISPLAY=:{dn} XAUTHORITY={:?}", xauth_path);
+    }
+
     let mut damage_tracker = OutputDamageTracker::from_output(&output);
 
     while state.running {
-        // Accept new Wayland clients
         while let Ok(Some(stream)) = listener.accept() {
             let _ = display
                 .handle()
-                .insert_client(stream, Arc::new(crate::state::UnityClientState::default()));
+                .insert_client(stream, Arc::new(UnityClientState::default()));
         }
 
-        // Dispatch Winit input & resize events
         let _ = winit_loop.dispatch_new_events(|event| match event {
             WinitEvent::Resized { size, .. } => {
                 state.screen_size = (size.w, size.h).into();
@@ -73,7 +114,6 @@ pub fn run_winit() -> anyhow::Result<()> {
 
         state.tick_periodic();
 
-        // Render frame
         {
             let (renderer, mut fb) = backend
                 .bind()
@@ -91,6 +131,13 @@ pub fn run_winit() -> anyhow::Result<()> {
         let _ = display.dispatch_clients(&mut state);
         let _ = display.flush_clients();
         std::thread::sleep(Duration::from_millis(16));
+    }
+
+    if let Some(mut ch) = xwayland_child {
+        let _ = ch.kill();
+    }
+    if let Some(ref xp) = xauth_path {
+        let _ = std::fs::remove_file(xp);
     }
 
     Ok(())
