@@ -62,14 +62,25 @@ orientation_radio_button_release_event (GtkWidget   *widget,
 	gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (widget), TRUE);
 }
 
+static gboolean
+is_wayland_hosted (void)
+{
+	const char *v = g_getenv ("UNITY_78_WAYLAND_HOSTED");
+	return v != NULL && g_strcmp0 (v, "1") == 0;
+}
+
 static void
 setup_scrollmethod_radios (GtkBuilder *dialog)
 {
         GsdTouchpadScrollMethod method;
         gboolean active;
 
-        method = g_settings_get_enum (usd_touchpad_settings, "scroll-method");
-	active = (method == GSD_TOUCHPAD_SCROLL_METHOD_TWO_FINGER_SCROLLING);
+	if (is_wayland_hosted ()) {
+		active = g_settings_get_boolean (touchpad_settings, "two-finger-scrolling-enabled");
+	} else {
+		method = g_settings_get_enum (usd_touchpad_settings, "scroll-method");
+		active = (method == GSD_TOUCHPAD_SCROLL_METHOD_TWO_FINGER_SCROLLING);
+	}
 	gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (WID ("two_finger_scroll_toggle")), active);
 }
 
@@ -77,16 +88,20 @@ static void
 scrollmethod_changed_event (GtkToggleButton *button, GtkBuilder *dialog)
 {
 	GsdTouchpadScrollMethod method;
+	gboolean two_finger;
 
 	if (changing_scroll)
 		return;
 
-	if (gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (WID ("two_finger_scroll_toggle"))))
+	two_finger = gtk_toggle_button_get_active (GTK_TOGGLE_BUTTON (WID ("two_finger_scroll_toggle")));
+	if (two_finger)
 		method = GSD_TOUCHPAD_SCROLL_METHOD_TWO_FINGER_SCROLLING;
 	else
 		method = GSD_TOUCHPAD_SCROLL_METHOD_EDGE_SCROLLING;
 
 	g_settings_set_enum (usd_touchpad_settings, "scroll-method", method);
+	g_settings_set_boolean (touchpad_settings, "two-finger-scrolling-enabled", two_finger);
+	g_settings_set_boolean (touchpad_settings, "edge-scrolling-enabled", !two_finger);
 }
 
 static void
@@ -195,7 +210,7 @@ setup_dialog (GtkBuilder *dialog)
 			 G_SETTINGS_BIND_DEFAULT);
 
 	/* Mouse section */
-	mouse_present = mouse_is_present ();
+	mouse_present = mouse_is_present () || is_wayland_hosted ();
 	gtk_widget_set_visible (WID ("mouse_vbox"), mouse_present);
 
 	gtk_scale_add_mark (GTK_SCALE (WID ("pointer_speed_scale")), 0,
@@ -203,9 +218,14 @@ setup_dialog (GtkBuilder *dialog)
 	g_settings_bind (mouse_settings, "speed",
 			 gtk_range_get_adjustment (GTK_RANGE (WID ("pointer_speed_scale"))), "value",
 			 G_SETTINGS_BIND_DEFAULT);
+	if (WID ("mouse_natural_scroll_toggle") != NULL) {
+		g_settings_bind (mouse_settings, "natural-scroll",
+				 WID ("mouse_natural_scroll_toggle"), "active",
+				 G_SETTINGS_BIND_DEFAULT);
+	}
 
 	/* Trackpad page */
-	touchpad_present = touchpad_is_present ();
+	touchpad_present = touchpad_is_present () || is_wayland_hosted ();
 	gtk_widget_set_visible (WID ("touchpad_vbox"), touchpad_present);
 
 	g_settings_bind_with_mapping (touchpad_settings, "send-events",
@@ -234,7 +254,8 @@ setup_dialog (GtkBuilder *dialog)
 			 G_SETTINGS_BIND_DEFAULT);
 
 	if (touchpad_present) {
-		synaptics_check_capabilities (dialog);
+		if (!is_wayland_hosted ())
+			synaptics_check_capabilities (dialog);
 		setup_scrollmethod_radios (dialog);
 	}
 
@@ -277,17 +298,18 @@ device_changed (GdkDeviceManager *device_manager,
 {
 	gboolean present;
 
-	present = touchpad_is_present ();
+	present = touchpad_is_present () || is_wayland_hosted ();
 	gtk_widget_set_visible (WID ("touchpad_vbox"), present);
 
 	if (present) {
 		changing_scroll = TRUE;
-		synaptics_check_capabilities (dialog);
+		if (!is_wayland_hosted ())
+			synaptics_check_capabilities (dialog);
 		setup_scrollmethod_radios (dialog);
 		changing_scroll = FALSE;
 	}
 
-	present = mouse_is_present ();
+	present = mouse_is_present () || is_wayland_hosted ();
 	gtk_widget_set_visible (WID ("mouse_vbox"), present);
 }
 
@@ -321,7 +343,7 @@ gnome_mouse_properties_dispose (GtkWidget *widget)
 	}
 	if (gsd_mouse_settings != NULL) {
 		g_object_unref (gsd_mouse_settings);
-		mouse_settings = NULL;
+		gsd_mouse_settings = NULL;
 	}
 	if (touchpad_settings != NULL) {
 		g_object_unref (touchpad_settings);

@@ -25,7 +25,7 @@ use smithay::backend::session::{Event as SessionEvent, Session};
 use smithay::backend::udev::{all_gpus, primary_gpu};
 use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
 use smithay::reexports::drm::control::{connector, Device as ControlDevice};
-use smithay::reexports::input::{Device as InputDevice, Led, Libinput};
+use smithay::reexports::input::{Device as InputDevice, Led, Libinput, ScrollMethod};
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_server::{Display, ListeningSocket};
 use smithay::utils::{DeviceFd, Transform};
@@ -38,8 +38,114 @@ use std::path::Path;
 use std::process::{Child, Command};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, PartialEq)]
+struct InputPrefs {
+    touchpad_natural_scroll: bool,
+    touchpad_tap_to_click: bool,
+    touchpad_tap_and_drag: bool,
+    touchpad_dwt: bool,
+    touchpad_two_finger_scroll: bool,
+    touchpad_speed: f64,
+    mouse_natural_scroll: bool,
+    mouse_speed: f64,
+    left_handed: bool,
+}
+
+impl Default for InputPrefs {
+    fn default() -> Self {
+        Self {
+            touchpad_natural_scroll: true,
+            touchpad_tap_to_click: true,
+            touchpad_tap_and_drag: true,
+            touchpad_dwt: true,
+            touchpad_two_finger_scroll: true,
+            touchpad_speed: 0.0,
+            mouse_natural_scroll: false,
+            mouse_speed: 0.0,
+            left_handed: false,
+        }
+    }
+}
+
+fn read_input_prefs() -> InputPrefs {
+    let mut prefs = InputPrefs::default();
+    if let Ok(out) = Command::new("gsettings")
+        .args(["list-recursively", "org.gnome.desktop.peripherals.touchpad"])
+        .output()
+    {
+        if out.status.success() {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            for line in txt.lines() {
+                let mut parts = line.split_whitespace();
+                let _schema = parts.next();
+                let Some(key) = parts.next() else { continue };
+                let Some(val) = parts.next() else { continue };
+                match key {
+                    "natural-scroll" => prefs.touchpad_natural_scroll = val == "true",
+                    "tap-to-click" => prefs.touchpad_tap_to_click = val == "true",
+                    "tap-and-drag" => prefs.touchpad_tap_and_drag = val == "true",
+                    "disable-while-typing" => prefs.touchpad_dwt = val == "true",
+                    "two-finger-scrolling-enabled" => prefs.touchpad_two_finger_scroll = val == "true",
+                    "speed" => {
+                        if let Ok(v) = val.parse::<f64>() {
+                            prefs.touchpad_speed = v.clamp(-1.0, 1.0);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if let Ok(out) = Command::new("gsettings")
+        .args(["list-recursively", "org.gnome.desktop.peripherals.mouse"])
+        .output()
+    {
+        if out.status.success() {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            for line in txt.lines() {
+                let mut parts = line.split_whitespace();
+                let _schema = parts.next();
+                let Some(key) = parts.next() else { continue };
+                let Some(val) = parts.next() else { continue };
+                match key {
+                    "natural-scroll" => prefs.mouse_natural_scroll = val == "true",
+                    "left-handed" => prefs.left_handed = val == "true",
+                    "speed" => {
+                        if let Ok(v) = val.parse::<f64>() {
+                            prefs.mouse_speed = v.clamp(-1.0, 1.0);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    prefs
+}
+
+fn apply_input_prefs(dev: &mut InputDevice, prefs: &InputPrefs) {
+    let is_touchpad = dev.config_tap_finger_count() > 0;
+    if is_touchpad {
+        let _ = dev.config_tap_set_enabled(prefs.touchpad_tap_to_click);
+        let _ = dev.config_tap_set_drag_enabled(prefs.touchpad_tap_and_drag);
+        let _ = dev.config_dwt_set_enabled(prefs.touchpad_dwt);
+        let _ = dev.config_scroll_set_natural_scroll_enabled(prefs.touchpad_natural_scroll);
+        let _ = dev.config_scroll_set_method(if prefs.touchpad_two_finger_scroll {
+            ScrollMethod::TwoFinger
+        } else {
+            ScrollMethod::Edge
+        });
+        let _ = dev.config_accel_set_speed(prefs.touchpad_speed);
+        let _ = dev.config_left_handed_set(prefs.left_handed);
+    } else {
+        let _ = dev.config_scroll_set_natural_scroll_enabled(prefs.mouse_natural_scroll);
+        let _ = dev.config_accel_set_speed(prefs.mouse_speed);
+        let _ = dev.config_left_handed_set(prefs.left_handed);
+    }
+}
 
 pub fn pick_free_x_display() -> u32 {
     for n in 10..64 {
@@ -246,17 +352,38 @@ pub fn run_drm(host_unity: bool) -> anyhow::Result<()> {
     let mut libinput_handle = libinput_ctx.clone();
     let libinput_backend = LibinputInputBackend::new(libinput_ctx);
 
+    let shared_prefs = Arc::new(Mutex::new(read_input_prefs()));
+    let prefs_running = Arc::new(AtomicBool::new(true));
+    {
+        let sp = Arc::clone(&shared_prefs);
+        let pr = Arc::clone(&prefs_running);
+        std::thread::spawn(move || {
+            while pr.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1200));
+                if !pr.load(Ordering::SeqCst) {
+                    break;
+                }
+                let next = read_input_prefs();
+                if let Ok(mut g) = sp.lock() {
+                    *g = next;
+                }
+            }
+        });
+    }
+
     let input_devices: Rc<RefCell<Vec<InputDevice>>> = Rc::new(RefCell::new(Vec::new()));
     let devs_for_input = Rc::clone(&input_devices);
+    let prefs_for_input = Arc::clone(&shared_prefs);
     loop_handle
         .insert_source(libinput_backend, move |ev, _, st| {
             match &ev {
                 InputEvent::DeviceAdded { device } => {
                     let mut dev = device.clone();
-                    // Enable touchpad tap-to-click, tap-and-drag, and palm rejection (DWT)
-                    let _ = dev.config_tap_set_enabled(true);
-                    let _ = dev.config_tap_set_drag_enabled(true);
-                    let _ = dev.config_dwt_set_enabled(true);
+                    if let Ok(prefs) = prefs_for_input.lock() {
+                        apply_input_prefs(&mut dev, &prefs);
+                    } else {
+                        apply_input_prefs(&mut dev, &InputPrefs::default());
+                    }
                     let mut leds = Led::empty();
                     if st.led_caps {
                         leds |= Led::CAPSLOCK;
@@ -305,6 +432,7 @@ pub fn run_drm(host_unity: bool) -> anyhow::Result<()> {
         })
         .map_err(|e| anyhow::anyhow!("drm notifier error: {e}"))?;
 
+    let mut last_applied_prefs = shared_prefs.lock().map(|g| g.clone()).unwrap_or_default();
     let mut pending_vblank = false;
     let mut last_flip = Instant::now();
     let mut xwayland_child: Option<Child> = None;
@@ -380,6 +508,17 @@ pub fn run_drm(host_unity: bool) -> anyhow::Result<()> {
         let _ = event_loop.dispatch(Some(Duration::from_millis(6)), &mut state);
         state.tick_periodic();
 
+        // Live-apply Mouse & Touchpad Settings (reverse/natural scroll, tap, speed, left-handed)
+        if let Ok(prefs) = shared_prefs.try_lock() {
+            if *prefs != last_applied_prefs {
+                last_applied_prefs = prefs.clone();
+                for dev in input_devices.borrow_mut().iter_mut() {
+                    apply_input_prefs(dev, &last_applied_prefs);
+                }
+                tracing::info!("Applied live Mouse/Touchpad prefs: {:?}", last_applied_prefs);
+            }
+        }
+
         // Sync Caps Lock / Num Lock hardware keyboard LEDs immediately
         if state.leds_dirty {
             state.leds_dirty = false;
@@ -450,6 +589,7 @@ pub fn run_drm(host_unity: bool) -> anyhow::Result<()> {
         let _ = drm.as_fd();
     }
 
+    prefs_running.store(false, Ordering::SeqCst);
     if let Some(mut ch) = unity_session_child {
         let _ = ch.kill();
     }

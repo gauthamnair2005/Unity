@@ -311,9 +311,10 @@
                             <property name="visible">True</property>
                             <property name="can_focus">False</property>
                             <property name="margin_right">220</property>
+                            <property name="n_rows">2</property>
                             <property name="n_columns">3</property>
                             <property name="column_spacing">40</property>
-                            <property name="row_spacing">5</property>
+                            <property name="row_spacing">10</property>
                             <child>
                               <object class="GtkLabel" id="pointer_speed_label">
                                 <property name="visible">True</property>
@@ -391,6 +392,25 @@
                                 <property name="left_attach">1</property>
                                 <property name="right_attach">3</property>
                                 <property name="x_padding">2</property>
+                              </packing>
+                            </child>
+                            <child>
+                              <object class="GtkCheckButton" id="mouse_natural_scroll_toggle">
+                                <property name="label" translatable="yes">_Reverse scrolling (Natural scroll)</property>
+                                <property name="use_action_appearance">False</property>
+                                <property name="visible">True</property>
+                                <property name="can_focus">True</property>
+                                <property name="receives_default">False</property>
+                                <property name="tooltip_text" translatable="yes">Reverse mouse wheel scroll direction (scrolling moves the content directly)</property>
+                                <property name="use_underline">True</property>
+                                <property name="xalign">0</property>
+                                <property name="draw_indicator">True</property>
+                              </object>
+                              <packing>
+                                <property name="left_attach">0</property>
+                                <property name="right_attach">3</property>
+                                <property name="top_attach">1</property>
+                                <property name="bottom_attach">2</property>
                               </packing>
                             </child>
                           </object>
@@ -632,7 +652,7 @@
                                 </child>
                                 <child>
                                   <object class="GtkCheckButton" id="natural_scroll_toggle">
-                                    <property name="label" translatable="yes" comments="Translators: This switch reverses the scrolling direction for touchpads. The term used comes from OS X so use the same translation if possible. ">_Natural scrolling</property>
+                                    <property name="label" translatable="yes" comments="Translators: This switch reverses the scrolling direction for touchpads. The term used comes from OS X so use the same translation if possible. ">_Reverse scrolling (Natural scroll)</property>
                                     <property name="use_action_appearance">False</property>
                                     <property name="visible">True</property>
                                     <property name="can_focus">True</property>
