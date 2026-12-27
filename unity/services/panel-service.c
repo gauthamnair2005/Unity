@@ -2384,11 +2384,19 @@ panel_service_show_entry_common (PanelService *self,
   if (entry != NULL && entry->name_hint != NULL &&
       g_str_has_prefix (entry->name_hint, "unity78-popup-"))
     {
+      const gchar *panel_id = get_panel_for_parent_at (self, xid, x, y);
+      gchar *entry_id = get_indicator_entry_id_by_entry (entry);
       if (GTK_IS_MENU (last_menu))
         gtk_menu_popdown (GTK_MENU (last_menu));
       indicator_object_entry_activate (object, entry, CurrentTime);
+      /* Pulse active true -> false so PanelIndicatorEntryView clears draw_active_
+         immediately and accepts every subsequent toggle click cleanly. */
       g_signal_emit (self, _service_signals[ENTRY_ACTIVATED], 0,
-                     priv->last_panel ? priv->last_panel : "", "", 0, 0, 0, 0);
+                     panel_id ? panel_id : "", entry_id ? entry_id : "",
+                     x, y, 0, 0);
+      g_signal_emit (self, _service_signals[ENTRY_ACTIVATED], 0,
+                     panel_id ? panel_id : "", "", 0, 0, 0, 0);
+      g_free (entry_id);
       return;
     }
 

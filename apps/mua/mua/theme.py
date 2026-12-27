@@ -61,16 +61,29 @@ def _rounded_rect(cr, x, y, w, h, r):
 
 def paint_mua_glass(cr, width, height, chameleon, radius=0.0, draw_border=True):
     """
-    Exact 1:1 Cairo reproduction of Unity 7's `OverlayRenderer.cpp` Dash glass:
-      1. Uniform `BGHash::MatchColor` Chameleon color darkened by `bg_darken_layer_` (0.90x)
-      2. Authentic `dash_sheen.png` (707x737) drawn 1:1 unscaled from top-left with
-         `OPERATOR_ATOP` + `2.0 * (dr, dg, db)` — mathematically identical to Unity's
-         `glBlendFunc(GL_DST_COLOR, GL_ONE)` + `glColorMask(T, T, T, F)`:
-           out_rgb = dst_rgb * (1 + sheen_alpha), out_a = dst_a (exact!)
-      3. Optional subtle velvet grain
-      4. Crisp 1px bright inner hairline + outer dark rim when windowed; seamless flush
-         edge when maximized so it merges invisibly with Unity's Chameleon Glass Top Panel.
+    GPU-first Chameleon Dash glass painter:
+      - In default Unity 7.8 Live Wallpaper mode, Compiz's hardware GPU shader
+        (`paintMuaBackdropBlur`) renders 100% of the Gaussian blur, BGHash Chameleon
+        OVERLAY blend, 1:1 dash_sheen.png specular beam, SDF rounded corners, and 1px
+        inner/outer borders directly on the iGPU/GPU/dGPU — so Cairo simply clears to
+        pure transparent (0% CPU!) and GTK only paints crisp white foreground UI.
+      - When custom presets/opacity/software-fallback are explicitly requested, falls
+        back cleanly to software Cairo tinting over the GPU blur.
     """
+    use_gpu_only = (
+        os.environ.get("MUA_SOFTWARE_GLASS") != "1"
+        and chameleon.preset == "Live Wallpaper (Auto)"
+        and abs(chameleon.opacity - 0.72) < 0.015
+        and chameleon.show_sheen
+        and not chameleon.show_noise
+    )
+    if use_gpu_only:
+        cr.save()
+        cr.set_operator(cairo.OPERATOR_CLEAR)
+        cr.paint()
+        cr.restore()
+        return
+
     _load_textures()
     r, g, b = chameleon.rgb
     alpha = chameleon.opacity

@@ -284,47 +284,101 @@ def _read_battery():
 
 
 def _read_network_summary():
-    rc, out = _run(["nmcli", "-t", "-f", "TYPE,STATE,CONNECTION", "device"], timeout=1.5)
-    wifi_on = True
-    rc_r, out_r = _run(["nmcli", "radio", "wifi"], timeout=1.2)
-    if rc_r == 0:
-        wifi_on = out_r.lower().startswith("enabled")
-    kind = "none"
-    ssid = "Disconnected"
-    if rc == 0:
-        for line in out.splitlines():
-            parts = line.split(":")
-            if len(parts) >= 3 and parts[1] == "connected":
-                if parts[0] == "ethernet":
-                    return wifi_on, "ethernet", parts[2] or "Wired"
-                if parts[0] == "wifi":
-                    kind = "wifi"
-                    ssid = parts[2] or "Wi-Fi"
-    if not wifi_on and kind == "none":
-        return False, "off", "Off"
-    return wifi_on, kind, ssid
+    """Zero-fork in-process D-Bus NetworkManager query (0 subprocess spawns!)."""
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        props = bus.call_sync(
+            "org.freedesktop.NetworkManager",
+            "/org/freedesktop/NetworkManager",
+            "org.freedesktop.DBus.Properties",
+            "GetAll",
+            GLib.Variant("(s)", ("org.freedesktop.NetworkManager",)),
+            None,
+            Gio.DBusCallFlags.NONE,
+            800,
+            None,
+        ).unpack()[0]
+        wifi_on = bool(props.get("WirelessEnabled", True))
+        ptype = str(props.get("PrimaryConnectionType") or "")
+        pconn = str(props.get("PrimaryConnection") or "")
+        if ptype and pconn and pconn != "/":
+            try:
+                cname = bus.call_sync(
+                    "org.freedesktop.NetworkManager",
+                    pconn,
+                    "org.freedesktop.DBus.Properties",
+                    "Get",
+                    GLib.Variant("(ss)", ("org.freedesktop.NetworkManager.Connection.Active", "Id")),
+                    None,
+                    Gio.DBusCallFlags.NONE,
+                    600,
+                    None,
+                ).unpack()[0]
+            except Exception:
+                cname = ""
+            if "ethernet" in ptype:
+                return wifi_on, "ethernet", cname or "Wired"
+            if "wireless" in ptype or "wifi" in ptype:
+                return wifi_on, "wifi", cname or "Wi-Fi"
+        if not wifi_on:
+            return False, "off", "Off"
+        return True, "none", "Disconnected"
+    except Exception:
+        return True, "none", "Disconnected"
 
 
 def _read_bt_summary():
-    rc, out = _run(["bluetoothctl", "show"], timeout=1.5)
-    if rc != 0:
-        return False, "Unavailable"
-    powered = "Powered: yes" in out
-    if not powered:
+    """Zero-fork in-process D-Bus BlueZ query (0 subprocess spawns!)."""
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        objs = bus.call_sync(
+            "org.bluez",
+            "/",
+            "org.freedesktop.DBus.ObjectManager",
+            "GetManagedObjects",
+            None,
+            None,
+            Gio.DBusCallFlags.NONE,
+            800,
+            None,
+        ).unpack()[0]
+        powered = None
+        connected_name = None
+        for _path, ifaces in objs.items():
+            if "org.bluez.Adapter1" in ifaces:
+                powered = bool(ifaces["org.bluez.Adapter1"].get("Powered", False))
+            if "org.bluez.Device1" in ifaces:
+                dev = ifaces["org.bluez.Device1"]
+                if dev.get("Connected", False) and not connected_name:
+                    connected_name = str(dev.get("Alias") or dev.get("Name") or "Connected")
+        if powered is None:
+            return False, "Unavailable"
+        if not powered:
+            return False, "Off"
+        return True, (connected_name or "On")
+    except Exception:
         return False, "Off"
-    rc_d, out_d = _run(["bluetoothctl", "devices", "Connected"], timeout=1.5)
-    if rc_d == 0 and out_d:
-        first = out_d.splitlines()[0]
-        parts = first.split(" ", 2)
-        if len(parts) == 3:
-            return True, parts[2]
-    return True, "On"
 
 
 def _read_power_profile():
-    rc, out = _run(["powerprofilesctl", "get"], timeout=1.2)
-    if rc == 0 and out:
-        return out.strip()
+    """Zero-fork in-process D-Bus power-profiles-daemon query."""
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        val = bus.call_sync(
+            "org.freedesktop.UPower.PowerProfiles",
+            "/org/freedesktop/UPower/PowerProfiles",
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            GLib.Variant("(ss)", ("org.freedesktop.UPower.PowerProfiles", "ActiveProfile")),
+            None,
+            Gio.DBusCallFlags.NONE,
+            600,
+            None,
+        ).unpack()[0]
+        if val:
+            return str(val)
+    except Exception:
+        pass
     return "balanced"
 
 
@@ -469,7 +523,7 @@ def _write_notif_dot_svg(unread_count, dnd):
 
 
 class BaseGlassPopup(Gtk.Window):
-    """Frameless MUA Dash-Glass popup window with live Compiz GPU Gaussian blur."""
+    """Frameless MUA Dash-Glass popup window rendered 100% on GPU via Compiz blur+Chameleon shader."""
 
     def __init__(self, chameleon, title, width=372, radius=12.0):
         super().__init__(type=Gtk.WindowType.TOPLEVEL, title=title)
@@ -477,6 +531,7 @@ class BaseGlassPopup(Gtk.Window):
         self._width = width
         self._radius = radius
         self._last_shown_ts = 0.0
+        self._last_hidden_ts = 0.0
         self._pinned = False
 
         self.set_decorated(False)
@@ -501,6 +556,15 @@ class BaseGlassPopup(Gtk.Window):
         self.connect("focus-out-event", self._on_focus_out)
         self.chameleon.connect("changed", lambda *_: self.queue_draw())
 
+    def dismiss(self):
+        if self.get_visible():
+            self._last_hidden_ts = time.monotonic()
+            self._pinned = False
+            self.hide()
+
+    def recently_dismissed(self, window_sec=0.38):
+        return (time.monotonic() - self._last_hidden_ts) < window_sec
+
     def _on_draw(self, widget, cr):
         alloc = widget.get_allocation()
         paint_mua_glass(cr, alloc.width, alloc.height, self.chameleon, radius=self._radius, draw_border=True)
@@ -508,21 +572,21 @@ class BaseGlassPopup(Gtk.Window):
 
     def _on_key(self, _w, ev):
         if ev.keyval == Gdk.KEY_Escape:
-            self.hide()
+            self.dismiss()
             return True
         return False
 
     def _on_focus_out(self, _w, _ev):
         if self._pinned:
             return False
-        if time.monotonic() - self._last_shown_ts < 0.35:
+        if time.monotonic() - self._last_shown_ts < 0.30:
             return False
-        GLib.timeout_add(90, self._check_hide)
+        GLib.timeout_add(70, self._check_hide)
         return False
 
     def _check_hide(self):
         if self.get_visible() and not self.is_active() and not self._pinned:
-            self.hide()
+            self.dismiss()
         return False
 
     def position_top_right(self, margin_right=10, margin_top=28):
@@ -667,6 +731,18 @@ class ControlCenterPopup(BaseGlassPopup):
     def _build_main_page(self):
         vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         vb.set_border_width(14)
+
+        # Header with explicit close button
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        hdr_lbl = Gtk.Label(xalign=0)
+        hdr_lbl.set_markup("<b>Control Center</b>")
+        hdr.pack_start(hdr_lbl, True, True, 0)
+        close_b = Gtk.Button(label="×")
+        close_b.get_style_context().add_class("cc-icon-btn")
+        close_b.set_tooltip_text("Close (Esc)")
+        close_b.connect("clicked", lambda *_: self.dismiss())
+        hdr.pack_end(close_b, False, False, 0)
+        vb.pack_start(hdr, False, False, 0)
 
         # Quick Toggles Grid (2 columns x 3 rows — crisp spacious Dash pills)
         grid = Gtk.Grid()
@@ -1297,6 +1373,12 @@ class NotificationCalendarPopup(BaseGlassPopup):
         btn_clear.get_style_context().add_class("cc-icon-btn")
         btn_clear.connect("clicked", lambda *_: (self.shell.clear_notifications(), self.refresh_ui()))
         n_hdr.pack_start(btn_clear, False, False, 0)
+
+        n_close = Gtk.Button(label="×")
+        n_close.get_style_context().add_class("cc-icon-btn")
+        n_close.set_tooltip_text("Close (Esc)")
+        n_close.connect("clicked", lambda *_: self.dismiss())
+        n_hdr.pack_end(n_close, False, False, 0)
         vb.pack_start(n_hdr, False, False, 0)
 
         sw = Gtk.ScrolledWindow()
@@ -1349,13 +1431,27 @@ class NotificationCalendarPopup(BaseGlassPopup):
 
         vb.pack_start(cal_card, False, False, 0)
 
-        GLib.timeout_add_seconds(1, self._tick_clock)
+        self._clock_timer_id = 0
+        self.connect("show", self._start_clock_timer)
+        self.connect("hide", self._stop_clock_timer)
+
+    def _start_clock_timer(self, _w=None):
+        self._tick_clock()
+        if not self._clock_timer_id:
+            self._clock_timer_id = GLib.timeout_add_seconds(1, self._tick_clock)
+
+    def _stop_clock_timer(self, _w=None):
+        if self._clock_timer_id:
+            GLib.source_remove(self._clock_timer_id)
+            self._clock_timer_id = 0
 
     def _tick_clock(self):
-        if self.get_visible():
-            now = datetime.datetime.now()
-            self.clock_big.set_text(now.strftime("%-I:%M:%S %p"))
-            self.date_sub.set_text(now.strftime("%A, %B %-d, %Y"))
+        if not self.get_visible():
+            self._clock_timer_id = 0
+            return False
+        now = datetime.datetime.now()
+        self.clock_big.set_text(now.strftime("%-I:%M:%S %p"))
+        self.date_sub.set_text(now.strftime("%A, %B %-d, %Y"))
         return True
 
     def _jump_today(self, _b=None):
@@ -1479,6 +1575,7 @@ class UnityPanelShell:
         self._unread = 0
         self._bus = None
         self._refresh_inflight = False
+        self._last_pill_key = None
         self.cached_state = {
             "brightness": _read_sys_brightness(),
             "volume": (50, False),
@@ -1494,8 +1591,9 @@ class UnityPanelShell:
 
         self._setup_dbus()
         self._start_notification_monitor()
-        self.refresh_async()
-        GLib.timeout_add_seconds(5, self._periodic_refresh)
+        self.refresh_async(force_emit=True)
+        # Lightweight 15s background sync (pure D-Bus + /sys, 0 idle subprocesses when unchanged)
+        GLib.timeout_add_seconds(15, self._periodic_refresh)
 
     def _setup_dbus(self):
         node_info = Gio.DBusNodeInfo.new_for_xml(INTROSPECTION_XML)
@@ -1537,9 +1635,12 @@ class UnityPanelShell:
 
     def toggle_control_center(self):
         if self.notif_popup.get_visible():
-            self.notif_popup.hide()
+            self.notif_popup.dismiss()
         if self.cc_popup.get_visible():
-            self.cc_popup.hide()
+            self.cc_popup.dismiss()
+        elif self.cc_popup.recently_dismissed(0.38):
+            # Panel click just triggered focus-out dismiss — keep closed cleanly!
+            return False
         else:
             self.cc_popup.refresh_ui()
             self.cc_popup.show_anchored()
@@ -1547,19 +1648,21 @@ class UnityPanelShell:
 
     def toggle_notification_center(self):
         if self.cc_popup.get_visible():
-            self.cc_popup.hide()
+            self.cc_popup.dismiss()
         if self.notif_popup.get_visible():
-            self.notif_popup.hide()
+            self.notif_popup.dismiss()
+        elif self.notif_popup.recently_dismissed(0.38):
+            return False
         else:
             self._unread = 0
             self.notif_popup.refresh_ui()
             self.notif_popup.show_anchored()
-            self.refresh_panel_state()
+            self.refresh_async(force_emit=True)
         return False
 
     def hide_all(self):
-        self.cc_popup.hide()
-        self.notif_popup.hide()
+        self.cc_popup.dismiss()
+        self.notif_popup.dismiss()
         return False
 
     def set_dnd(self, enabled):
@@ -1641,8 +1744,8 @@ class UnityPanelShell:
         self.refresh_async()
         return True
 
-    def refresh_async(self, on_done=None):
-        """Fan out all system probes across worker threads in parallel (never blocks UI or audio)."""
+    def refresh_async(self, on_done=None, force_emit=False):
+        """Zero-fork D-Bus + /sys parallel refresh; only regenerates SVG when state changed."""
         if self._refresh_inflight:
             return False
         self._refresh_inflight = True
@@ -1657,27 +1760,36 @@ class UnityPanelShell:
                 snap = {
                     "brightness": _read_sys_brightness(),
                     "battery": _read_battery(),
-                    "network": f_net.result(timeout=3.0),
-                    "volume": f_vol.result(timeout=3.0),
-                    "bt": f_bt.result(timeout=3.0),
-                    "power_profile": f_prof.result(timeout=3.0),
-                    "mpris": f_mpris.result(timeout=3.0),
+                    "network": f_net.result(timeout=2.5),
+                    "volume": f_vol.result(timeout=2.5),
+                    "bt": f_bt.result(timeout=2.5),
+                    "power_profile": f_prof.result(timeout=2.5),
+                    "mpris": f_mpris.result(timeout=2.5),
                 }
                 _, net_kind, _ = snap["network"]
                 vol, muted = snap["volume"]
                 has_bat, bat_pct, bat_st = snap["battery"]
-                cc_svg = _write_cc_pill_svg(net_kind, vol, muted, has_bat, bat_pct, bat_st)
-                notif_svg = _write_notif_dot_svg(self._unread, self.dnd)
-                clock_str = datetime.datetime.now().strftime("%b %-d  %-I:%M %p")
+                vol_bucket = 0 if (muted or vol == 0) else (1 if vol < 45 else 2)
+                pill_key = (net_kind, vol_bucket, muted, has_bat, bat_pct, bat_st, self._unread > 0, self.dnd)
+                changed = force_emit or (pill_key != self._last_pill_key)
+                if changed:
+                    cc_svg = _write_cc_pill_svg(net_kind, vol, muted, has_bat, bat_pct, bat_st)
+                    notif_svg = _write_notif_dot_svg(self._unread, self.dnd)
+                    clock_str = datetime.datetime.now().strftime("%b %-d  %-I:%M %p")
+                else:
+                    cc_svg = notif_svg = clock_str = ""
             except Exception:
                 snap = None
+                changed = False
+                pill_key = None
                 cc_svg = notif_svg = clock_str = ""
 
             def _apply():
                 self._refresh_inflight = False
                 if snap is not None:
                     self.cached_state = snap
-                    if self._bus is not None:
+                    if changed and self._bus is not None:
+                        self._last_pill_key = pill_key
                         try:
                             self._bus.emit_signal(
                                 None,
@@ -1698,7 +1810,7 @@ class UnityPanelShell:
         return False
 
     def refresh_panel_state(self):
-        return self.refresh_async()
+        return self.refresh_async(force_emit=True)
 
 
 def main():

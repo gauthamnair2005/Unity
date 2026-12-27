@@ -5095,7 +5095,10 @@ struct MuaBackdropBlurState
   GLint comp_pos_loc = -1;
   GLint comp_uv_loc = -1;
   GLint comp_tex_loc = -1;
+  GLint comp_sheen_loc = -1;
   GLint comp_size_loc = -1;
+  GLint comp_sheen_size_loc = -1;
+  GLint comp_chameleon_loc = -1;
   GLint comp_radius_loc = -1;
   GLint comp_opacity_loc = -1;
 
@@ -5109,6 +5112,10 @@ struct MuaBackdropBlurState
   GLuint tex_b = 0;
   int blur_w = 0;
   int blur_h = 0;
+
+  GLuint tex_sheen = 0;
+  int sheen_w = 0;
+  int sheen_h = 0;
 
   GLuint compileShader(GLenum type, const char* src)
   {
@@ -5152,6 +5159,53 @@ struct MuaBackdropBlurState
     return prog;
   }
 
+  void loadSheenTexture()
+  {
+    const char* candidates[] = {
+      "/opt/unity-7.8/share/unity/icons/dash_sheen.png",
+      "/usr/share/unity/icons/dash_sheen.png",
+      nullptr
+    };
+    cairo_surface_t* surf = nullptr;
+    for (int i = 0; candidates[i]; ++i)
+    {
+      surf = cairo_image_surface_create_from_png(candidates[i]);
+      if (surf && cairo_surface_status(surf) == CAIRO_STATUS_SUCCESS)
+        break;
+      if (surf)
+      {
+        cairo_surface_destroy(surf);
+        surf = nullptr;
+      }
+    }
+    glGenTextures(1, &tex_sheen);
+    glBindTexture(GL_TEXTURE_2D, tex_sheen);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    if (surf)
+    {
+      cairo_surface_flush(surf);
+      sheen_w = cairo_image_surface_get_width(surf);
+      sheen_h = cairo_image_surface_get_height(surf);
+      const unsigned char* data = cairo_image_surface_get_data(surf);
+      if (data && sheen_w > 0 && sheen_h > 0)
+      {
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, sheen_w, sheen_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, data);
+      }
+      cairo_surface_destroy(surf);
+    }
+    else
+    {
+      unsigned char zero[4] = {0, 0, 0, 0};
+      sheen_w = 1;
+      sheen_h = 1;
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, zero);
+    }
+  }
+
   void ensureInit()
   {
     if (initialized)
@@ -5161,7 +5215,7 @@ struct MuaBackdropBlurState
     if (!GL::createShader || !GL::shaderSource || !GL::compileShader ||
         !GL::createProgram || !GL::attachShader || !GL::linkProgram ||
         !GL::useProgram || !GL::getUniformLocation || !GL::getAttribLocation ||
-        !GL::uniform1f || !GL::uniform1i || !GL::uniform2f ||
+        !GL::uniform1f || !GL::uniform1i || !GL::uniform2f || !GL::uniform4f ||
         !GL::vertexAttribPointer || !GL::enableVertexAttribArray || !GL::disableVertexAttribArray ||
         !GL::genFramebuffers || !GL::bindFramebuffer || !GL::framebufferTexture2D ||
         !GL::activeTexture)
@@ -5194,12 +5248,28 @@ struct MuaBackdropBlurState
 
     const char* comp_fs =
       "uniform sampler2D u_tex;\n"
+      "uniform sampler2D u_sheen_tex;\n"
       "uniform vec2 u_size;\n"
+      "uniform vec2 u_sheen_size;\n"
+      "uniform vec4 u_chameleon;\n"
       "uniform float u_radius;\n"
       "uniform float u_opacity;\n"
       "varying vec2 v_uv;\n"
+      "vec3 blend_overlay(vec3 base, vec3 blend) {\n"
+      "  vec3 lt = 2.0 * base * blend;\n"
+      "  vec3 gt = 1.0 - 2.0 * (1.0 - base) * (1.0 - blend);\n"
+      "  return mix(lt, gt, step(vec3(0.5), base));\n"
+      "}\n"
       "void main() {\n"
-      "  vec3 col = texture2D(u_tex, v_uv).rgb;\n"
+      "  vec3 bg = texture2D(u_tex, v_uv).rgb;\n"
+      "  vec3 ov = blend_overlay(bg, u_chameleon.rgb);\n"
+      "  vec3 col = mix(bg, mix(ov, u_chameleon.rgb, 0.56), clamp(u_chameleon.a, 0.70, 0.84));\n"
+      "  col *= 0.90;\n"
+      "  vec2 px_top = vec2(v_uv.x * u_size.x, (1.0 - v_uv.y) * u_size.y);\n"
+      "  if (u_sheen_size.x > 2.0 && px_top.x < u_sheen_size.x && px_top.y < u_sheen_size.y) {\n"
+      "    float sh = texture2D(u_sheen_tex, px_top / u_sheen_size).a;\n"
+      "    col += col * sh + vec3(sh * 0.08);\n"
+      "  }\n"
       "  float mask = 1.0;\n"
       "  if (u_radius > 0.5) {\n"
       "    vec2 half_sz = u_size * 0.5;\n"
@@ -5207,6 +5277,10 @@ struct MuaBackdropBlurState
       "    vec2 q = abs(p) - (half_sz - vec2(u_radius));\n"
       "    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - u_radius;\n"
       "    mask = clamp(0.5 - d, 0.0, 1.0);\n"
+      "    float inner_ring = smoothstep(-2.2, -1.2, d) * (1.0 - smoothstep(-1.0, -0.2, d));\n"
+      "    float outer_ring = smoothstep(-0.9, -0.1, d);\n"
+      "    col = mix(col, vec3(1.0), inner_ring * 0.22);\n"
+      "    col = mix(col, vec3(0.0), outer_ring * 0.65);\n"
       "  }\n"
       "  gl_FragColor = vec4(col, mask * u_opacity);\n"
       "}\n";
@@ -5227,7 +5301,10 @@ struct MuaBackdropBlurState
     comp_pos_loc = (*GL::getAttribLocation)(comp_prog, "a_pos");
     comp_uv_loc = (*GL::getAttribLocation)(comp_prog, "a_uv");
     comp_tex_loc = (*GL::getUniformLocation)(comp_prog, "u_tex");
+    comp_sheen_loc = (*GL::getUniformLocation)(comp_prog, "u_sheen_tex");
     comp_size_loc = (*GL::getUniformLocation)(comp_prog, "u_size");
+    comp_sheen_size_loc = (*GL::getUniformLocation)(comp_prog, "u_sheen_size");
+    comp_chameleon_loc = (*GL::getUniformLocation)(comp_prog, "u_chameleon");
     comp_radius_loc = (*GL::getUniformLocation)(comp_prog, "u_radius");
     comp_opacity_loc = (*GL::getUniformLocation)(comp_prog, "u_opacity");
 
@@ -5236,6 +5313,7 @@ struct MuaBackdropBlurState
     glGenTextures(1, &tex_b);
     (*GL::genFramebuffers)(1, &fbo_a);
     (*GL::genFramebuffers)(1, &fbo_b);
+    loadSheenTexture();
     available = true;
   }
 
@@ -5374,7 +5452,6 @@ void UnityScreen::paintMuaBackdropBlur(UnityWindow* uw, CompRegion const& region
   bool geo_changed = (cx0 != uw->mua_blur_x_ || cy0 != uw->mua_blur_y_ ||
                       cw != uw->mua_blur_w_ || ch != uw->mua_blur_h_);
   bool needs_capture = (uw->mua_blur_dirty_ || geo_changed || uw->mua_blur_tex_ == 0);
-  // Only capture framebuffer when Compiz repainted the ENTIRE window rect cleanly behind us!
   bool full_bg_clean = region.contains(full_rect);
 
   if (needs_capture && !full_bg_clean)
@@ -5388,7 +5465,8 @@ void UnityScreen::paintMuaBackdropBlur(UnityWindow* uw, CompRegion const& region
   GLint prev_draw_fbo = 0;
   GLint prev_read_fbo = 0;
   GLint prev_active_tex = GL_TEXTURE0;
-  GLint prev_tex2d = 0;
+  GLint prev_tex2d_0 = 0;
+  GLint prev_tex2d_1 = 0;
   GLint prev_vbo = 0;
   GLint prev_src_rgb = GL_ONE, prev_dst_rgb = GL_ZERO;
   GLint prev_src_a = GL_ONE, prev_dst_a = GL_ZERO;
@@ -5407,8 +5485,10 @@ void UnityScreen::paintMuaBackdropBlur(UnityWindow* uw, CompRegion const& region
   prev_read_fbo = prev_draw_fbo;
 #endif
   glGetIntegerv(GL_ACTIVE_TEXTURE, &prev_active_tex);
+  (*GL::activeTexture)(GL_TEXTURE1);
+  glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex2d_1);
   (*GL::activeTexture)(GL_TEXTURE0);
-  glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex2d);
+  glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex2d_0);
   glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prev_vbo);
   glGetIntegerv(GL_BLEND_SRC_RGB, &prev_src_rgb);
   glGetIntegerv(GL_BLEND_DST_RGB, &prev_dst_rgb);
@@ -5515,7 +5595,7 @@ void UnityScreen::paintMuaBackdropBlur(UnityWindow* uw, CompRegion const& region
     glViewport(vp[0], vp[1], vp[2], vp[3]);
   }
 
-  // Composite cached blur strictly clipped to Compiz's damage `region`
+  // Composite full Dash Chameleon Glass + Sheen + Rounded Border on GPU, clipped to `region`!
   glEnable(GL_BLEND);
   glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
   glEnable(GL_SCISSOR_TEST);
@@ -5526,10 +5606,18 @@ void UnityScreen::paintMuaBackdropBlur(UnityWindow* uw, CompRegion const& region
   float ny1 = 2.0f * static_cast<float>(vp[3] - cy0) / static_cast<float>(vp[3]) - 1.0f;
   const GLfloat quad_pos[8] = {nx0, ny0,  nx1, ny0,  nx0, ny1,  nx1, ny1};
 
+  nux::Color const& avg = WindowManager::Default().average_color();
+
   (*GL::useProgram)(st.comp_prog);
+  (*GL::activeTexture)(GL_TEXTURE1);
+  glBindTexture(GL_TEXTURE_2D, st.tex_sheen);
+  (*GL::activeTexture)(GL_TEXTURE0);
   glBindTexture(GL_TEXTURE_2D, uw->mua_blur_tex_);
   (*GL::uniform1i)(st.comp_tex_loc, 0);
+  (*GL::uniform1i)(st.comp_sheen_loc, 1);
   (*GL::uniform2f)(st.comp_size_loc, static_cast<float>(cw), static_cast<float>(ch));
+  (*GL::uniform2f)(st.comp_sheen_size_loc, static_cast<float>(st.sheen_w), static_cast<float>(st.sheen_h));
+  (*GL::uniform4f)(st.comp_chameleon_loc, avg.red, avg.green, avg.blue, avg.alpha > 0.05f ? avg.alpha : 0.72f);
   (*GL::uniform1f)(st.comp_radius_loc, radius);
   (*GL::uniform1f)(st.comp_opacity_loc, opacity);
   (*GL::enableVertexAttribArray)(st.comp_pos_loc);
@@ -5566,7 +5654,10 @@ void UnityScreen::paintMuaBackdropBlur(UnityWindow* uw, CompRegion const& region
   (*GL::useProgram)(prev_prog);
   if (GL::bindBuffer)
     (*GL::bindBuffer)(GL_ARRAY_BUFFER, prev_vbo);
-  glBindTexture(GL_TEXTURE_2D, prev_tex2d);
+  (*GL::activeTexture)(GL_TEXTURE1);
+  glBindTexture(GL_TEXTURE_2D, prev_tex2d_1);
+  (*GL::activeTexture)(GL_TEXTURE0);
+  glBindTexture(GL_TEXTURE_2D, prev_tex2d_0);
   (*GL::activeTexture)(prev_active_tex);
   glScissor(prev_scissor_box[0], prev_scissor_box[1], prev_scissor_box[2], prev_scissor_box[3]);
   if (!prev_scissor) glDisable(GL_SCISSOR_TEST);
