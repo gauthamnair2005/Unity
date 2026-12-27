@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=MUA Demo
+GenericName=Modern Unity App Showcase
+Comment=Explore the Chameleon translucent glass Modern Unity App (MUA) stack
+Exec=/opt/unity-7.8/bin/mua-demo
+Icon=unity-tweak-theme
+Type=Application
+Categories=Utility;Development;GTK;
+StartupNotify=true
+StartupWMClass=mua-demo
+Keywords=mua;unity;glass;chameleon;demo;modern;

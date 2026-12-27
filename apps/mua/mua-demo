@@ -1,0 +1,387 @@
+#!/usr/bin/env python3
+"""
+MUA Showcase — Modern Unity App (MUA) Demo Application
+Demonstrates the Chameleon-tinted translucent Unity Dash / Shutdown-prompt
+application stack: live wallpaper tinting, frosted glass translucency,
+Dash search & glass tiles, Shutdown-prompt circular actions & modal dialog,
+bottom Lens navigation bar, and full Unity Global Menu + HUD integration.
+"""
+
+import os
+import signal
+import subprocess
+import sys
+
+# Allow running both from source tree and installed /opt/unity-7.8/lib/mua
+for p in ("/opt/unity-7.8/lib/mua", os.path.dirname(os.path.abspath(__file__))):
+    if os.path.isdir(p) and p not in sys.path:
+        sys.path.insert(0, p)
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gdk, GLib, Gtk
+
+from mua import (
+    CHAMELEON_PRESETS,
+    MuaActionCircle,
+    MuaApplication,
+    MuaDialog,
+    MuaGlassCard,
+    MuaLensBar,
+    MuaSearchBar,
+    MuaSectionHeader,
+    MuaSliderRow,
+    MuaSwitchRow,
+    MuaTile,
+    MuaTileGrid,
+    MuaWindow,
+    __version__,
+)
+
+ICON_DIR = "/opt/unity-7.8/share/unity/icons"
+LENS_HOME = "/usr/share/unity/icons/lens-nav-home.svg"
+LENS_APPS = "/usr/share/unity/icons/lens-nav-app.svg"
+
+
+def launch_app(cmd, win, label):
+    try:
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        win.show_toast(f"Launched {label}")
+    except Exception as e:
+        win.show_toast(f"Could not launch {label}: {e}")
+
+
+class MuaDemoApp(MuaApplication):
+    def __init__(self):
+        super().__init__("org.unity78.MuaDemo")
+
+    def do_activate(self):
+        win = MuaWindow(self, title="Modern Unity App (MUA) Demo", width=880, height=580, frameless=True, radius=10.0)
+        win.set_icon_name("preferences-desktop")
+        self.win = win
+
+        # Chameleon live badge in header right
+        self.color_chip = Gtk.Label()
+        self.color_chip.get_style_context().add_class("mua-dim")
+        win.header_right.pack_end(self.color_chip, False, False, 0)
+        self.chameleon.connect("changed", lambda *_: self._update_chip())
+        self._update_chip()
+
+        # Stack of 4 Dash-lens views
+        self.stack = Gtk.Stack()
+        self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.stack.set_transition_duration(180)
+        win.content_area.pack_start(self.stack, True, True, 0)
+
+        self.stack.add_named(self._build_overview_page(), "overview")
+        self.stack.add_named(self._build_actions_page(), "actions")
+        self.stack.add_named(self._build_chameleon_page(), "chameleon")
+        self.stack.add_named(self._build_sdk_page(), "sdk")
+
+        # Authentic Unity Dash bottom lens bar (pure white SVGs)
+        self.lens_bar = MuaLensBar(
+            [
+                ("overview", "Overview", LENS_HOME),
+                ("actions", "Quick Actions", os.path.join(ICON_DIR, "provider-chat.svg")),
+                ("chameleon", "Chameleon Glass", os.path.join(ICON_DIR, "provider-photos.svg")),
+                ("sdk", "MUA SDK", LENS_APPS),
+            ],
+            on_select=lambda lid: self.stack.set_visible_child_name(lid),
+        )
+        win.set_lens_bar(self.lens_bar)
+
+        # Full Unity Global Menu + HUD integration
+        win.add_menu("_App", [
+            ("_Open Shutdown-Style Glass Dialog…", self.open_sample_dialog),
+            ("_Refresh Live Wallpaper Color", lambda: (self.chameleon.set_preset("Live Wallpaper (Auto)"), win.show_toast("Synced Chameleon color from wallpaper"))),
+            None,
+            ("_Quit", win.close),
+        ])
+        win.add_menu("_View", [
+            ("_Overview", lambda: self.lens_bar.select("overview")),
+            ("_Quick Actions", lambda: self.lens_bar.select("actions")),
+            ("_Chameleon Glass Lab", lambda: self.lens_bar.select("chameleon")),
+            ("_MUA Developer SDK", lambda: self.lens_bar.select("sdk")),
+        ])
+        win.add_menu("_Glass", [
+            ("More _Translucent (72%)", lambda: setattr(self.chameleon, "opacity", 0.72)),
+            ("_Balanced Dash Glass (84%)", lambda: setattr(self.chameleon, "opacity", 0.84)),
+            ("More _Opaque (94%)", lambda: setattr(self.chameleon, "opacity", 0.94)),
+            None,
+            ("Preset: _Live Wallpaper", lambda: self.chameleon.set_preset("Live Wallpaper (Auto)")),
+            ("Preset: Unity _Aubergine", lambda: self.chameleon.set_preset("Unity Aubergine")),
+            ("Preset: _Midnight Slate", lambda: self.chameleon.set_preset("Midnight Slate")),
+        ])
+        win.add_menu("_Help", [
+            ("_About MUA…", self.open_about_dialog),
+        ])
+
+        win.show_all()
+        self.lens_bar.select("overview")
+        win.present()
+
+    def _update_chip(self):
+        pct = int(round(self.chameleon.opacity * 100))
+        self.color_chip.set_markup(
+            f"<small>Chameleon {self.chameleon.hex_color} • {pct}% glass</small>"
+        )
+
+    def _scrolled(self, child):
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sw.add(child)
+        return sw
+
+    def _build_overview_page(self):
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        vb.set_border_width(18)
+
+        # Top Dash-style search bar
+        grid = MuaTileGrid(max_cols=5)
+        search = MuaSearchBar(
+            placeholder="Filter MUA components, apps, or live actions…",
+            on_changed=grid.filter_text,
+        )
+        vb.pack_start(search, False, False, 0)
+
+        # Hero glass banner
+        hero = MuaGlassCard(spacing=6)
+        h_top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        t = Gtk.Label(label="Welcome to MUA — Modern Unity App", xalign=0)
+        t.get_style_context().add_class("mua-title")
+        s = Gtk.Label(
+            label="Chameleon wallpaper-tinted translucent glass with Dash search, Shutdown-style circular actions, and native HUD/Global Menu.",
+            xalign=0,
+        )
+        s.set_line_wrap(True)
+        s.get_style_context().add_class("mua-subtitle")
+        title_box.pack_start(t, False, False, 0)
+        title_box.pack_start(s, False, False, 0)
+        h_top.pack_start(title_box, True, True, 0)
+
+        btn_dlg = Gtk.Button(label="Preview Glass Dialog")
+        btn_dlg.get_style_context().add_class("mua-btn")
+        btn_dlg.get_style_context().add_class("mua-btn-accent")
+        btn_dlg.set_valign(Gtk.Align.CENTER)
+        btn_dlg.connect("clicked", lambda *_: self.open_sample_dialog())
+        h_top.pack_end(btn_dlg, False, False, 0)
+        hero.pack_start(h_top, False, False, 0)
+        vb.pack_start(hero, False, False, 0)
+
+        # Glass Tile Grid (Dash-style)
+        vb.pack_start(
+            MuaSectionHeader("Interactive MUA Glass Tiles", icon=LENS_APPS, right_text="Click any tile"),
+            False, False, 0,
+        )
+
+        tiles_data = [
+            ("Files", "Browse & Cloud Drives", os.path.join(ICON_DIR, "provider-books.svg"),
+             lambda: launch_app(["/opt/unity-7.8/bin/unity-files"], self.win, "Files"), "files manager cloud"),
+            ("Terminal", "Aubergine VTE Shell", os.path.join(ICON_DIR, "provider-hackernews.svg"),
+             lambda: launch_app(["/opt/unity-7.8/bin/unity-terminal"], self.win, "Terminal"), "terminal bash shell"),
+            ("Media Player", "Video & Audio Streams", os.path.join(ICON_DIR, "provider-video.svg"),
+             lambda: launch_app(["/opt/unity-7.8/bin/unity-media-player"], self.win, "Media Player"), "media video music"),
+            ("Text Editor", "Tabbed Code & Notes", os.path.join(ICON_DIR, "provider-wikipedia.svg"),
+             lambda: launch_app(["/opt/unity-7.8/bin/unity-notes"], self.win, "Text Editor"), "editor notes text"),
+            ("Archive Manager", "Zip, Tar, 7z, Rar", os.path.join(ICON_DIR, "provider-amazon.svg"),
+             lambda: launch_app(["/opt/unity-7.8/bin/unity-archiver"], self.win, "Archive Manager"), "archive zip extract"),
+            ("Tweak Tool", "Desktop & Cursors", os.path.join(ICON_DIR, "provider-photos.svg"),
+             lambda: launch_app(["/opt/unity-7.8/bin/unity-tweak-tool"], self.win, "Tweak Tool"), "tweak settings cursor"),
+            ("Chameleon Lab", "Tune Glass & Tint", os.path.join(ICON_DIR, "provider-weather.svg"),
+             lambda: self.lens_bar.select("chameleon"), "glass blur transparency opacity color"),
+            ("Shutdown Prompt", "Modal Glass Dialog", os.path.join(ICON_DIR, "provider-chat.svg"),
+             self.open_sample_dialog, "dialog shutdown prompt modal"),
+            ("Clipboard", "Super+V History", os.path.join(ICON_DIR, "provider-news.svg"),
+             lambda: launch_app(["/usr/bin/python3", "/opt/unity-7.8/libexec/unity-78-clipboard-emoji", "--clipboard"], self.win, "Clipboard"), "clipboard paste"),
+            ("Emoji Picker", "Super+. Emojis", os.path.join(ICON_DIR, "provider-music.svg"),
+             lambda: launch_app(["/usr/bin/python3", "/opt/unity-7.8/libexec/unity-78-clipboard-emoji", "--emoji"], self.win, "Emoji Picker"), "emoji picker unicode"),
+        ]
+        for title, sub, ic, cb, kw in tiles_data:
+            grid.add_tile(MuaTile(title, sub, icon=ic, on_click=cb, keywords=kw))
+        vb.pack_start(grid, True, True, 0)
+
+        return self._scrolled(vb)
+
+    def _build_actions_page(self):
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        vb.set_border_width(24)
+        vb.set_valign(Gtk.Align.CENTER)
+
+        hdr = Gtk.Label(label="Shutdown-Prompt Style Glass Actions")
+        hdr.get_style_context().add_class("mua-title")
+        vb.pack_start(hdr, False, False, 0)
+
+        sub = Gtk.Label(
+            label="Circular frosted-glass rings with pure white monochrome icons and crisp hover glow — just like Unity 7's iconic Session & Shutdown prompts."
+        )
+        sub.set_line_wrap(True)
+        sub.set_justify(Gtk.Justification.CENTER)
+        sub.get_style_context().add_class("mua-subtitle")
+        vb.pack_start(sub, False, False, 0)
+
+        card = MuaGlassCard(spacing=18)
+        card.set_halign(Gtk.Align.CENTER)
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=26)
+        row.set_halign(Gtk.Align.CENTER)
+        row.set_border_width(14)
+
+        for lbl, ic, cb in [
+            ("Files", "/usr/share/unity/icons/lens-nav-file.svg", lambda: launch_app(["/opt/unity-7.8/bin/unity-files"], self.win, "Files")),
+            ("Terminal", os.path.join(ICON_DIR, "provider-hackernews.svg"), lambda: launch_app(["/opt/unity-7.8/bin/unity-terminal"], self.win, "Terminal")),
+            ("Settings", LENS_APPS, lambda: launch_app(["/opt/unity-7.8/bin/unity-control-center"], self.win, "System Settings")),
+            ("Glass Dialog", os.path.join(ICON_DIR, "provider-chat.svg"), self.open_sample_dialog),
+            ("Sync Wallpaper", os.path.join(ICON_DIR, "provider-weather.svg"),
+             lambda: (self.chameleon.set_preset("Live Wallpaper (Auto)"), self.win.show_toast("Synced live wallpaper Chameleon color!"))),
+        ]:
+            row.pack_start(MuaActionCircle(lbl, ic, on_click=cb), False, False, 0)
+
+        card.pack_start(row, False, False, 0)
+        vb.pack_start(card, False, False, 0)
+        return vb
+
+    def _build_chameleon_page(self):
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        vb.set_border_width(20)
+
+        vb.pack_start(MuaSectionHeader("Chameleon Glass Surface Controls", icon=os.path.join(ICON_DIR, "provider-photos.svg")), False, False, 0)
+
+        card = MuaGlassCard(spacing=12)
+        card.pack_start(
+            MuaSliderRow(
+                "Glass Opacity", 0.50, 0.98, 0.02, self.chameleon.opacity,
+                fmt=lambda v: f"{int(round(v * 100))}%",
+                on_change=lambda v: setattr(self.chameleon, "opacity", v),
+            ),
+            False, False, 0,
+        )
+        card.pack_start(
+            MuaSwitchRow(
+                "Dash Top-Left Specular Sheen",
+                "Subtle frosted light reflection matching Unity 7 Dash",
+                active=self.chameleon.show_sheen,
+                on_toggle=lambda v: setattr(self.chameleon, "show_sheen", v),
+            ),
+            False, False, 0,
+        )
+        card.pack_start(
+            MuaSwitchRow(
+                "Velvet Frosted Grain Texture",
+                "Uses Unity's authentic dash_noise.png micro-grain",
+                active=self.chameleon.show_noise,
+                on_toggle=lambda v: setattr(self.chameleon, "show_noise", v),
+            ),
+            False, False, 0,
+        )
+        vb.pack_start(card, False, False, 0)
+
+        vb.pack_start(MuaSectionHeader("Live Chameleon Tint Presets", icon=os.path.join(ICON_DIR, "provider-weather.svg")), False, False, 0)
+
+        preset_card = MuaGlassCard(spacing=10)
+        flow = Gtk.FlowBox()
+        flow.set_selection_mode(Gtk.SelectionMode.NONE)
+        flow.set_max_children_per_line(4)
+        flow.set_column_spacing(8)
+        flow.set_row_spacing(8)
+
+        for name in CHAMELEON_PRESETS:
+            b = Gtk.Button(label=name)
+            b.get_style_context().add_class("mua-btn")
+            if name == "Live Wallpaper (Auto)":
+                b.get_style_context().add_class("mua-btn-accent")
+            b.connect("clicked", lambda _w, n=name: (self.chameleon.set_preset(n), self.win.show_toast(f"Chameleon: {n}")))
+            flow.add(b)
+        preset_card.pack_start(flow, False, False, 0)
+        vb.pack_start(preset_card, False, False, 0)
+        return self._scrolled(vb)
+
+    def _build_sdk_page(self):
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        vb.set_border_width(20)
+
+        vb.pack_start(
+            MuaSectionHeader(f"MUA Developer SDK v{__version__}", icon=LENS_APPS, right_text="/opt/unity-7.8/lib/mua"),
+            False, False, 0,
+        )
+
+        card = MuaGlassCard(spacing=8)
+        info = Gtk.Label(
+            label="Every Modern Unity App shares the reusable `mua` package: automatic live wallpaper Chameleon glass, translucent RGBA surface with Dash sheen & grain, Shutdown-style circular actions/dialogs, Dash lens navigation, and full Unity HUD + Global Menu export.",
+            xalign=0,
+        )
+        info.set_line_wrap(True)
+        info.get_style_context().add_class("mua-subtitle")
+        card.pack_start(info, False, False, 0)
+
+        sample = """import sys
+sys.path.insert(0, "/opt/unity-7.8/lib/mua")
+from mua import MuaApplication, MuaWindow, MuaSearchBar, MuaTileGrid, MuaTile, MuaDialog
+
+class MyModernUnityApp(MuaApplication):
+    def do_activate(self):
+        win = MuaWindow(self, title="My MUA App", width=760, height=480)
+        win.add_menu("_File", [("_Quit", win.close)])   # Auto-exported to Unity HUD & Global Menu!
+        win.content_area.pack_start(MuaSearchBar("Search…"), False, False, 12)
+        win.show_all()
+
+MyModernUnityApp("org.unity78.MyApp").run(sys.argv)
+"""
+        tv = Gtk.TextView()
+        tv.set_editable(False)
+        tv.set_monospace(True)
+        tv.set_left_margin(10)
+        tv.set_right_margin(10)
+        tv.set_top_margin(8)
+        tv.set_bottom_margin(8)
+        tv.get_style_context().add_class("mua-code")
+        tv.get_buffer().set_text(sample)
+        card.pack_start(tv, True, True, 0)
+
+        btn_copy = Gtk.Button(label="Copy Starter Snippet")
+        btn_copy.get_style_context().add_class("mua-btn")
+        btn_copy.get_style_context().add_class("mua-btn-accent")
+        btn_copy.set_halign(Gtk.Align.END)
+        btn_copy.connect("clicked", lambda *_: (
+            Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(sample, -1),
+            self.win.show_toast("Copied MUA starter code to clipboard!"),
+        ))
+        card.pack_start(btn_copy, False, False, 0)
+        vb.pack_start(card, True, True, 0)
+        return self._scrolled(vb)
+
+    def open_sample_dialog(self):
+        MuaDialog(
+            self.win,
+            self.chameleon,
+            title="Modern Unity Glass Dialog",
+            message="This modal uses the exact Unity 7 Shutdown-prompt Chameleon glass aesthetic with circular action rings and Escape-to-dismiss.",
+            actions=[
+                ("Sync Color", os.path.join(ICON_DIR, "provider-weather.svg"),
+                 lambda: (self.chameleon.set_preset("Live Wallpaper (Auto)"), self.win.show_toast("Synced wallpaper tint"))),
+                ("Aubergine", os.path.join(ICON_DIR, "provider-photos.svg"),
+                 lambda: (self.chameleon.set_preset("Unity Aubergine"), self.win.show_toast("Applied Unity Aubergine glass"))),
+                ("Dismiss", "/usr/share/unity/icons/close_dash.svg",
+                 lambda: self.win.show_toast("Dialog dismissed")),
+            ],
+        )
+
+    def open_about_dialog(self):
+        MuaDialog(
+            self.win,
+            self.chameleon,
+            title=f"MUA — Modern Unity App v{__version__}",
+            message="Chameleon translucent glass UI framework for Unity 7.8. Live wallpaper color sync, frosted Dash/Shutdown glass surfaces, flat white monochrome icons, and full HUD / Global Menu integration.",
+            actions=[
+                ("Close", "/usr/share/unity/icons/close_dash.svg", None),
+            ],
+        )
+
+
+def main():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    return MuaDemoApp().run(sys.argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

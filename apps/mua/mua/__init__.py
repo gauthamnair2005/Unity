@@ -1,0 +1,43 @@
+"""
+MUA — Modern Unity App Framework (v1.0)
+Chameleon-tinted translucent glass UI stack inspired by Unity 7's Dash,
+HUD, and Shutdown dialog, with full Unity Global Menu & HUD integration.
+"""
+
+from .chameleon import ChameleonEngine, CHAMELEON_PRESETS
+from .theme import install_mua_css, paint_mua_glass
+from .widgets import (
+    MuaActionCircle,
+    MuaApplication,
+    MuaDialog,
+    MuaGlassCard,
+    MuaLensBar,
+    MuaSearchBar,
+    MuaSectionHeader,
+    MuaSliderRow,
+    MuaSwitchRow,
+    MuaTile,
+    MuaTileGrid,
+    MuaWindow,
+)
+
+__version__ = "1.0.0"
+__all__ = [
+    "__version__",
+    "ChameleonEngine",
+    "CHAMELEON_PRESETS",
+    "install_mua_css",
+    "paint_mua_glass",
+    "MuaApplication",
+    "MuaWindow",
+    "MuaSearchBar",
+    "MuaSectionHeader",
+    "MuaTile",
+    "MuaTileGrid",
+    "MuaActionCircle",
+    "MuaGlassCard",
+    "MuaLensBar",
+    "MuaDialog",
+    "MuaSwitchRow",
+    "MuaSliderRow",
+]
