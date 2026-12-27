@@ -493,6 +493,7 @@ PanelView::DrawContent(nux::GraphicsEngine& GfxContext, bool force_draw)
 
   GfxContext.GetRenderStates().SetBlend(true);
   GfxContext.GetRenderStates().SetPremultipliedBlend(nux::SRC_OVER);
+  std::unique_ptr<nux::ColorLayer> scrim_layer;
 
   if (bg_blur_texture_.IsValid() && IsTransparent())
   {
@@ -550,6 +551,20 @@ PanelView::DrawContent(nux::GraphicsEngine& GfxContext, bool force_draw)
 
       nux::GetPainter().PushLayer(GfxContext, geo, bg_darken_layer_.get());
       bgs++;
+
+      if (!overlay_mode && !Settings::Instance().low_gfx())
+      {
+        // High-contrast Chameleon velvet scrim so white panel text/icons stay razor-sharp even on pure white wallpapers
+        auto const& avg = WindowManager::Default().average_color();
+        nux::ROPConfig scrim_rop;
+        scrim_rop.Blend = true;
+        scrim_rop.SrcBlend = GL_SRC_ALPHA;
+        scrim_rop.DstBlend = GL_ONE_MINUS_SRC_ALPHA;
+        nux::Color scrim_col(avg.red * 0.36f, avg.green * 0.36f, avg.blue * 0.36f, 0.56f);
+        scrim_layer.reset(new nux::ColorLayer(scrim_col, false, scrim_rop));
+        nux::GetPainter().PushLayer(GfxContext, geo, scrim_layer.get());
+        bgs++;
+      }
 
       if (overlay_mode && !Settings::Instance().low_gfx())
       {

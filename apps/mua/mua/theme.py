@@ -168,12 +168,12 @@ dialog.mua-dialog {
 window.mua-window label,
 dialog.mua-dialog label {
     color: #FFFFFF;
-    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85), 0 0 5px rgba(0, 0, 0, 0.42);
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.94), 0 0 5px rgba(0, 0, 0, 0.58);
 }
 
 window.mua-window button,
 dialog.mua-dialog button {
-    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.78);
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.90);
 }
 
 /* Adaptive Light-Surface Contrast (auto-toggled when Chameleon luminance > 0.50) */
@@ -206,7 +206,7 @@ window.mua-window.mua-light .mua-card {
 
 .mua-subtitle,
 .mua-dim {
-    color: rgba(255, 255, 255, 0.68);
+    color: rgba(255, 255, 255, 0.82);
 }
 
 .mua-title {
@@ -273,9 +273,9 @@ entry.mua-search:focus {
 
 /* Glass Cards */
 .mua-card {
-    background-color: rgba(255, 255, 255, 0.05);
-    border: 1px solid rgba(255, 255, 255, 0.13);
-    border-radius: 4px;
+    background-color: rgba(8, 6, 12, 0.38);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 5px;
     padding: 12px 14px;
 }
 
@@ -440,19 +440,19 @@ separator.mua-sep {
 
 /* Shared MUA Glass Chrome for Native Apps (Toolbars, Sidebars, Lists, Trees, Tabs, Inputs) */
 .mua-toolbar {
-    background-color: rgba(0, 0, 0, 0.16);
-    border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+    background-color: rgba(8, 6, 12, 0.36);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.14);
     padding: 5px 10px;
 }
 .mua-statusbar {
-    background-color: rgba(0, 0, 0, 0.24);
-    border-top: 1px solid rgba(255, 255, 255, 0.10);
+    background-color: rgba(8, 6, 12, 0.46);
+    border-top: 1px solid rgba(255, 255, 255, 0.14);
     padding: 4px 12px;
     font-size: 12px;
 }
 .mua-sidebar {
-    background-color: rgba(0, 0, 0, 0.20);
-    border-right: 1px solid rgba(255, 255, 255, 0.10);
+    background-color: rgba(8, 6, 12, 0.42);
+    border-right: 1px solid rgba(255, 255, 255, 0.14);
 }
 window.mua-window paned > separator {
     background-color: rgba(255, 255, 255, 0.12);

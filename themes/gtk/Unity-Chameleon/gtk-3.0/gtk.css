@@ -42,10 +42,12 @@ window.ce-popup {
 }
 
 /*
- * GPU Chameleon Blurred Context Menus, Global Menu Dropdowns, Combo Popups & Tooltips
- * Background stays subtly translucent so Compiz's hardware Gaussian blur + Chameleon
- * OVERLAY + dash_sheen shader renders crisp 8px rounded glass directly underneath
- * with zero self-blurring or CSD shadow clipping glitches!
+ * Authentic Unity 7 Launcher Tooltip & Quicklist Style for ALL Context Menus,
+ * Global Menu Dropdowns, Combo Popups, Popovers & Tooltips:
+ *   - Smoked obsidian translucent dark glass over live Compiz GPU Gaussian blur
+ *   - Subtle top-center specular radial highlight (matching QuicklistView.cpp)
+ *   - Crisp 5px rounded corners + luminous 1px translucent white rim
+ *   - Hover item = exact Unity Quicklist solid pure-white rounded pill + crisp dark text!
  */
 window.popup,
 window.menu,
@@ -57,14 +59,14 @@ popover,
 popover.background,
 tooltip,
 tooltip.background {
-    background-image: none;
-    background-color: rgba(16, 11, 18, 0.16);
+    background-image: radial-gradient(ellipse at 50% 0%, rgba(255, 255, 255, 0.14), rgba(255, 255, 255, 0.0) 68%);
+    background-color: rgba(8, 7, 10, 0.34);
     color: #ffffff;
-    border: 1px solid rgba(255, 255, 255, 0.18);
-    border-radius: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.42);
+    border-radius: 5px;
     box-shadow: none;
     margin: 0;
-    padding: 4px;
+    padding: 5px;
 }
 
 window.popup decoration,
@@ -84,47 +86,56 @@ popover modelbutton {
     background-image: none;
     background-color: transparent;
     color: #ffffff;
-    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85);
-    border-radius: 5px;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.92);
+    border-radius: 3px;
     padding: 5px 12px;
     margin: 1px 2px;
     min-height: 22px;
-    transition: background-color 90ms ease-out;
+    transition: background-color 75ms ease-out, color 75ms ease-out;
 }
 
 menu menuitem:hover,
 .menu menuitem:hover,
 .context-menu menuitem:hover,
 popover modelbutton:hover {
-    background-color: rgba(221, 72, 20, 0.86);
-    color: #ffffff;
-    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.65);
+    background-color: #ffffff;
+    color: #141414;
+    text-shadow: none;
+}
+
+menu menuitem:hover label,
+.menu menuitem:hover label,
+.context-menu menuitem:hover label,
+menu menuitem:hover accelerator,
+popover modelbutton:hover label {
+    color: #141414;
+    text-shadow: none;
 }
 
 menu menuitem:disabled,
 .menu menuitem:disabled,
 popover modelbutton:disabled {
-    color: rgba(255, 255, 255, 0.38);
+    color: rgba(255, 255, 255, 0.44);
     text-shadow: none;
 }
 
 menu menuitem accelerator {
-    color: rgba(255, 255, 255, 0.56);
+    color: rgba(255, 255, 255, 0.72);
     margin-left: 16px;
 }
 
 menu separator,
 .menu separator,
 popover separator {
-    background-color: rgba(255, 255, 255, 0.14);
+    background-color: rgba(255, 255, 255, 0.22);
     min-height: 1px;
     margin: 4px 8px;
 }
 
 tooltip label {
     color: #ffffff;
-    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85);
-    padding: 3px 6px;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.94);
+    padding: 3px 7px;
 }
 
 /* Headerbars, Menubars & Toolbars */

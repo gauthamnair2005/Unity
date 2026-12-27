@@ -3338,10 +3338,10 @@ bool UnityWindow::glDraw(const GLMatrix& matrix,
            !(mask & PAINT_WINDOW_ON_TRANSFORMED_SCREEN_MASK) &&
            window->isMapped() && !window->minimized() && attrib.opacity > 0)
   {
-    // GPU-accelerated Chameleon blur for ALL context menus, dropdowns, combo popups, and tooltips!
+    // GPU-accelerated Unity Launcher Tooltip / Quicklist glass for ALL context menus, dropdowns & tooltips!
     CompRect pop_rect(window->x(), window->y(), window->width(), window->height());
-    float rad = (window->type() & CompWindowTypeTooltipMask) ? 6.0f : 8.0f;
-    uScreen->paintMuaBackdropBlur(this, pop_rect, region, attrib.opacity / 65535.0f, rad, false);
+    float rad = 5.0f;
+    uScreen->paintMuaBackdropBlur(this, pop_rect, region, attrib.opacity / 65535.0f, rad, false, 0, true);
   }
   else if (!is_nux_window_ &&
            g_getenv("UNITY_AMBIANCE_PANEL") == nullptr &&
@@ -5150,6 +5150,7 @@ struct MuaBackdropBlurState
   GLint comp_opacity_loc = -1;
   GLint comp_top_only_loc = -1;
   GLint comp_clip_ratio_loc = -1;
+  GLint comp_quicklist_loc = -1;
 
   GLuint tex_src = 0;
   int src_w = 0;
@@ -5305,6 +5306,7 @@ struct MuaBackdropBlurState
       "uniform float u_opacity;\n"
       "uniform float u_top_only;\n"
       "uniform float u_clip_ratio;\n"
+      "uniform float u_quicklist;\n"
       "varying vec2 v_uv;\n"
       "vec3 blend_overlay(vec3 base, vec3 blend) {\n"
       "  vec3 lt = 2.0 * base * blend;\n"
@@ -5314,13 +5316,31 @@ struct MuaBackdropBlurState
       "void main() {\n"
       "  vec2 bg_uv = vec2(v_uv.x, 1.0 - (1.0 - v_uv.y) * u_clip_ratio);\n"
       "  vec3 bg = texture2D(u_tex, bg_uv).rgb;\n"
-      "  vec3 ov = blend_overlay(bg, u_chameleon.rgb);\n"
-      "  vec3 col = mix(bg, mix(ov, u_chameleon.rgb, 0.56), clamp(u_chameleon.a, 0.70, 0.84));\n"
-      "  col *= 0.90;\n"
-      "  vec2 px_top = vec2(v_uv.x * u_size.x, (1.0 - v_uv.y) * u_size.y);\n"
-      "  if (u_sheen_size.x > 2.0 && px_top.x < u_sheen_size.x && px_top.y < u_sheen_size.y) {\n"
-      "    float sh = texture2D(u_sheen_tex, px_top / u_sheen_size).a;\n"
-      "    col += col * sh + vec3(sh * 0.08);\n"
+      "  float bg_lum = dot(bg, vec3(0.2126, 0.7152, 0.0722));\n"
+      "  vec3 col;\n"
+      "  if (u_quicklist > 0.5) {\n"
+      "    // Authentic Unity 7 Launcher Tooltip / Quicklist obsidian blurred glass\n"
+      "    vec3 tinted = mix(bg * 0.24, u_chameleon.rgb * 0.22, 0.22);\n"
+      "    float light_scrim = smoothstep(0.25, 0.85, bg_lum);\n"
+      "    col = mix(tinted, vec3(0.035, 0.032, 0.042), 0.58 + light_scrim * 0.24);\n"
+      "    vec2 dhl = vec2((v_uv.x - 0.5) * 1.35, (1.0 - v_uv.y) * 1.75);\n"
+      "    float hl = clamp(1.0 - length(dhl), 0.0, 1.0);\n"
+      "    col += vec3(hl * hl * 0.16);\n"
+      "  } else {\n"
+      "    vec3 ov = blend_overlay(bg, u_chameleon.rgb);\n"
+      "    col = mix(bg, mix(ov, u_chameleon.rgb, 0.58), clamp(u_chameleon.a, 0.72, 0.86));\n"
+      "    col *= 0.88;\n"
+      "    // Per-pixel light-surface contrast protection: keeps white text >9:1 legible over white apps/wallpapers!\n"
+      "    float light_scrim = smoothstep(0.22, 0.76, bg_lum);\n"
+      "    vec3 deep_velvet = u_chameleon.rgb * 0.44 + vec3(0.024, 0.018, 0.032);\n"
+      "    col = mix(col, deep_velvet, light_scrim * 0.76);\n"
+      "    float out_lum = dot(col, vec3(0.2126, 0.7152, 0.0722));\n"
+      "    if (out_lum > 0.24) col *= (0.24 / out_lum);\n"
+      "    vec2 px_top = vec2(v_uv.x * u_size.x, (1.0 - v_uv.y) * u_size.y);\n"
+      "    if (u_sheen_size.x > 2.0 && px_top.x < u_sheen_size.x && px_top.y < u_sheen_size.y) {\n"
+      "      float sh = texture2D(u_sheen_tex, px_top / u_sheen_size).a;\n"
+      "      col += col * sh + vec3(sh * 0.06);\n"
+      "    }\n"
       "  }\n"
       "  float mask = 1.0;\n"
       "  if (u_radius > 0.5) {\n"
@@ -5331,10 +5351,16 @@ struct MuaBackdropBlurState
       "    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - rad;\n"
       "    mask = clamp(0.5 - d, 0.0, 1.0);\n"
       "    if (u_top_only < 0.5) {\n"
-      "      float inner_ring = smoothstep(-2.2, -1.2, d) * (1.0 - smoothstep(-1.0, -0.2, d));\n"
-      "      float outer_ring = smoothstep(-0.9, -0.1, d);\n"
-      "      col = mix(col, vec3(1.0), inner_ring * 0.22);\n"
-      "      col = mix(col, vec3(0.0), outer_ring * 0.65);\n"
+      "      if (u_quicklist > 0.5) {\n"
+      "        // Signature Unity Quicklist/Tooltip crisp luminous white 1px rim\n"
+      "        float rim = smoothstep(-1.8, -0.7, d) * (1.0 - smoothstep(-0.3, 0.3, d));\n"
+      "        col = mix(col, vec3(1.0), rim * 0.42);\n"
+      "      } else {\n"
+      "        float inner_ring = smoothstep(-2.2, -1.2, d) * (1.0 - smoothstep(-1.0, -0.2, d));\n"
+      "        float outer_ring = smoothstep(-0.9, -0.1, d);\n"
+      "        col = mix(col, vec3(1.0), inner_ring * 0.24);\n"
+      "        col = mix(col, vec3(0.0), outer_ring * 0.68);\n"
+      "      }\n"
       "    }\n"
       "  }\n"
       "  gl_FragColor = vec4(col, mask * u_opacity);\n"
@@ -5364,6 +5390,7 @@ struct MuaBackdropBlurState
     comp_opacity_loc = (*GL::getUniformLocation)(comp_prog, "u_opacity");
     comp_top_only_loc = (*GL::getUniformLocation)(comp_prog, "u_top_only");
     comp_clip_ratio_loc = (*GL::getUniformLocation)(comp_prog, "u_clip_ratio");
+    comp_quicklist_loc = (*GL::getUniformLocation)(comp_prog, "u_quicklist");
 
     glGenTextures(1, &tex_src);
     glGenTextures(1, &tex_a);
@@ -5493,7 +5520,7 @@ void UnityWindow::UpdateMuaGlassProperty()
     mua_clip_h_ = 0;
 }
 
-void UnityScreen::paintMuaBackdropBlur(UnityWindow* uw, CompRect const& target_rect, CompRegion const& region, float opacity, float radius, bool top_only_corners, int clip_h)
+void UnityScreen::paintMuaBackdropBlur(UnityWindow* uw, CompRect const& target_rect, CompRegion const& region, float opacity, float radius, bool top_only_corners, int clip_h, bool quicklist_style)
 {
   if (!uw || !uw->window || opacity <= 0.01f || Settings::Instance().low_gfx() || clip_h == 1)
     return;
@@ -5707,6 +5734,7 @@ void UnityScreen::paintMuaBackdropBlur(UnityWindow* uw, CompRect const& target_r
   (*GL::uniform1f)(st.comp_opacity_loc, opacity);
   (*GL::uniform1f)(st.comp_top_only_loc, top_only_corners ? 1.0f : 0.0f);
   (*GL::uniform1f)(st.comp_clip_ratio_loc, clip_ratio);
+  (*GL::uniform1f)(st.comp_quicklist_loc, quicklist_style ? 1.0f : 0.0f);
   (*GL::enableVertexAttribArray)(st.comp_pos_loc);
   (*GL::enableVertexAttribArray)(st.comp_uv_loc);
   (*GL::vertexAttribPointer)(st.comp_pos_loc, 2, GL_FLOAT, GL_FALSE, 0, quad_pos);

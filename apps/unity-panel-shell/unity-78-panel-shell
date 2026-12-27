@@ -120,14 +120,14 @@ window.cc-popup {
 }
 window.cc-popup label {
     color: #FFFFFF;
-    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85), 0 0 5px rgba(0, 0, 0, 0.42);
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.94), 0 0 5px rgba(0, 0, 0, 0.58);
 }
 window.cc-popup button {
-    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.78);
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.90);
 }
 .cc-dim {
-    color: rgba(255, 255, 255, 0.74);
-    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.75);
+    color: rgba(255, 255, 255, 0.82);
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.90);
 }
 /* Adaptive light-surface contrast overrides */
 window.cc-popup.mua-light,
@@ -225,8 +225,8 @@ window.cc-popup.mua-light .cc-footer {
     min-width: 24px;
 }
 .cc-section {
-    background-color: rgba(0, 0, 0, 0.22);
-    border: 1px solid rgba(255, 255, 255, 0.11);
+    background-color: rgba(8, 6, 12, 0.42);
+    border: 1px solid rgba(255, 255, 255, 0.16);
     border-radius: 8px;
     padding: 10px 12px;
 }
@@ -261,8 +261,8 @@ window.cc-popup.mua-light .cc-footer {
     border-color: rgba(233, 84, 32, 0.65);
 }
 .cc-footer {
-    background-color: rgba(0, 0, 0, 0.28);
-    border-top: 1px solid rgba(255, 255, 255, 0.11);
+    background-color: rgba(8, 6, 12, 0.48);
+    border-top: 1px solid rgba(255, 255, 255, 0.16);
     padding: 8px 12px;
 }
 .cc-clock-big {
