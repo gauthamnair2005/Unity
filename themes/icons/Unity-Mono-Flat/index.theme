@@ -1,6 +1,6 @@
 [Icon Theme]
 Name=Unity-Mono-Flat
-Comment=Flat monochrome Dash-lens-inspired icon theme for Unity 7.8.1 (MUA)
+Comment=Flat Yaru-inspired colorful rounded-corner icon theme for Unity 7.8.1 (with monochrome symbolic UI & Dash lens icons)
 Inherits=Adwaita,hicolor
 Directories=scalable/apps,scalable/places,scalable/mimetypes,scalable/categories
 

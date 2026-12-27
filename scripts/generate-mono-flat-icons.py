@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-Unity-Mono-Flat Icon Theme Generator
-Generates clean, flat, pure-white (#FFFFFF) monochrome SVG silhouettes modeled
-directly after Unity 7's Dash scope/lens navigation icons — zero gradients,
-zero multi-color skeuomorphism, crisp geometric legibility on Chameleon glass.
-Covers native MUA apps, system settings/tweaks/wellbeing/parental panels,
-browsers, LibreOffice suite, IDEs/editors, media/graphics/comms apps, utilities,
-places, devices, and mimetypes.
+Unity 7.8 Flat Yaru-Inspired Icon Theme Generator (Unity-Mono-Flat)
+- Full-color icons ({name}.svg): Flat, Yaru-inspired colorful icons with
+  rounded corners (squircle tiles, Yaru flat folders, and flat dog-eared
+  mimetype documents) — zero glossy gradients, crisp geometric legibility.
+- Symbolic icons ({name}-symbolic.svg): Kept 100% intact as pure-white
+  (#FFFFFF) flat monochrome silhouettes for MUA bottom tab/lens bars,
+  toolbars, sidebars, and Dash scope/lens consistency.
 """
 
 import os
@@ -15,11 +15,15 @@ import sys
 SVG_HEADER = '<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 24 24">'
 SVG_FOOTER = '</svg>\n'
 
-ICONS = {
+# =============================================================================
+# 1. MONOCHROME SILHOUETTES (kept intact for *-symbolic.svg and base glyphs)
+# =============================================================================
+SYMBOLIC_ICONS = {
     # ---------- Core Unity / MUA Apps ----------
     "system-file-manager": '<path d="M3 5.5C3 4.4 3.9 3.5 5 3.5H9.6L11.4 5.5H19C20.1 5.5 21 6.4 21 7.5V18.5C21 19.6 20.1 20.5 19 20.5H5C3.9 20.5 3 19.6 3 18.5V5.5Z" fill="#ffffff"/><rect x="6.5" y="10" width="11" height="1.8" rx="0.9" fill="#000000" fill-opacity="0.32"/><rect x="6.5" y="14" width="7.5" height="1.8" rx="0.9" fill="#000000" fill-opacity="0.32"/>',
     "utilities-terminal": '<rect x="2.5" y="4" width="19" height="16" rx="2.5" fill="none" stroke="#ffffff" stroke-width="2"/><path d="M6.8 9.2L10.5 12L6.8 14.8" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><line x1="12.2" y1="14.8" x2="17" y2="14.8" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/>',
-    "accessories-text-editor": '<path d="M5 3.5H15L19 7.5V20.5H5V3.5Z" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linejoin="round"/><line x1="8" y1="10" x2="16" y2="10" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round"/><line x1="8" y1="13.5" x2="16" y2="13.5" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round"/><line x1="8" y1="17" x2="13" y2="17" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round"/>',
+    "accessories-text-editor": '<path d="M15.5 4.2H5.5A1.5 1.5 0 0 0 4 5.7V18.3A1.5 1.5 0 0 0 5.5 19.8H17A1.5 1.5 0 0 0 18.5 18.3V14.2" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/><line x1="7.2" y1="8.8" x2="12.5" y2="8.8" stroke="#ffffff" stroke-width="1.75" stroke-linecap="round"/><line x1="7.2" y1="12.5" x2="10.5" y2="12.5" stroke="#ffffff" stroke-width="1.75" stroke-linecap="round"/><path d="M12.2 15.6L18.9 8.9L21.1 11.1L14.4 17.8L11.2 18.8Z" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linejoin="round"/>',
+    "unity-notes": '<rect x="4.5" y="5" width="15" height="16.2" rx="2.2" fill="none" stroke="#ffffff" stroke-width="1.9"/><line x1="8.2" y1="2.8" x2="8.2" y2="6.6" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round"/><line x1="12" y1="2.8" x2="12" y2="6.6" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round"/><line x1="15.8" y1="2.8" x2="15.8" y2="6.6" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round"/><circle cx="8.2" cy="10.8" r="1.05" fill="#ffffff"/><line x1="10.8" y1="10.8" x2="16.2" y2="10.8" stroke="#ffffff" stroke-width="1.75" stroke-linecap="round"/><circle cx="8.2" cy="14.4" r="1.05" fill="#ffffff"/><line x1="10.8" y1="14.4" x2="16.2" y2="14.4" stroke="#ffffff" stroke-width="1.75" stroke-linecap="round"/><circle cx="8.2" cy="18" r="1.05" fill="#ffffff"/><line x1="10.8" y1="18" x2="14.5" y2="18" stroke="#ffffff" stroke-width="1.75" stroke-linecap="round"/>',
     "unity-archiver": '<rect x="3.5" y="4" width="17" height="16" rx="2.2" fill="none" stroke="#ffffff" stroke-width="1.9"/><line x1="3.5" y1="9" x2="20.5" y2="9" stroke="#ffffff" stroke-width="1.7"/><rect x="10.6" y="9" width="2.8" height="2" fill="#ffffff"/><rect x="10.6" y="12.4" width="2.8" height="2" fill="#ffffff"/><rect x="10.6" y="15.8" width="2.8" height="2.4" rx="0.6" fill="#ffffff"/>',
     "unity-media-player": '<circle cx="12" cy="12" r="9.2" fill="none" stroke="#ffffff" stroke-width="1.9"/><polygon points="10,8.2 16.8,12 10,15.8" fill="#ffffff"/>',
     "unity-clock": '<circle cx="12" cy="12" r="9" fill="none" stroke="#ffffff" stroke-width="1.9"/><path d="M12 7V12.2L15.8 14.4" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>',
@@ -58,7 +62,7 @@ ICONS = {
     "transmission-gtk": '<path d="M12 4V16M12 16L8 12M12 16L16 12M12 4L9 7M12 4L15 7" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/><rect x="5" y="18.2" width="14" height="2" rx="1" fill="#ffffff"/>',
 
     # ---------- Office & Documents (LibreOffice + Viewers) ----------
-    "libreoffice-writer": '<path d="M5 3.5H14.5L19 8V20.5H5V3.5Z" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linejoin="round"/><line x1="8" y1="10.5" x2="16" y2="10.5" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round"/><line x1="8" y1="14" x2="16" y2="14" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round"/><line x1="8" y1="17.5" x2="13.5" y2="17.5" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round"/>',
+    "libreoffice-writer": '<path d="M4.5 3H14L19.5 8.5V21H4.5V3Z" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linejoin="round"/><path d="M14 3V8.5H19.5" fill="none" stroke="#ffffff" stroke-width="1.7" stroke-linejoin="round"/><path d="M7.4 10.2L8.8 14.6L10.3 11.4L11.8 14.6L13.2 10.2" fill="none" stroke="#ffffff" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><line x1="15.2" y1="11.2" x2="17" y2="11.2" stroke="#ffffff" stroke-width="1.6" stroke-linecap="round"/><line x1="15.2" y1="14.2" x2="17" y2="14.2" stroke="#ffffff" stroke-width="1.6" stroke-linecap="round"/><line x1="7.5" y1="17.8" x2="16.8" y2="17.8" stroke="#ffffff" stroke-width="1.75" stroke-linecap="round"/>',
     "libreoffice-calc": '<rect x="4" y="4" width="16" height="16" rx="2" fill="none" stroke="#ffffff" stroke-width="1.9"/><line x1="4" y1="9.3" x2="20" y2="9.3" stroke="#ffffff" stroke-width="1.6"/><line x1="4" y1="14.7" x2="20" y2="14.7" stroke="#ffffff" stroke-width="1.6"/><line x1="10" y1="4" x2="10" y2="20" stroke="#ffffff" stroke-width="1.6"/>',
     "libreoffice-impress": '<rect x="3.5" y="4.5" width="17" height="12" rx="1.8" fill="none" stroke="#ffffff" stroke-width="1.9"/><rect x="7" y="10.5" width="2.4" height="3.5" fill="#ffffff"/><rect x="10.8" y="8" width="2.4" height="6" fill="#ffffff"/><rect x="14.6" y="9.2" width="2.4" height="4.8" fill="#ffffff"/><line x1="12" y1="16.5" x2="12" y2="20" stroke="#ffffff" stroke-width="1.9"/><line x1="8.5" y1="20" x2="15.5" y2="20" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round"/>',
     "libreoffice-draw": '<circle cx="9.2" cy="9.5" r="4" fill="none" stroke="#ffffff" stroke-width="1.9"/><polygon points="14.5,9.5 19.5,18.5 9.5,18.5" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linejoin="round"/>',
@@ -131,12 +135,343 @@ ICONS = {
     "preferences-desktop-wallpaper": '<rect x="3" y="4.5" width="18" height="15" rx="2" fill="none" stroke="#ffffff" stroke-width="1.9"/><circle cx="8.5" cy="9.2" r="1.6" fill="#ffffff"/><path d="M4.5 17.5L9.5 12.2L13 15.5L16 12.5L19.5 17.5" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linejoin="round"/>',
 }
 
+
+# =============================================================================
+# 2. FLAT YARU-INSPIRED ROUNDED-CORNER COLORFUL RENDERERS
+# =============================================================================
+
+def yaru_tile(bg: str, glyph: str, accent: str | None = None, scale: float = 0.72) -> str:
+    """Flat Yaru-style rounded squircle tile with crisp flat two-tone fold/lip and white glyph."""
+    offset = 12.0 * (1.0 - scale)
+    parts = [
+        # Base flat rounded plate (squircle-like rx=5.2 on 21.6x21.6)
+        f'<rect x="1.2" y="1.2" width="21.6" height="21.6" rx="5.2" fill="{bg}"/>',
+        # Crisp flat Yaru subtle top sheen & bottom elevation lip (pure flat vector, zero blur)
+        '<path d="M6.4 1.2H17.6C20.47 1.2 22.8 3.53 22.8 6.4V7.2C22.8 4.33 20.47 2.0 17.6 2.0H6.4C3.53 2.0 1.2 4.33 1.2 7.2V6.4C1.2 3.53 3.53 1.2 6.4 1.2Z" fill="#ffffff" fill-opacity="0.16"/>',
+        '<path d="M1.2 17.0V17.6C1.2 20.47 3.53 22.8 6.4 22.8H17.6C20.47 22.8 22.8 20.47 22.8 17.6V17.0C22.8 19.87 20.47 21.9 17.6 21.9H6.4C3.53 21.9 1.2 19.87 1.2 17.0Z" fill="#000000" fill-opacity="0.18"/>',
+    ]
+    if accent:
+        # Subtle flat Yaru corner accent tab/band
+        parts.append(
+            f'<rect x="1.2" y="1.2" width="21.6" height="21.6" rx="5.2" fill="none" stroke="{accent}" stroke-width="0.9" stroke-opacity="0.45"/>'
+        )
+    parts.append(f'<g transform="translate({offset:.2f},{offset:.2f}) scale({scale:.3f})">{glyph}</g>')
+    return "".join(parts)
+
+
+def yaru_folder(emblem: str = "", body: str = "#E95420", tab: str = "#C04016", lip: str = "#F3784A") -> str:
+    """Iconic Ubuntu Yaru flat rounded-corner folder with optional centered emblem."""
+    parts = [
+        # Back folder plate + rounded tab
+        f'<path d="M2.2 5.4C2.2 4.1 3.3 3.0 4.6 3.0H9.4C10.1 3.0 10.7 3.3 11.2 3.8L12.6 5.2H19.4C20.7 5.2 21.8 6.3 21.8 7.6V18.4C21.8 19.7 20.7 20.8 19.4 20.8H4.6C3.3 20.8 2.2 19.7 2.2 18.4V5.4Z" fill="{tab}"/>',
+        # Front rounded folder body
+        f'<rect x="2.2" y="7.0" width="19.6" height="13.8" rx="3.0" fill="{body}"/>',
+        # Flat top highlight lip
+        f'<path d="M5.2 7.0H18.8C20.46 7.0 21.8 8.34 21.8 10.0V10.6C21.8 8.94 20.46 7.7 18.8 7.7H5.2C3.54 7.7 2.2 8.94 2.2 10.6V10.0C2.2 8.34 3.54 7.0 5.2 7.0Z" fill="{lip}"/>',
+        # Flat bottom shade lip
+        '<path d="M2.2 17.4V17.8C2.2 19.46 3.54 20.8 5.2 20.8H18.8C20.46 20.8 21.8 19.46 21.8 17.8V17.4C21.8 19.06 20.46 20.0 18.8 20.0H5.2C3.54 20.0 2.2 19.06 2.2 17.4Z" fill="#000000" fill-opacity="0.16"/>',
+    ]
+    if emblem:
+        parts.append(f'<g transform="translate(6.6,8.6) scale(0.45)" opacity="0.92">{emblem}</g>')
+    return "".join(parts)
+
+
+def yaru_document(accent: str, emblem: str, page_bg: str = "#F5F5F7") -> str:
+    """Flat Yaru rounded-corner document sheet with colored dog-ear fold & category emblem."""
+    return (
+        f'<path d="M4.2 3.8C4.2 2.4 5.3 1.3 6.7 1.3H14.5L19.8 6.6V20.2C19.8 21.6 18.7 22.7 17.3 22.7H6.7C5.3 22.7 4.2 21.6 4.2 20.2V3.8Z" fill="{page_bg}" stroke="#000000" stroke-opacity="0.12" stroke-width="0.6"/>'
+        f'<path d="M14.5 1.3V5.2C14.5 6.0 15.1 6.6 15.9 6.6H19.8L14.5 1.3Z" fill="{accent}"/>'
+        f'<rect x="4.2" y="18.2" width="15.6" height="4.5" rx="2.0" fill="{accent}"/>'
+        f'<rect x="4.2" y="18.2" width="15.6" height="2.2" fill="{accent}"/>'
+        f'<g transform="translate(5.4,5.4) scale(0.55)">{emblem}</g>'
+    )
+
+
+# Palette map for standard Yaru flat rounded tiles: icon_name -> background hex
+YARU_TILE_COLORS = {
+    # Core Unity / MUA Apps
+    "system-file-manager": "#E95420",
+    "utilities-terminal": "#300A24",
+    "accessories-text-editor": "#475569",
+    "unity-notes": "#E5A50A",
+    "unity-archiver": "#C67D3B",
+    "unity-media-player": "#9B2C7B",
+    "unity-clock": "#2B3A67",
+    "accessories-calculator": "#3B4252",
+    "preferences-system": "#525C68",
+    "preferences-desktop": "#77216F",
+    "unity-online-accounts": "#1D8ECE",
+
+    # Power, Wellbeing, Parental & Settings Panels
+    "preferences-system-power-management": "#26A269",
+    "unity-wellbeing": "#0D9488",
+    "unity-parental-controls": "#2563EB",
+    "preferences-system-network": "#1C71D8",
+    "bluetooth": "#1A5FB4",
+    "preferences-desktop-display-randr": "#0E7490",
+    "preferences-desktop-keyboard": "#4B5563",
+    "preferences-desktop-accessibility": "#1C71D8",
+    "preferences-desktop-locale": "#0284C7",
+    "preferences-system-users": "#7E3AF2",
+    "preferences-system-sharing": "#0891B2",
+    "unity-sound-panel": "#E66100",
+    "unity-color-panel": "#2E3440",
+    "printer": "#5E6A75",
+    "system-lock-screen": "#A51D2D",
+    "system-software-update": "#E95420",
+    "org.gnome.Software": "#E95420",
+
+    # Browsers & Communications
+    "web-browser": "#1C71D8",
+    "firefox": "#E66000",
+    "chromium": "#3584E4",
+    "thunderbird": "#1A5FB4",
+    "discord": "#5865F2",
+    "telegram": "#229ED9",
+    "slack": "#4A154B",
+    "transmission-gtk": "#C01C28",
+
+    # Office & Documents
+    "libreoffice-writer": "#1C71D8",
+    "libreoffice-calc": "#26A269",
+    "libreoffice-impress": "#E95420",
+    "libreoffice-draw": "#D97706",
+    "libreoffice-math": "#5E4B8B",
+    "libreoffice-startcenter": "#3D444D",
+    "atril": "#C01C28",
+    "org.gnome.Yelp": "#2563EB",
+    "accessories-character-map": "#525C68",
+
+    # Development & Editors
+    "code": "#007ACC",
+    "antigravity": "#6D28D9",
+    "gvim": "#26A269",
+    "qemu": "#C64600",
+
+    # Media, Graphics & Creative
+    "vlc": "#E66100",
+    "spotify": "#1DB954",
+    "org.gnome.Rhythmbox3": "#D94626",
+    "gimp": "#6B5B53",
+    "inkscape": "#2E3440",
+    "obs": "#241F31",
+    "blender": "#EA7600",
+    "org.gnome.Screenshot": "#0891B2",
+    "org.gnome.SimpleScan": "#0F766E",
+
+    # System Utilities & Games
+    "org.gnome.SystemMonitor": "#26A269",
+    "org.gnome.DiskUtility": "#4A5568",
+    "gparted": "#D97706",
+    "steam": "#1B2838",
+    "application-x-executable": "#5C6773",
+
+    # Non-folder Places & Devices
+    "user-desktop": "#1982C4",
+    "user-trash": "#64748B",
+    "user-trash-full": "#475569",
+    "drive-harddisk": "#4B5563",
+    "drive-removable-media": "#334155",
+
+    # Tweaks & Settings Categories
+    "unity-tweak-launcher": "#E95420",
+    "unity-tweak-panel": "#77216F",
+    "unity-tweak-workspaces": "#1C71D8",
+    "unity-tweak-theme": "#9141AC",
+    "unity-tweak-icons": "#0D9488",
+    "unity-tweak-cursors": "#475569",
+    "unity-tweak-fonts": "#2563EB",
+    "unity-tweak-animations": "#E66100",
+    "unity-tweak-gestures": "#0891B2",
+    "unity-tweak-desktop": "#1982C4",
+    "unity-tweak-scrolling": "#525C68",
+    "preferences-desktop-wallpaper": "#26A269",
+}
+
+
+def build_color_icon(name: str) -> str:
+    """Build the flat Yaru-inspired colorful rounded-corner SVG body for `name`."""
+    # --- Bespoke Hero Apps ---
+    if name == "system-file-manager":
+        # Yaru Files cabinet/folder tile (Orange plate + crisp two-drawer white cabinet)
+        glyph = (
+            '<rect x="3.5" y="4" width="17" height="16" rx="2.8" fill="#ffffff"/>'
+            '<line x1="3.5" y1="12" x2="20.5" y2="12" stroke="#E95420" stroke-width="1.6"/>'
+            '<rect x="9" y="7.2" width="6" height="1.8" rx="0.9" fill="#E95420"/>'
+            '<rect x="9" y="15.0" width="6" height="1.8" rx="0.9" fill="#E95420"/>'
+        )
+        return yaru_tile("#E95420", glyph, scale=0.76)
+
+    if name == "utilities-terminal":
+        # Ubuntu Aubergine Terminal with crisp white > and Yaru Orange _ cursor
+        glyph = (
+            '<path d="M5.2 7.5L10.4 11.8L5.2 16.1" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>'
+            '<line x1="12.2" y1="16.1" x2="18.8" y2="16.1" stroke="#E95420" stroke-width="2.6" stroke-linecap="round"/>'
+        )
+        return yaru_tile("#300A24", glyph, scale=0.76)
+
+    if name == "accessories-text-editor":
+        # Crisp Slate Text Editor with white sheet + vibrant Yaru Orange pencil
+        glyph = (
+            '<path d="M15.5 4.2H5.5A1.5 1.5 0 0 0 4 5.7V18.3A1.5 1.5 0 0 0 5.5 19.8H17A1.5 1.5 0 0 0 18.5 18.3V14.2" fill="none" stroke="#ffffff" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>'
+            '<line x1="7.2" y1="8.8" x2="12.5" y2="8.8" stroke="#CBD5E1" stroke-width="1.8" stroke-linecap="round"/>'
+            '<line x1="7.2" y1="12.5" x2="10.5" y2="12.5" stroke="#CBD5E1" stroke-width="1.8" stroke-linecap="round"/>'
+            '<path d="M12.2 15.6L18.9 8.9L21.1 11.1L14.4 17.8L11.2 18.8Z" fill="#E95420" stroke="#ffffff" stroke-width="1.1" stroke-linejoin="round"/>'
+        )
+        return yaru_tile("#475569", glyph, scale=0.76)
+
+    if name == "unity-notes":
+        # Warm Amber Notes with ringed notepad & crisp dark-amber rings
+        glyph = (
+            '<rect x="4.5" y="5.2" width="15" height="15.8" rx="2.4" fill="#FFFDF5"/>'
+            '<line x1="8.2" y1="3.0" x2="8.2" y2="7.0" stroke="#92400E" stroke-width="2.1" stroke-linecap="round"/>'
+            '<line x1="12" y1="3.0" x2="12" y2="7.0" stroke="#92400E" stroke-width="2.1" stroke-linecap="round"/>'
+            '<line x1="15.8" y1="3.0" x2="15.8" y2="7.0" stroke="#92400E" stroke-width="2.1" stroke-linecap="round"/>'
+            '<circle cx="8.0" cy="10.8" r="1.1" fill="#D97706"/>'
+            '<line x1="10.6" y1="10.8" x2="16.4" y2="10.8" stroke="#78350F" stroke-width="1.7" stroke-linecap="round"/>'
+            '<circle cx="8.0" cy="14.2" r="1.1" fill="#D97706"/>'
+            '<line x1="10.6" y1="14.2" x2="16.4" y2="14.2" stroke="#78350F" stroke-width="1.7" stroke-linecap="round"/>'
+            '<circle cx="8.0" cy="17.6" r="1.1" fill="#D97706"/>'
+            '<line x1="10.6" y1="17.6" x2="14.6" y2="17.6" stroke="#78350F" stroke-width="1.7" stroke-linecap="round"/>'
+        )
+        return yaru_tile("#E5A50A", glyph, scale=0.78)
+
+    if name == "unity-clock":
+        # Deep Navy Clock with crisp white face and Yaru Orange hand
+        glyph = (
+            '<circle cx="12" cy="12" r="9" fill="#ffffff" fill-opacity="0.14" stroke="#ffffff" stroke-width="1.9"/>'
+            '<path d="M12 6.8V12.2" fill="none" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round"/>'
+            '<path d="M12 12.2L16.2 14.6" fill="none" stroke="#FF8A4C" stroke-width="2.1" stroke-linecap="round"/>'
+            '<circle cx="12" cy="12.2" r="1.4" fill="#ffffff"/>'
+        )
+        return yaru_tile("#2B3A67", glyph, scale=0.76)
+
+    if name == "accessories-calculator":
+        # Charcoal Calculator with mint screen & Yaru Orange '=' button
+        glyph = (
+            '<rect x="4.5" y="3" width="15" height="18" rx="2.4" fill="none" stroke="#ffffff" stroke-width="1.8"/>'
+            '<rect x="7.2" y="5.8" width="9.6" height="3.6" rx="1.0" fill="#88C0D0"/>'
+            '<circle cx="8.5" cy="12.6" r="1.15" fill="#ffffff"/>'
+            '<circle cx="12" cy="12.6" r="1.15" fill="#ffffff"/>'
+            '<circle cx="15.5" cy="12.6" r="1.15" fill="#ffffff"/>'
+            '<circle cx="8.5" cy="16.6" r="1.15" fill="#ffffff"/>'
+            '<circle cx="12" cy="16.6" r="1.15" fill="#ffffff"/>'
+            '<circle cx="15.5" cy="16.6" r="1.35" fill="#E95420"/>'
+        )
+        return yaru_tile("#3B4252", glyph, scale=0.78)
+
+    if name == "unity-color-panel":
+        # Flat RGB overlapping circles on Dark Slate
+        glyph = (
+            '<circle cx="12" cy="8.5" r="4.5" fill="#E01B24" fill-opacity="0.9"/>'
+            '<circle cx="8.4" cy="14.6" r="4.5" fill="#2EC27E" fill-opacity="0.9"/>'
+            '<circle cx="15.6" cy="14.6" r="4.5" fill="#3584E4" fill-opacity="0.9"/>'
+        )
+        return yaru_tile("#2E3440", glyph, scale=0.78)
+
+    if name == "org.gnome.Software":
+        # Yaru Orange Software Bag with crisp white bag body & warm accent
+        glyph = (
+            '<path d="M8.8 7.5V5.8C8.8 4.1 10.2 2.8 12 2.8C13.8 2.8 15.2 4.1 15.2 5.8V7.5" fill="none" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round"/>'
+            '<path d="M4.8 7.5H19.2L18.2 19.6C18.1 20.4 17.4 21 16.6 21H7.4C6.6 21 5.9 20.4 5.8 19.6L4.8 7.5Z" fill="#ffffff"/>'
+            '<circle cx="12" cy="14.2" r="2.6" fill="#E95420"/>'
+        )
+        return yaru_tile("#E95420", glyph, scale=0.76)
+
+    if name == "drive-harddisk":
+        glyph = (
+            '<rect x="4" y="5" width="16" height="14" rx="2.4" fill="none" stroke="#ffffff" stroke-width="1.9"/>'
+            '<line x1="4" y1="14.5" x2="20" y2="14.5" stroke="#ffffff" stroke-width="1.6"/>'
+            '<circle cx="16.5" cy="17" r="1.25" fill="#2EC27E"/>'
+        )
+        return yaru_tile("#4B5563", glyph, scale=0.76)
+
+    if name == "user-trash-full":
+        glyph = (
+            '<path d="M5 7H19M9 4H15" stroke="#ffffff" stroke-width="2.0" stroke-linecap="round"/>'
+            '<path d="M7 7L8 20H16L17 7Z" fill="#ffffff"/>'
+            '<circle cx="10.2" cy="5.8" r="1.4" fill="#F59E0B"/>'
+            '<circle cx="13.8" cy="5.6" r="1.3" fill="#E95420"/>'
+        )
+        return yaru_tile("#475569", glyph, scale=0.76)
+
+    # --- Yaru Flat Rounded Folders ---
+    if name == "folder":
+        return yaru_folder()
+    if name == "user-home":
+        return yaru_folder(SYMBOLIC_ICONS["user-home"], body="#E95420", tab="#B93B12", lip="#F3784A")
+    if name == "folder-documents":
+        return yaru_folder(SYMBOLIC_ICONS["folder-documents"], body="#E95420", tab="#B93B12", lip="#F3784A")
+    if name == "folder-download":
+        return yaru_folder(SYMBOLIC_ICONS["folder-download"], body="#E95420", tab="#B93B12", lip="#F3784A")
+    if name == "folder-music":
+        return yaru_folder(SYMBOLIC_ICONS["folder-music"], body="#E95420", tab="#B93B12", lip="#F3784A")
+    if name == "folder-pictures":
+        return yaru_folder(SYMBOLIC_ICONS["folder-pictures"], body="#E95420", tab="#B93B12", lip="#F3784A")
+    if name == "folder-videos":
+        return yaru_folder(SYMBOLIC_ICONS["folder-videos"], body="#E95420", tab="#B93B12", lip="#F3784A")
+    if name == "folder-remote":
+        return yaru_folder(SYMBOLIC_ICONS["folder-remote"], body="#1D8ECE", tab="#156B9E", lip="#4BAEE2")
+
+    # --- Yaru Flat Rounded Mimetypes ---
+    if name == "text-x-generic":
+        emblem = (
+            '<line x1="4" y1="6" x2="20" y2="6" stroke="#475569" stroke-width="2.2" stroke-linecap="round"/>'
+            '<line x1="4" y1="11.5" x2="20" y2="11.5" stroke="#475569" stroke-width="2.2" stroke-linecap="round"/>'
+            '<line x1="4" y1="17" x2="14" y2="17" stroke="#475569" stroke-width="2.2" stroke-linecap="round"/>'
+        )
+        return yaru_document("#64748B", emblem)
+    if name == "application-pdf":
+        emblem = (
+            '<rect x="3" y="6" width="18" height="11" rx="2.2" fill="#C01C28"/>'
+            '<text x="12" y="14.2" text-anchor="middle" font-family="sans-serif" font-weight="700" font-size="7.5" fill="#ffffff">PDF</text>'
+        )
+        return yaru_document("#C01C28", emblem)
+    if name == "audio-x-generic":
+        emblem = (
+            '<path d="M9.5 17.5V6.5L19 4.5V15.5" fill="none" stroke="#77216F" stroke-width="2.4" stroke-linejoin="round"/>'
+            '<circle cx="7.2" cy="17.5" r="2.6" fill="#77216F"/>'
+            '<circle cx="16.8" cy="15.5" r="2.6" fill="#77216F"/>'
+        )
+        return yaru_document("#77216F", emblem)
+    if name == "video-x-generic":
+        emblem = (
+            '<rect x="2.5" y="4.5" width="19" height="15" rx="2.6" fill="#E95420"/>'
+            '<polygon points="9.8,8.5 16.5,12 9.8,15.5" fill="#ffffff"/>'
+        )
+        return yaru_document("#E95420", emblem)
+    if name == "image-x-generic":
+        emblem = (
+            '<rect x="2.5" y="4.5" width="19" height="15" rx="2.6" fill="#0891B2"/>'
+            '<circle cx="8" cy="9.2" r="1.9" fill="#FDE047"/>'
+            '<path d="M4 18L9.5 12L13.5 15.8L16.5 12.8L20 18Z" fill="#ffffff"/>'
+        )
+        return yaru_document("#0891B2", emblem)
+    if name == "text-x-script":
+        emblem = (
+            '<path d="M5 8L10.5 12L5 16" fill="none" stroke="#1C71D8" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>'
+            '<line x1="12.5" y1="16" x2="19.5" y2="16" stroke="#1C71D8" stroke-width="2.5" stroke-linecap="round"/>'
+        )
+        return yaru_document("#1C71D8", emblem)
+    if name == "package-x-generic":
+        # Flat rounded kraft archive box
+        glyph = (
+            '<path d="M12 3.2L20 7.4V16.6L12 20.8L4 16.6V7.4L12 3.2Z" fill="#ffffff" fill-opacity="0.18" stroke="#ffffff" stroke-width="1.9" stroke-linejoin="round"/>'
+            '<path d="M4 7.4L12 11.6L20 7.4M12 11.6V20.8" fill="none" stroke="#ffffff" stroke-width="1.8"/>'
+        )
+        return yaru_tile("#C67D3B", glyph, scale=0.78)
+
+    # --- Standard Yaru Flat Rounded Tile ---
+    bg = YARU_TILE_COLORS.get(name, "#525C68")
+    return yaru_tile(bg, SYMBOLIC_ICONS[name])
+
+
 ALIASES = {
     # Core apps & desktop aliases
     "folder-home": "user-home",
     "unity-files": "system-file-manager",
     "lomiri-filemanager-app": "system-file-manager",
-    "unity-notes": "accessories-text-editor",
+    "unity-software": "org.gnome.Software",
     "unity-terminal": "utilities-terminal",
     "gnome-terminal": "utilities-terminal",
     "org.gnome.Terminal": "utilities-terminal",
@@ -221,7 +556,7 @@ ALIASES = {
 
 INDEX_THEME = """[Icon Theme]
 Name=Unity-Mono-Flat
-Comment=Flat monochrome Dash-lens-inspired icon theme for Unity 7.8.1 (MUA)
+Comment=Flat Yaru-inspired colorful rounded-corner icon theme for Unity 7.8.1 (with monochrome symbolic UI & Dash lens icons)
 Inherits=Adwaita,hicolor
 Directories=scalable/apps,scalable/places,scalable/mimetypes,scalable/categories
 
@@ -267,33 +602,66 @@ MIME_KEYS = {
     "x-office-presentation", "text-html",
 }
 
+HICOLOR_APP_ICONS = [
+    "unity-archiver",
+    "unity-clock",
+    "unity-media-player",
+    "unity-notes",
+    "unity-software",
+    "unity-tweak-animations",
+    "unity-tweak-cursors",
+    "unity-tweak-desktop",
+    "unity-tweak-fonts",
+    "unity-tweak-gestures",
+    "unity-tweak-icons",
+    "unity-tweak-launcher",
+    "unity-tweak-panel",
+    "unity-tweak-scrolling",
+    "unity-tweak-theme",
+    "unity-tweak-workspaces",
+]
 
-def generate(out_root):
+
+def generate(out_root: str, hicolor_apps_dir: str | None = None) -> int:
     for sub in ("scalable/apps", "scalable/places", "scalable/mimetypes", "scalable/categories"):
         os.makedirs(os.path.join(out_root, sub), exist_ok=True)
     with open(os.path.join(out_root, "index.theme"), "w", encoding="utf-8") as f:
         f.write(INDEX_THEME)
 
-    all_icons = dict(ICONS)
+    color_map = {name: build_color_icon(name) for name in SYMBOLIC_ICONS}
+    sym_map = dict(SYMBOLIC_ICONS)
     for alias, target in ALIASES.items():
-        all_icons[alias] = ICONS[target]
+        color_map[alias] = color_map[target]
+        sym_map[alias] = sym_map[target]
 
-    for name, body in all_icons.items():
+    for name in color_map:
         if name in PLACES_KEYS:
             sub = "scalable/places"
         elif name in MIME_KEYS:
             sub = "scalable/mimetypes"
         else:
             sub = "scalable/apps"
-        svg = SVG_HEADER + body + SVG_FOOTER
+        color_svg = SVG_HEADER + color_map[name] + SVG_FOOTER
+        sym_svg = SVG_HEADER + sym_map[name] + SVG_FOOTER
+        # Full-color flat Yaru rounded-corner icon
         with open(os.path.join(out_root, sub, f"{name}.svg"), "w", encoding="utf-8") as f:
-            f.write(svg)
+            f.write(color_svg)
+        # Pure monochrome white symbolic icon (kept intact for MUA bottom tab/lens bars)
         with open(os.path.join(out_root, sub, f"{name}-symbolic.svg"), "w", encoding="utf-8") as f:
-            f.write(svg)
-    return len(all_icons)
+            f.write(sym_svg)
+
+    if hicolor_apps_dir:
+        os.makedirs(hicolor_apps_dir, exist_ok=True)
+        for name in HICOLOR_APP_ICONS:
+            if name in color_map:
+                with open(os.path.join(hicolor_apps_dir, f"{name}.svg"), "w", encoding="utf-8") as f:
+                    f.write(SVG_HEADER + color_map[name] + SVG_FOOTER)
+
+    return len(color_map)
 
 
 if __name__ == "__main__":
     dest = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(__file__), "..", "themes", "icons", "Unity-Mono-Flat")
-    n = generate(dest)
-    print(f"Generated Unity-Mono-Flat icon theme ({n} icons + symbolic variants) in {dest}")
+    hicolor_dir = sys.argv[2] if len(sys.argv) > 2 else None
+    n = generate(dest, hicolor_dir)
+    print(f"Generated Unity-Mono-Flat Yaru-flat icon theme ({n} colorful rounded icons + {n} monochrome symbolic variants) in {dest}")
