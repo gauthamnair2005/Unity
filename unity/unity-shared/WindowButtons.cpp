@@ -382,7 +382,7 @@ void WindowButtons::OnCloseClicked(nux::Button *button)
   if (!win_button->enabled())
     return;
 
-  if (win_button->overlay_mode())
+  if (!active_overlay_.empty() || WindowManager::Default().IsScaleActive())
   {
     auto& wm = WindowManager::Default();
 
@@ -406,7 +406,7 @@ void WindowButtons::OnMinimizeClicked(nux::Button *button)
   if (!win_button->enabled())
     return;
 
-  if (!win_button->overlay_mode())
+  if (active_overlay_.empty() && !WindowManager::Default().IsScaleActive())
     WindowManager::Default().Minimize(controlled_window());
 
   minimize_clicked.emit();
@@ -419,7 +419,7 @@ void WindowButtons::OnRestoreClicked(nux::Button *button)
   if (!win_button->enabled())
     return;
 
-  if (win_button->overlay_mode())
+  if (!active_overlay_.empty())
   {
     Settings::Instance().form_factor = FormFactor::DESKTOP;
   }
@@ -456,7 +456,7 @@ void WindowButtons::OnMaximizeClicked(nux::Button *button)
   if (!win_button->enabled())
     return;
 
-  if (win_button->overlay_mode())
+  if (!active_overlay_.empty())
   {
     Settings::Instance().form_factor = FormFactor::NETBOOK;
   }
@@ -631,6 +631,9 @@ void WindowButtons::ResetNormalButtonState()
 
 void WindowButtons::OnDashSettingsUpdated(FormFactor form_factor)
 {
+  if (active_overlay_.empty())
+    return;
+
   internal::WindowButton* maximize_button = nullptr;
   internal::WindowButton* restore_button = nullptr;
 
