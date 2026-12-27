@@ -3341,7 +3341,8 @@ bool UnityWindow::glDraw(const GLMatrix& matrix,
     // GPU-accelerated Unity Launcher Tooltip / Quicklist glass for ALL context menus, dropdowns & tooltips!
     CompRect pop_rect(window->x(), window->y(), window->width(), window->height());
     float rad = 4.0f;  // QuicklistView / Tooltip CORNER_RADIUS
-    uScreen->paintMuaBackdropBlur(this, pop_rect, region, attrib.opacity / 65535.0f, rad, false, 0, true);
+    int pop_style = (window->type() & CompWindowTypeTooltipMask) ? 2 : 1;
+    uScreen->paintMuaBackdropBlur(this, pop_rect, region, attrib.opacity / 65535.0f, rad, false, 0, pop_style);
   }
   else if (!is_nux_window_ &&
            g_getenv("UNITY_AMBIANCE_PANEL") == nullptr &&
@@ -5327,21 +5328,34 @@ struct MuaBackdropBlurState
       "uniform float u_clip_ratio;\n"
       "uniform float u_quicklist;\n"
       "varying vec2 v_uv;\n"
-      "vec3 blend_overlay(vec3 base, vec3 blend) {\n"
-      "  vec3 lt = 2.0 * base * blend;\n"
-      "  vec3 gt = 1.0 - 2.0 * (1.0 - base) * (1.0 - blend);\n"
-      "  return mix(lt, gt, step(vec3(0.5), base));\n"
+      "vec3 blend_overlay(vec3 B, vec3 L) {\n"
+      "  // EXACT Nux libnux-graphics-4.0 _BlendOverlay(B, L): branches on foreground L < 0.5\n"
+      "  vec3 lt = 2.0 * B * L;\n"
+      "  vec3 gt = 1.0 - 2.0 * (1.0 - B) * (1.0 - L);\n"
+      "  return mix(lt, gt, step(vec3(0.5), L));\n"
       "}\n"
       "void main() {\n"
       "  vec2 bg_uv = vec2(v_uv.x, 1.0 - (1.0 - v_uv.y) * u_clip_ratio);\n"
       "  vec3 bg = texture2D(u_tex, bg_uv).rgb;\n"
-      "  float bg_lum = dot(bg, vec3(0.2126, 0.7152, 0.0722));\n"
       "  vec3 col;\n"
       "  vec2 px_top = vec2(v_uv.x * u_size.x, (1.0 - v_uv.y) * u_size.y);\n"
-      "  if (u_quicklist > 0.5) {\n"
-      "    // EXACT Unity 7 Launcher Quicklist / Tooltip material (QuicklistView::UpdateTexture + CairoBaseWindow):\n"
-      "    //   light ~1.7px gaussian backdrop blur, black tint alpha 0.60, 4x4 white dot dither alpha 0.03\n"
-      "    //   at (0,0)+(2,2), top-center radial white highlight alpha 0.35 radius max(w,h)/1.6, then OVER blur.\n"
+      "  if (u_quicklist > 1.5) {\n"
+      "    // EXACT Unity 7 Launcher Tooltip material (Tooltip.cpp tint_dot_hl + CairoBaseWindow):\n"
+      "    //   ~1.73px gaussian blur, tint (0.074,0.074,0.074,0.80), radial white highlight alpha 0.80\n"
+      "    //   centered at (w/2, -hl_r/1.4) with hl_r = max(w+30,h+30)/1.3, premultiplied OVER blur.\n"
+      "    vec3 cc = vec3(0.074 * 0.80);\n"
+      "    float ca = 0.80;\n"
+      "    float hl_r = max(u_size.x + 30.0, u_size.y + 30.0) / 1.3;\n"
+      "    float hl_d = length(px_top - vec2(u_size.x * 0.5, -hl_r / 1.4));\n"
+      "    float ha = 0.80 * clamp(1.0 - hl_d / hl_r, 0.0, 1.0);\n"
+      "    cc = vec3(ha) + cc * (1.0 - ha);\n"
+      "    ca = ha + ca * (1.0 - ha);\n"
+      "    col = cc + bg * (1.0 - ca);\n"
+      "  } else if (u_quicklist > 0.5) {\n"
+      "    // EXACT Unity 7 Launcher Quicklist material (QuicklistView.cpp ql_tint_dot_hl + CairoBaseWindow):\n"
+      "    //   ~1.73px gaussian blur, black tint alpha 0.60, 4x4 white dot dither alpha 0.03 at (0,0)+(2,2),\n"
+      "    //   top-center radial white highlight alpha 0.35 centered 15px above box (_padding=15) with\n"
+      "    //   hl_r = max(w+30,h+30)/1.6, premultiplied OVER blur.\n"
       "    vec3 cc = vec3(0.0);\n"
       "    float ca = 0.60;\n"
       "    vec2 ip = floor(px_top);\n"
@@ -5351,17 +5365,18 @@ struct MuaBackdropBlurState
       "    float da = 0.03 * dot_on;\n"
       "    cc = vec3(da) + cc * (1.0 - da);\n"
       "    ca = da + ca * (1.0 - da);\n"
-      "    float hl_r = max(u_size.x, u_size.y) / 1.6;\n"
-      "    float hl_d = length(px_top - vec2(u_size.x * 0.5, 0.0));\n"
+      "    float hl_r = max(u_size.x + 30.0, u_size.y + 30.0) / 1.6;\n"
+      "    float hl_d = length(px_top - vec2(u_size.x * 0.5, -15.0));\n"
       "    float ha = 0.35 * clamp(1.0 - hl_d / hl_r, 0.0, 1.0);\n"
       "    cc = vec3(ha) + cc * (1.0 - ha);\n"
       "    ca = ha + ca * (1.0 - ha);\n"
       "    col = cc + bg * (1.0 - ca);\n"
       "  } else {\n"
-      "    // EXACT Unity 7 Dash material (OverlayRenderer / PanelView): sigma-5 gaussian blur of the backdrop,\n"
-      "    // LAYER_BLEND_MODE_OVERLAY with BGHash average colour, darken layer x0.9, then dash_sheen\n"
-      "    // (GL_DST_COLOR, GL_ONE => col += col * sheen).\n"
-      "    vec3 ov = blend_overlay(bg, u_chameleon.rgb);\n"
+      "    // EXACT Unity 7 Dash material (Nux QRP_GLSL_ColorLayerOverTexture + OverlayRenderer / PanelView):\n"
+      "    //   sigma-5 gaussian blur of backdrop,\n"
+      "    //   mix(bg, BlendOverlay(bg, avg.rgb), avg.a) [Nux _BlendOverlay branches on L < 0.5],\n"
+      "    //   darken layer x0.9, then dash_sheen (GL_DST_COLOR, GL_ONE => col += col * sheen).\n"
+      "    vec3 ov = mix(bg, blend_overlay(bg, u_chameleon.rgb), u_chameleon.a);\n"
       "    col = ov * 0.9;\n"
       "    if (u_sheen_size.x > 2.0 && px_top.x < u_sheen_size.x && px_top.y < u_sheen_size.y) {\n"
       "      float sh = texture2D(u_sheen_tex, px_top / u_sheen_size).a;\n"
@@ -5377,10 +5392,15 @@ struct MuaBackdropBlurState
       "    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - rad;\n"
       "    mask = clamp(0.5 - d, 0.0, 1.0);\n"
       "    if (u_top_only < 0.5) {\n"
-      "      if (u_quicklist > 0.5) {\n"
-      "        // Quicklist outline: 1px white alpha 0.40 (QuicklistView outline_color)\n"
+      "      if (u_quicklist > 1.5) {\n"
+      "        // Tooltip outline: 1px white alpha 0.15 (Tooltip.cpp outline_color)\n"
       "        float rim = smoothstep(-1.8, -0.7, d) * (1.0 - smoothstep(-0.3, 0.3, d));\n"
-      "        col = mix(col, vec3(1.0), rim * 0.40);\n"
+      "        col = mix(col, vec3(1.0), rim * 0.15);\n"
+      "      } else if (u_quicklist > 0.5) {\n"
+      "        // Quicklist outline: 1px white alpha 0.40 at top fading to 0.65x down sides (ql_compute_outline)\n"
+      "        float rim = smoothstep(-1.8, -0.7, d) * (1.0 - smoothstep(-0.3, 0.3, d));\n"
+      "        float side_fade = mix(1.0, 0.65, smoothstep(0.0, 24.0, px_top.y));\n"
+      "        col = mix(col, vec3(1.0), rim * 0.40 * side_fade);\n"
       "      } else {\n"
       "        float inner_ring = smoothstep(-2.2, -1.2, d) * (1.0 - smoothstep(-1.0, -0.2, d));\n"
       "        float outer_ring = smoothstep(-0.9, -0.1, d);\n"
@@ -5549,7 +5569,7 @@ void UnityWindow::UpdateMuaGlassProperty()
     mua_clip_h_ = 0;
 }
 
-void UnityScreen::paintMuaBackdropBlur(UnityWindow* uw, CompRect const& target_rect, CompRegion const& region, float opacity, float radius, bool top_only_corners, int clip_h, bool quicklist_style)
+void UnityScreen::paintMuaBackdropBlur(UnityWindow* uw, CompRect const& target_rect, CompRegion const& region, float opacity, float radius, bool top_only_corners, int clip_h, int popup_style)
 {
   if (!uw || !uw->window || opacity <= 0.01f || Settings::Instance().low_gfx() || clip_h == 1)
     return;
@@ -5643,7 +5663,7 @@ void UnityScreen::paintMuaBackdropBlur(UnityWindow* uw, CompRect const& target_r
 
   if (do_capture)
   {
-    st.ensureBuffers(cw, ch, quicklist_style);
+    st.ensureBuffers(cw, ch, popup_style > 0);
 
     if (uw->mua_blur_tex_ == 0)
       glGenTextures(1, &uw->mua_blur_tex_);
@@ -5688,7 +5708,7 @@ void UnityScreen::paintMuaBackdropBlur(UnityWindow* uw, CompRect const& target_r
 
     // Gaussian sigma in OUTPUT-pixel steps: Dash material = 5.0 full-res px (2.5 half-res px),
     // Quicklist material = ~1.73 full-res px (nux sigma 1.0 x 3 passes) rendered at full resolution.
-    const float blur_sigma = quicklist_style ? 1.73f : 2.5f;
+    const float blur_sigma = (popup_style > 0) ? 1.73f : 2.5f;
     (*GL::uniform1f)(st.blur_sigma_loc, blur_sigma);
 
     // Pass 1 (horizontal): source capture -> fbo_a (downsample + blur in one step)
@@ -5763,7 +5783,7 @@ void UnityScreen::paintMuaBackdropBlur(UnityWindow* uw, CompRect const& target_r
   (*GL::uniform1f)(st.comp_opacity_loc, opacity);
   (*GL::uniform1f)(st.comp_top_only_loc, top_only_corners ? 1.0f : 0.0f);
   (*GL::uniform1f)(st.comp_clip_ratio_loc, clip_ratio);
-  (*GL::uniform1f)(st.comp_quicklist_loc, quicklist_style ? 1.0f : 0.0f);
+  (*GL::uniform1f)(st.comp_quicklist_loc, static_cast<float>(popup_style));
   (*GL::enableVertexAttribArray)(st.comp_pos_loc);
   (*GL::enableVertexAttribArray)(st.comp_uv_loc);
   (*GL::vertexAttribPointer)(st.comp_pos_loc, 2, GL_FLOAT, GL_FALSE, 0, quad_pos);
