@@ -1,0 +1,1327 @@
+#!/usr/bin/env python3
+"""
+Unity Software Center — Modern Unity App (MUA)
+GNOME Software 3.x-inspired universal software center rendered in Unity 7.8
+Chameleon GPU Blurred Glass:
+  - Package-manager independent & flexible:
+      * Universal (when present): Flatpak (default), Snap
+      * Distro-native (auto-detected): APT/dpkg (Ubuntu/Debian), DNF/RPM (Fedora/RHEL),
+        Pacman (Arch), Zypper (openSUSE), APK (Alpine)
+  - Explore (Spotlight Carousel + Editor's Picks + GNOME Software 3.x Categories)
+  - Installed, Updates, Live Cross-Repo Search, and App Details with Source Switcher
+  - Full Unity Global Menu & Alt HUD support.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import threading
+import webbrowser
+from typing import Dict, List, Optional
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+for _p in (
+    "/opt/unity-7.8/lib/mua",
+    "/opt/unity-7.8/lib/unity-software",
+    os.path.join(_HERE, "..", "mua"),
+    _HERE,
+):
+    if os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango
+
+from backends import CATEGORIES, SPOTLIGHT_PALETTE, BackendManager, SoftwareApp
+from mua import (
+    MuaApplication,
+    MuaGlassCard,
+    MuaLensBar,
+    MuaSearchBar,
+    MuaSectionHeader,
+    MuaWindow,
+)
+
+
+SW_CSS = """
+.sw-header-bar {
+    padding: 4px 2px 8px 2px;
+}
+.sw-backend-pill {
+    background-color: rgba(255, 255, 255, 0.12);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    border-radius: 10px;
+    padding: 2px 9px;
+    font-size: 8.5pt;
+    font-weight: 600;
+    color: rgba(255, 255, 255, 0.92);
+}
+.sw-backend-pill-default {
+    background-color: rgba(221, 72, 20, 0.72);
+    border: 1px solid rgba(255, 160, 120, 0.55);
+    color: #ffffff;
+}
+.sw-spotlight {
+    border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.28);
+    padding: 18px 22px;
+    min-height: 150px;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.32);
+}
+.sw-spotlight-title {
+    font-size: 18pt;
+    font-weight: 700;
+    color: #ffffff;
+    text-shadow: 0 1px 4px rgba(0, 0, 0, 0.75);
+}
+.sw-spotlight-sub {
+    font-size: 10.5pt;
+    color: rgba(255, 255, 255, 0.92);
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.65);
+}
+.sw-spotlight-tag {
+    font-size: 8pt;
+    font-weight: 700;
+    letter-spacing: 1px;
+    color: rgba(255, 255, 255, 0.80);
+}
+.sw-dot {
+    min-width: 8px;
+    min-height: 8px;
+    padding: 0;
+    border-radius: 99px;
+    background-color: rgba(255, 255, 255, 0.32);
+    border: none;
+}
+.sw-dot-active {
+    min-width: 22px;
+    background-color: #ffffff;
+}
+.sw-app-card {
+    background-color: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 8px;
+    padding: 10px 12px;
+    transition: background-color 120ms ease, border-color 120ms ease;
+}
+.sw-app-card:hover {
+    background-color: rgba(255, 255, 255, 0.16);
+    border-color: rgba(255, 255, 255, 0.36);
+}
+.sw-cat-tile {
+    background-color: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 8px;
+    padding: 12px 14px;
+    transition: background-color 120ms ease, border-color 120ms ease;
+}
+.sw-cat-tile:hover {
+    background-color: rgba(255, 255, 255, 0.18);
+    border-color: rgba(255, 255, 255, 0.42);
+}
+.sw-badge-installed {
+    background-color: rgba(46, 204, 113, 0.28);
+    border: 1px solid rgba(46, 204, 113, 0.65);
+    border-radius: 8px;
+    padding: 1px 7px;
+    font-size: 8pt;
+    font-weight: 700;
+    color: #d4fce4;
+}
+.sw-badge-source {
+    background-color: rgba(0, 0, 0, 0.36);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    border-radius: 8px;
+    padding: 1px 7px;
+    font-size: 8pt;
+    font-weight: 600;
+    color: rgba(255, 255, 255, 0.88);
+}
+.sw-filter-btn {
+    background-color: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 14px;
+    padding: 3px 12px;
+    color: rgba(255, 255, 255, 0.88);
+    font-size: 9pt;
+}
+.sw-filter-btn:checked,
+.sw-filter-btn:hover {
+    background-color: rgba(221, 72, 20, 0.82);
+    border-color: rgba(255, 160, 120, 0.65);
+    color: #ffffff;
+}
+.sw-action-install {
+    background-color: #dd4814;
+    border: 1px solid rgba(255, 175, 140, 0.55);
+    border-radius: 6px;
+    padding: 6px 18px;
+    color: #ffffff;
+    font-weight: 700;
+}
+.sw-action-install:hover {
+    background-color: #e95420;
+}
+.sw-action-remove {
+    background-color: rgba(192, 57, 43, 0.78);
+    border: 1px solid rgba(255, 140, 130, 0.50);
+    border-radius: 6px;
+    padding: 6px 14px;
+    color: #ffffff;
+    font-weight: 600;
+}
+.sw-action-remove:hover {
+    background-color: rgba(231, 76, 60, 0.92);
+}
+.sw-action-open {
+    background-color: rgba(255, 255, 255, 0.16);
+    border: 1px solid rgba(255, 255, 255, 0.34);
+    border-radius: 6px;
+    padding: 6px 16px;
+    color: #ffffff;
+    font-weight: 600;
+}
+.sw-action-open:hover {
+    background-color: rgba(255, 255, 255, 0.26);
+}
+.sw-log-box {
+    background-color: rgba(0, 0, 0, 0.48);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 6px;
+    padding: 6px 10px;
+    font-family: monospace;
+    font-size: 8.5pt;
+    color: rgba(255, 255, 255, 0.88);
+}
+.sw-row {
+    background-color: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 8px;
+    padding: 10px 14px;
+}
+.sw-row:hover {
+    background-color: rgba(255, 255, 255, 0.13);
+}
+"""
+
+
+def _install_sw_css():
+    prov = Gtk.CssProvider()
+    prov.load_from_data(SW_CSS.encode("utf-8"))
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 5
+    )
+
+
+def _make_app_icon(app: SoftwareApp, size: int = 48) -> Gtk.Image:
+    if app.icon_path and os.path.isfile(app.icon_path):
+        try:
+            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(app.icon_path, size, size, True)
+            return Gtk.Image.new_from_pixbuf(pb)
+        except Exception:
+            pass
+    theme = Gtk.IconTheme.get_default()
+    for cand in (app.icon_name, app.pkg_name, app.id.removesuffix(".desktop"), "application-x-executable"):
+        if cand and theme.has_icon(cand):
+            img = Gtk.Image.new_from_icon_name(cand, Gtk.IconSize.DIALOG)
+            img.set_pixel_size(size)
+            return img
+    img = Gtk.Image.new_from_icon_name("application-x-executable", Gtk.IconSize.DIALOG)
+    img.set_pixel_size(size)
+    return img
+
+
+class _SectionHeader(Gtk.Box):
+    """Dash-style section header whose title can be updated dynamically."""
+
+    def __init__(self, title: str, icon: Optional[str] = None):
+        super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.set_margin_top(6)
+        self.set_margin_bottom(4)
+        if icon:
+            ic = Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.MENU)
+            ic.set_pixel_size(18)
+            self.pack_start(ic, False, False, 0)
+        self._lbl = Gtk.Label(label=title, xalign=0.0)
+        self._lbl.get_style_context().add_class("mua-section-title")
+        self.pack_start(self._lbl, False, False, 0)
+
+    def set_title(self, title: str):
+        self._lbl.set_text(title)
+
+
+class SoftwareWindow(MuaWindow):
+    def __init__(self, app: MuaApplication, initial_tab: str = "explore", initial_file: Optional[str] = None):
+        super().__init__(app, title="Software", width=1020, height=700)
+        _install_sw_css()
+
+        self.mgr = BackendManager()
+        self.spotlight_apps: List[SoftwareApp] = []
+        self.spotlight_idx: int = 0
+        self.spotlight_timer_id: Optional[int] = None
+        self.installed_cache: List[SoftwareApp] = []
+        self.updates_cache: List[SoftwareApp] = []
+        self.search_cache: List[SoftwareApp] = []
+        self.category_cache: List[SoftwareApp] = []
+        self.active_source_filter: str = "all"
+        self.nav_history: List[str] = []
+        self.current_detail_app: Optional[SoftwareApp] = None
+        self._busy_ops: Dict[str, bool] = {}
+        self._search_debounce_id: Optional[int] = None
+
+        self._build_global_menu()
+        self._build_layout()
+        self._start_initial_load(initial_tab, initial_file)
+
+    # ── Unity Global Menu & HUD ───────────────────────────────────────────
+    def _build_global_menu(self):
+        self.add_menu(
+            "_File",
+            [
+                ("_Refresh Catalog", self._refresh_all, "<Control>r"),
+                None,
+                ("_Quit", self.close, "<Control>q"),
+            ],
+        )
+        self.add_menu(
+            "_View",
+            [
+                ("_Explore", lambda: self._switch_lens("explore"), "<Alt>1"),
+                ("_Installed", lambda: self._switch_lens("installed"), "<Alt>2"),
+                ("_Updates", lambda: self._switch_lens("updates"), "<Alt>3"),
+                None,
+                ("_Search", self._focus_search, "<Control>f"),
+            ],
+        )
+        self.add_menu(
+            "_Packages",
+            [
+                ("_Check for Updates", lambda: self._load_updates(force=True), "<Control><Shift>u"),
+                ("Update _All Packages", self._run_update_all),
+            ],
+        )
+
+    # ── Layout ────────────────────────────────────────────────────────────
+    def _build_layout(self):
+        self.body_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.body_box.set_margin_start(14)
+        self.body_box.set_margin_end(14)
+        self.body_box.set_margin_top(6)
+        self.body_box.set_margin_bottom(6)
+        self.content_area.pack_start(self.body_box, True, True, 0)
+
+        # Top control bar: Back button, Search bar, Active backends pills, Refresh
+        top_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        top_bar.get_style_context().add_class("sw-header-bar")
+
+        self.back_btn = Gtk.Button()
+        self.back_btn.set_image(Gtk.Image.new_from_icon_name("go-previous-symbolic", Gtk.IconSize.BUTTON))
+        self.back_btn.set_tooltip_text("Back")
+        self.back_btn.get_style_context().add_class("sw-action-open")
+        self.back_btn.connect("clicked", lambda *_: self._go_back())
+        self.back_btn.set_no_show_all(True)
+        self.back_btn.hide()
+        top_bar.pack_start(self.back_btn, False, False, 0)
+
+        self.search_bar = MuaSearchBar(
+            placeholder="Search apps across repos (Flatpak, Snap, System)...",
+            on_changed=self._on_search_changed,
+        )
+        self.search_bar.entry.connect("activate", self._on_search_activate)
+        top_bar.pack_start(self.search_bar, True, True, 0)
+
+        # Active backend pills
+        pills_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+        for idx, b in enumerate(self.mgr.backends):
+            lbl = Gtk.Label(label=b.short_label)
+            ctx = lbl.get_style_context()
+            ctx.add_class("sw-backend-pill")
+            if idx == 0:
+                ctx.add_class("sw-backend-pill-default")
+                lbl.set_tooltip_text(f"Default source: {b.display_name}")
+            else:
+                lbl.set_tooltip_text(f"Active source: {b.display_name}")
+            pills_box.pack_start(lbl, False, False, 0)
+        top_bar.pack_end(pills_box, False, False, 0)
+
+        refresh_btn = Gtk.Button()
+        refresh_btn.set_image(Gtk.Image.new_from_icon_name("view-refresh-symbolic", Gtk.IconSize.BUTTON))
+        refresh_btn.set_tooltip_text("Refresh package repositories")
+        refresh_btn.get_style_context().add_class("sw-action-open")
+        refresh_btn.connect("clicked", lambda *_: self._refresh_all())
+        top_bar.pack_end(refresh_btn, False, False, 0)
+
+        self.body_box.pack_start(top_bar, False, False, 0)
+
+        # Global operation status strip (hidden when idle)
+        self.status_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.status_bar.get_style_context().add_class("sw-log-box")
+        self.status_spinner = Gtk.Spinner()
+        self.status_label = Gtk.Label(label="")
+        self.status_label.set_xalign(0.0)
+        self.status_label.set_ellipsize(Pango.EllipsizeMode.END)
+        self.status_bar.pack_start(self.status_spinner, False, False, 0)
+        self.status_bar.pack_start(self.status_label, True, True, 0)
+        self.status_bar.set_no_show_all(True)
+        self.status_bar.hide()
+        self.body_box.pack_start(self.status_bar, False, False, 4)
+
+        # Main view stack
+        self.stack = Gtk.Stack()
+        self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.stack.set_transition_duration(150)
+
+        self.stack.add_named(self._build_explore_page(), "explore")
+        self.stack.add_named(self._build_installed_page(), "installed")
+        self.stack.add_named(self._build_updates_page(), "updates")
+        self.stack.add_named(self._build_search_page(), "search")
+        self.stack.add_named(self._build_category_page(), "category")
+        self.stack.add_named(self._build_details_page(), "details")
+
+        self.body_box.pack_start(self.stack, True, True, 0)
+
+        # Bottom Dash-style Lens Bar (GNOME Software 3.x main sections)
+        self.lens_bar = MuaLensBar(
+            [
+                ("explore", "Explore", "system-software-install-symbolic"),
+                ("installed", "Installed", "emblem-default-symbolic"),
+                ("updates", "Updates", "software-update-available-symbolic"),
+                ("search", "Search", "system-search-symbolic"),
+            ],
+            on_select=self._on_lens_selected,
+        )
+        self.set_lens_bar(self.lens_bar)
+
+    def _scrolled(self, child: Gtk.Widget) -> Gtk.ScrolledWindow:
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sw.add(child)
+        return sw
+
+    # ── Page 1: Explore (GNOME Software 3.x Spotlight + Picks + Categories) ──
+    def _build_explore_page(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        box.set_margin_top(4)
+        box.set_margin_bottom(14)
+
+        # Spotlight Hero Container
+        self.spotlight_frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.spotlight_card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=18)
+        self.spotlight_card.get_style_context().add_class("sw-spotlight")
+        self.spotlight_css_prov = Gtk.CssProvider()
+        self.spotlight_card.get_style_context().add_provider(
+            self.spotlight_css_prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 10
+        )
+
+        prev_btn = Gtk.Button()
+        prev_btn.set_image(Gtk.Image.new_from_icon_name("go-previous-symbolic", Gtk.IconSize.BUTTON))
+        prev_btn.set_relief(Gtk.ReliefStyle.NONE)
+        prev_btn.set_valign(Gtk.Align.CENTER)
+        prev_btn.connect("clicked", lambda *_: self._step_spotlight(-1))
+        self.spotlight_card.pack_start(prev_btn, False, False, 0)
+
+        self.spotlight_icon_holder = Gtk.Box()
+        self.spotlight_icon_holder.set_valign(Gtk.Align.CENTER)
+        self.spotlight_card.pack_start(self.spotlight_icon_holder, False, False, 0)
+
+        info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        info.set_valign(Gtk.Align.CENTER)
+        tag = Gtk.Label(label="SPOTLIGHT")
+        tag.set_xalign(0.0)
+        tag.get_style_context().add_class("sw-spotlight-tag")
+        info.pack_start(tag, False, False, 0)
+
+        self.spotlight_title = Gtk.Label(label="Loading software catalog...")
+        self.spotlight_title.set_xalign(0.0)
+        self.spotlight_title.set_ellipsize(Pango.EllipsizeMode.END)
+        self.spotlight_title.get_style_context().add_class("sw-spotlight-title")
+        info.pack_start(self.spotlight_title, False, False, 0)
+
+        self.spotlight_sub = Gtk.Label(label="Discover applications across Flatpak, Snap, and your system repos.")
+        self.spotlight_sub.set_xalign(0.0)
+        self.spotlight_sub.set_line_wrap(True)
+        self.spotlight_sub.set_max_width_chars(62)
+        self.spotlight_sub.get_style_context().add_class("sw-spotlight-sub")
+        info.pack_start(self.spotlight_sub, False, False, 0)
+
+        cta_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        cta_row.set_margin_top(6)
+        self.spotlight_source_lbl = Gtk.Label(label="")
+        self.spotlight_source_lbl.get_style_context().add_class("sw-badge-source")
+        cta_row.pack_start(self.spotlight_source_lbl, False, False, 0)
+
+        self.spotlight_cta = Gtk.Button(label="View Details")
+        self.spotlight_cta.get_style_context().add_class("sw-action-install")
+        self.spotlight_cta.connect("clicked", self._on_spotlight_open)
+        cta_row.pack_start(self.spotlight_cta, False, False, 0)
+        info.pack_start(cta_row, False, False, 0)
+
+        self.spotlight_card.pack_start(info, True, True, 0)
+
+        next_btn = Gtk.Button()
+        next_btn.set_image(Gtk.Image.new_from_icon_name("go-next-symbolic", Gtk.IconSize.BUTTON))
+        next_btn.set_relief(Gtk.ReliefStyle.NONE)
+        next_btn.set_valign(Gtk.Align.CENTER)
+        next_btn.connect("clicked", lambda *_: self._step_spotlight(1))
+        self.spotlight_card.pack_end(next_btn, False, False, 0)
+
+        self.spotlight_frame.pack_start(self.spotlight_card, False, False, 0)
+
+        self.spotlight_dots = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.spotlight_dots.set_halign(Gtk.Align.CENTER)
+        self.spotlight_frame.pack_start(self.spotlight_dots, False, False, 0)
+        box.pack_start(self.spotlight_frame, False, False, 0)
+
+        # Editor's Picks (GNOME Software 3.x)
+        box.pack_start(MuaSectionHeader("Editor's Picks"), False, False, 0)
+        self.picks_flow = Gtk.FlowBox()
+        self.picks_flow.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.picks_flow.set_homogeneous(True)
+        self.picks_flow.set_min_children_per_line(2)
+        self.picks_flow.set_max_children_per_line(3)
+        self.picks_flow.set_row_spacing(10)
+        self.picks_flow.set_column_spacing(10)
+        box.pack_start(self.picks_flow, False, False, 0)
+
+        # Categories Grid (GNOME Software 3.x 3-column grid)
+        box.pack_start(MuaSectionHeader("Categories"), False, False, 0)
+        cat_flow = Gtk.FlowBox()
+        cat_flow.set_selection_mode(Gtk.SelectionMode.NONE)
+        cat_flow.set_homogeneous(True)
+        cat_flow.set_min_children_per_line(3)
+        cat_flow.set_max_children_per_line(3)
+        cat_flow.set_row_spacing(10)
+        cat_flow.set_column_spacing(10)
+
+        for cat_id, title, icon_name, _accent in CATEGORIES:
+            btn = Gtk.Button()
+            btn.set_relief(Gtk.ReliefStyle.NONE)
+            btn.get_style_context().add_class("sw-cat-tile")
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            ic = Gtk.Image.new_from_icon_name(icon_name, Gtk.IconSize.LARGE_TOOLBAR)
+            ic.set_pixel_size(24)
+            lbl = Gtk.Label(label=title)
+            lbl.set_xalign(0.0)
+            lbl.set_markup(f"<b>{GLib.markup_escape_text(title)}</b>")
+            row.pack_start(ic, False, False, 0)
+            row.pack_start(lbl, True, True, 0)
+            btn.add(row)
+            btn.connect("clicked", lambda _b, cid=cat_id, t=title: self._open_category(cid, t))
+            cat_flow.add(btn)
+
+        box.pack_start(cat_flow, False, False, 0)
+        return self._scrolled(box)
+
+    # ── Page 2: Installed ─────────────────────────────────────────────────
+    def _build_installed_page(self) -> Gtk.Widget:
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.installed_header = _SectionHeader("Installed Applications")
+        hdr.pack_start(self.installed_header, True, True, 0)
+        self.installed_filters = self._make_source_filter_bar(self._render_installed)
+        hdr.pack_end(self.installed_filters, False, False, 0)
+        outer.pack_start(hdr, False, False, 0)
+
+        self.installed_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        outer.pack_start(self._scrolled(self.installed_list), True, True, 0)
+        return outer
+
+    # ── Page 3: Updates ───────────────────────────────────────────────────
+    def _build_updates_page(self) -> Gtk.Widget:
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.updates_header = _SectionHeader("Software Updates")
+        hdr.pack_start(self.updates_header, True, True, 0)
+
+        chk_btn = Gtk.Button(label="Check for Updates")
+        chk_btn.get_style_context().add_class("sw-action-open")
+        chk_btn.connect("clicked", lambda *_: self._load_updates(force=True))
+        hdr.pack_end(chk_btn, False, False, 0)
+
+        self.update_all_btn = Gtk.Button(label="Update All")
+        self.update_all_btn.get_style_context().add_class("sw-action-install")
+        self.update_all_btn.connect("clicked", lambda *_: self._run_update_all())
+        hdr.pack_end(self.update_all_btn, False, False, 0)
+
+        outer.pack_start(hdr, False, False, 0)
+
+        self.updates_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        outer.pack_start(self._scrolled(self.updates_list), True, True, 0)
+        return outer
+
+    # ── Page 4: Search ────────────────────────────────────────────────────
+    def _build_search_page(self) -> Gtk.Widget:
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.search_header = _SectionHeader("Search Software")
+        hdr.pack_start(self.search_header, True, True, 0)
+        self.search_filters = self._make_source_filter_bar(self._render_search_results)
+        hdr.pack_end(self.search_filters, False, False, 0)
+        outer.pack_start(hdr, False, False, 0)
+
+        self.search_flow = Gtk.FlowBox()
+        self.search_flow.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.search_flow.set_homogeneous(True)
+        self.search_flow.set_min_children_per_line(2)
+        self.search_flow.set_max_children_per_line(3)
+        self.search_flow.set_row_spacing(10)
+        self.search_flow.set_column_spacing(10)
+
+        self.search_empty = Gtk.Label(label="Type in the search bar above to find apps across all active repositories.")
+        self.search_empty.set_opacity(0.72)
+        self.search_empty.set_margin_top(30)
+
+        sbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        sbox.pack_start(self.search_empty, False, False, 0)
+        sbox.pack_start(self.search_flow, False, False, 0)
+        outer.pack_start(self._scrolled(sbox), True, True, 0)
+        return outer
+
+    # ── Page 5: Category View ─────────────────────────────────────────────
+    def _build_category_page(self) -> Gtk.Widget:
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.category_header = _SectionHeader("Category")
+        hdr.pack_start(self.category_header, True, True, 0)
+        self.category_filters = self._make_source_filter_bar(self._render_category)
+        hdr.pack_end(self.category_filters, False, False, 0)
+        outer.pack_start(hdr, False, False, 0)
+
+        self.category_flow = Gtk.FlowBox()
+        self.category_flow.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.category_flow.set_homogeneous(True)
+        self.category_flow.set_min_children_per_line(2)
+        self.category_flow.set_max_children_per_line(3)
+        self.category_flow.set_row_spacing(10)
+        self.category_flow.set_column_spacing(10)
+        outer.pack_start(self._scrolled(self.category_flow), True, True, 0)
+        return outer
+
+    # ── Page 6: App Details (GNOME Software 3.x Details Layout) ───────────
+    def _build_details_page(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        box.set_margin_top(6)
+        box.set_margin_bottom(16)
+
+        # Header Card
+        hdr_card = MuaGlassCard()
+        hdr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+
+        self.detail_icon_box = Gtk.Box()
+        self.detail_icon_box.set_valign(Gtk.Align.CENTER)
+        hdr_row.pack_start(self.detail_icon_box, False, False, 0)
+
+        title_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        title_col.set_valign(Gtk.Align.CENTER)
+        self.detail_name = Gtk.Label(label="")
+        self.detail_name.set_xalign(0.0)
+        self.detail_summary = Gtk.Label(label="")
+        self.detail_summary.set_xalign(0.0)
+        self.detail_summary.set_line_wrap(True)
+        self.detail_summary.set_opacity(0.86)
+        title_col.pack_start(self.detail_name, False, False, 0)
+        title_col.pack_start(self.detail_summary, False, False, 0)
+
+        # Source selector row
+        src_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        src_row.set_margin_top(4)
+        src_lbl = Gtk.Label(label="Source:")
+        src_lbl.set_opacity(0.75)
+        self.detail_source_combo = Gtk.ComboBoxText()
+        self.detail_source_combo.connect("changed", self._on_detail_source_changed)
+        src_row.pack_start(src_lbl, False, False, 0)
+        src_row.pack_start(self.detail_source_combo, False, False, 0)
+        title_col.pack_start(src_row, False, False, 0)
+        hdr_row.pack_start(title_col, True, True, 0)
+
+        # Action buttons
+        act_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        act_box.set_valign(Gtk.Align.CENTER)
+        self.detail_open_btn = Gtk.Button(label="Open")
+        self.detail_open_btn.get_style_context().add_class("sw-action-open")
+        self.detail_open_btn.connect("clicked", lambda *_: self._launch_current_detail())
+        self.detail_install_btn = Gtk.Button(label="Install")
+        self.detail_install_btn.get_style_context().add_class("sw-action-install")
+        self.detail_install_btn.connect("clicked", lambda *_: self._install_current_detail())
+        self.detail_remove_btn = Gtk.Button(label="Remove")
+        self.detail_remove_btn.get_style_context().add_class("sw-action-remove")
+        self.detail_remove_btn.connect("clicked", lambda *_: self._remove_current_detail())
+        act_box.pack_start(self.detail_open_btn, False, False, 0)
+        act_box.pack_start(self.detail_install_btn, False, False, 0)
+        act_box.pack_start(self.detail_remove_btn, False, False, 0)
+        hdr_row.pack_end(act_box, False, False, 0)
+
+        hdr_card.pack_start(hdr_row, False, False, 0)
+        box.pack_start(hdr_card, False, False, 0)
+
+        # Live operation log (visible during install/remove)
+        self.detail_log_view = Gtk.Label(label="")
+        self.detail_log_view.set_xalign(0.0)
+        self.detail_log_view.set_line_wrap(True)
+        self.detail_log_view.set_selectable(True)
+        self.detail_log_view.get_style_context().add_class("sw-log-box")
+        self.detail_log_view.set_no_show_all(True)
+        self.detail_log_view.hide()
+        box.pack_start(self.detail_log_view, False, False, 0)
+
+        # Description card
+        desc_card = MuaGlassCard()
+        desc_card.pack_start(MuaSectionHeader("Description"), False, False, 0)
+        self.detail_desc = Gtk.Label(label="")
+        self.detail_desc.set_xalign(0.0)
+        self.detail_desc.set_line_wrap(True)
+        self.detail_desc.set_selectable(True)
+        self.detail_desc.set_margin_top(6)
+        desc_card.pack_start(self.detail_desc, False, False, 0)
+        box.pack_start(desc_card, False, False, 0)
+
+        # Metadata card
+        meta_card = MuaGlassCard()
+        meta_card.pack_start(MuaSectionHeader("Details"), False, False, 0)
+        self.detail_meta_grid = Gtk.Grid()
+        self.detail_meta_grid.set_row_spacing(6)
+        self.detail_meta_grid.set_column_spacing(18)
+        self.detail_meta_grid.set_margin_top(6)
+        meta_card.pack_start(self.detail_meta_grid, False, False, 0)
+        box.pack_start(meta_card, False, False, 0)
+
+        return self._scrolled(box)
+
+    # ── Shared UI helpers ─────────────────────────────────────────────────
+    def _make_source_filter_bar(self, on_change) -> Gtk.Box:
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        first = None
+        items = [("all", "All")] + [(b.backend_id, b.short_label) for b in self.mgr.backends]
+        for bid, label in items:
+            btn = Gtk.RadioButton.new_with_label_from_widget(first, label)
+            btn.set_mode(False)
+            btn.get_style_context().add_class("sw-filter-btn")
+            if first is None:
+                first = btn
+                btn.set_active(True)
+
+            def _toggled(b_widget, b_id=bid):
+                if b_widget.get_active():
+                    self.active_source_filter = b_id
+                    on_change()
+
+            btn.connect("toggled", _toggled)
+            box.pack_start(btn, False, False, 0)
+        return box
+
+    def _clear_container(self, container: Gtk.Container):
+        for ch in list(container.get_children()):
+            container.remove(ch)
+
+    def _set_status(self, text: str, busy: bool = False):
+        def _apply():
+            if not text:
+                self.status_spinner.stop()
+                self.status_bar.hide()
+            else:
+                self.status_label.set_text(text)
+                self.status_bar.show()
+                self.status_label.show()
+                if busy:
+                    self.status_spinner.show()
+                    self.status_spinner.start()
+                else:
+                    self.status_spinner.stop()
+                    self.status_spinner.hide()
+            return False
+
+        GLib.idle_add(_apply)
+
+    def _make_app_card(self, app: SoftwareApp) -> Gtk.Button:
+        btn = Gtk.Button()
+        btn.set_relief(Gtk.ReliefStyle.NONE)
+        btn.get_style_context().add_class("sw-app-card")
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+
+        ic = _make_app_icon(app, 48)
+        ic.set_valign(Gtk.Align.CENTER)
+        row.pack_start(ic, False, False, 0)
+
+        col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        col.set_valign(Gtk.Align.CENTER)
+
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        name_lbl = Gtk.Label()
+        name_lbl.set_markup(f"<b>{GLib.markup_escape_text(app.name)}</b>")
+        name_lbl.set_xalign(0.0)
+        name_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        top.pack_start(name_lbl, True, True, 0)
+        if app.installed:
+            inst = Gtk.Label(label="Installed")
+            inst.get_style_context().add_class("sw-badge-installed")
+            top.pack_end(inst, False, False, 0)
+        col.pack_start(top, False, False, 0)
+
+        sum_lbl = Gtk.Label(label=app.summary or app.pkg_name)
+        sum_lbl.set_xalign(0.0)
+        sum_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        sum_lbl.set_opacity(0.80)
+        col.pack_start(sum_lbl, False, False, 0)
+
+        src = Gtk.Label(label=app.source)
+        src.set_xalign(0.0)
+        src.set_halign(Gtk.Align.START)
+        src.get_style_context().add_class("sw-badge-source")
+        col.pack_start(src, False, False, 0)
+
+        row.pack_start(col, True, True, 0)
+        btn.add(row)
+        btn.connect("clicked", lambda _b, a=app: self._open_details(a))
+        return btn
+
+    # ── Navigation ────────────────────────────────────────────────────────
+    def _on_lens_selected(self, lens_id: str):
+        self.nav_history.clear()
+        self.back_btn.hide()
+        self.stack.set_visible_child_name(lens_id)
+        if lens_id == "installed" and not self.installed_cache:
+            self._load_installed()
+        elif lens_id == "updates" and not self.updates_cache:
+            self._load_updates()
+        elif lens_id == "search":
+            self.search_bar.entry.grab_focus()
+
+    def _switch_lens(self, lens_id: str):
+        self.lens_bar.select(lens_id)
+
+    def _focus_search(self):
+        self._switch_lens("search")
+
+    def _push_page(self, page_name: str):
+        cur = self.stack.get_visible_child_name()
+        if cur and cur != page_name:
+            self.nav_history.append(cur)
+        self.back_btn.show()
+        self.stack.set_visible_child_name(page_name)
+
+    def _go_back(self):
+        if self.nav_history:
+            prev = self.nav_history.pop()
+            self.stack.set_visible_child_name(prev)
+            if not self.nav_history:
+                self.back_btn.hide()
+        else:
+            self.back_btn.hide()
+            self.stack.set_visible_child_name("explore")
+
+    # ── Initial & Background Loading ──────────────────────────────────────
+    def _start_initial_load(self, initial_tab: str, initial_file: Optional[str]):
+        if initial_file and os.path.isfile(initial_file):
+            ext = os.path.splitext(initial_file)[1].lower()
+            bid = "flatpak" if ext == ".flatpakref" else ("dnf" if ext == ".rpm" else "apt")
+            local_app = SoftwareApp(
+                id=os.path.basename(initial_file),
+                pkg_name=initial_file,
+                name=os.path.basename(initial_file),
+                summary=f"Local package file ({ext})",
+                description=f"Install local package: {initial_file}",
+                source=f"Local {ext.lstrip('.').upper()}",
+                backend_id=bid,
+            )
+            self._open_details(local_app)
+        elif initial_tab in ("explore", "installed", "updates", "search"):
+            self._switch_lens(initial_tab)
+
+        self._load_explore()
+
+    def _load_explore(self, force: bool = False):
+        self._set_status("Loading application catalog...", busy=True)
+
+        def _worker():
+            self.mgr.get_catalog(force=force)
+            spotlight, picks = self.mgr.get_spotlight_and_picks()
+            GLib.idle_add(self._populate_explore, spotlight, picks)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _populate_explore(self, spotlight: List[SoftwareApp], picks: List[SoftwareApp]):
+        self._set_status("")
+        self.spotlight_apps = spotlight
+        self.spotlight_idx = 0
+        self._render_spotlight()
+
+        if self.spotlight_timer_id:
+            GLib.source_remove(self.spotlight_timer_id)
+        if len(spotlight) > 1:
+            self.spotlight_timer_id = GLib.timeout_add_seconds(7, self._auto_step_spotlight)
+
+        self._clear_container(self.picks_flow)
+        for app in picks:
+            self.picks_flow.add(self._make_app_card(app))
+        self.picks_flow.show_all()
+        return False
+
+    def _auto_step_spotlight(self):
+        if self.stack.get_visible_child_name() == "explore" and len(self.spotlight_apps) > 1:
+            self._step_spotlight(1)
+        return True
+
+    def _step_spotlight(self, delta: int):
+        if not self.spotlight_apps:
+            return
+        self.spotlight_idx = (self.spotlight_idx + delta) % len(self.spotlight_apps)
+        self._render_spotlight()
+
+    def _render_spotlight(self):
+        if not self.spotlight_apps:
+            self.spotlight_title.set_text("No apps found in local catalog")
+            self.spotlight_sub.set_text("Click Refresh to sync your repositories.")
+            return
+        app = self.spotlight_apps[self.spotlight_idx]
+        c1, c2 = SPOTLIGHT_PALETTE[self.spotlight_idx % len(SPOTLIGHT_PALETTE)]
+        css = f".sw-spotlight {{ background-image: linear-gradient(125deg, alpha({c1}, 0.82), alpha({c2}, 0.92)); }}"
+        self.spotlight_css_prov.load_from_data(css.encode("utf-8"))
+
+        self._clear_container(self.spotlight_icon_holder)
+        self.spotlight_icon_holder.pack_start(_make_app_icon(app, 72), False, False, 0)
+        self.spotlight_icon_holder.show_all()
+
+        self.spotlight_title.set_text(app.name)
+        self.spotlight_sub.set_text(app.summary or app.description[:140])
+        self.spotlight_source_lbl.set_text(app.source)
+        self.spotlight_cta.set_label("Open / Details" if app.installed else "View & Install")
+
+        self._clear_container(self.spotlight_dots)
+        for i in range(len(self.spotlight_apps)):
+            d = Gtk.Button()
+            d.get_style_context().add_class("sw-dot")
+            if i == self.spotlight_idx:
+                d.get_style_context().add_class("sw-dot-active")
+            d.connect("clicked", lambda _b, idx=i: self._jump_spotlight(idx))
+            self.spotlight_dots.pack_start(d, False, False, 0)
+        self.spotlight_dots.show_all()
+
+    def _jump_spotlight(self, idx: int):
+        self.spotlight_idx = idx
+        self._render_spotlight()
+
+    def _on_spotlight_open(self, *_args):
+        if self.spotlight_apps:
+            self._open_details(self.spotlight_apps[self.spotlight_idx])
+
+    # ── Category View ─────────────────────────────────────────────────────
+    def _open_category(self, cat_id: str, title: str):
+        self.category_header.set_title(title)
+        self.active_source_filter = "all"
+        self._push_page("category")
+        self._set_status(f"Loading {title}...", busy=True)
+
+        def _worker():
+            apps = self.mgr.get_category_apps(cat_id)
+            GLib.idle_add(self._set_category_apps, apps)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _set_category_apps(self, apps: List[SoftwareApp]):
+        self.category_cache = apps
+        self._set_status("")
+        self._render_category()
+        return False
+
+    def _render_category(self):
+        self._clear_container(self.category_flow)
+        items = [
+            a
+            for a in self.category_cache
+            if self.active_source_filter == "all" or a.backend_id == self.active_source_filter
+        ]
+        for app in items[:120]:
+            self.category_flow.add(self._make_app_card(app))
+        self.category_flow.show_all()
+
+    # ── Installed View ────────────────────────────────────────────────────
+    def _load_installed(self):
+        self._set_status("Scanning installed applications...", busy=True)
+
+        def _worker():
+            apps = self.mgr.get_installed()
+            GLib.idle_add(self._set_installed_apps, apps)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _set_installed_apps(self, apps: List[SoftwareApp]):
+        self.installed_cache = apps
+        self._set_status("")
+        self._render_installed()
+        return False
+
+    def _render_installed(self):
+        self._clear_container(self.installed_list)
+        items = [
+            a
+            for a in self.installed_cache
+            if self.active_source_filter == "all" or a.backend_id == self.active_source_filter
+        ]
+        self.installed_header.set_title(f"Installed Applications ({len(items)})")
+        if not items:
+            lbl = Gtk.Label(label="No installed applications match this filter.")
+            lbl.set_opacity(0.72)
+            lbl.set_margin_top(24)
+            self.installed_list.pack_start(lbl, False, False, 0)
+        for app in items[:250]:
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            row.get_style_context().add_class("sw-row")
+            row.pack_start(_make_app_icon(app, 36), False, False, 0)
+
+            info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            t = Gtk.Label()
+            t.set_markup(f"<b>{GLib.markup_escape_text(app.name)}</b>  <span alpha='70%'>{GLib.markup_escape_text(app.version)}</span>")
+            t.set_xalign(0.0)
+            s = Gtk.Label(label=app.summary or app.pkg_name)
+            s.set_xalign(0.0)
+            s.set_ellipsize(Pango.EllipsizeMode.END)
+            s.set_opacity(0.78)
+            info.pack_start(t, False, False, 0)
+            info.pack_start(s, False, False, 0)
+            row.pack_start(info, True, True, 0)
+
+            src = Gtk.Label(label=app.source)
+            src.get_style_context().add_class("sw-badge-source")
+            src.set_valign(Gtk.Align.CENTER)
+            row.pack_start(src, False, False, 4)
+
+            det_btn = Gtk.Button(label="Details")
+            det_btn.get_style_context().add_class("sw-action-open")
+            det_btn.connect("clicked", lambda _b, a=app: self._open_details(a))
+            row.pack_end(det_btn, False, False, 0)
+
+            rm_btn = Gtk.Button(label="Remove")
+            rm_btn.get_style_context().add_class("sw-action-remove")
+            rm_btn.connect("clicked", lambda _b, a=app: self._run_package_op("uninstall", a))
+            row.pack_end(rm_btn, False, False, 0)
+
+            self.installed_list.pack_start(row, False, False, 0)
+        self.installed_list.show_all()
+
+    # ── Updates View ──────────────────────────────────────────────────────
+    def _load_updates(self, force: bool = False):
+        self._set_status("Checking for updates across active backends...", busy=True)
+
+        def _worker():
+            if force:
+                self.mgr.refresh_all(progress_cb=lambda m: self._set_status(m, busy=True))
+            ups = self.mgr.get_updates()
+            GLib.idle_add(self._set_updates, ups)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _set_updates(self, ups: List[SoftwareApp]):
+        self.updates_cache = ups
+        self._set_status("")
+        self._clear_container(self.updates_list)
+        self.updates_header.set_title(f"Software Updates ({len(ups)})")
+        self.update_all_btn.set_sensitive(len(ups) > 0)
+
+        if not ups:
+            card = MuaGlassCard()
+            ok_lbl = Gtk.Label()
+            ok_lbl.set_markup("<b>Software is up to date</b>\n<span alpha='75%'>All active repositories (Flatpak, Snap, System) have no pending updates.</span>")
+            ok_lbl.set_justify(Gtk.Justification.CENTER)
+            ok_lbl.set_margin_top(18)
+            ok_lbl.set_margin_bottom(18)
+            card.pack_start(ok_lbl, False, False, 0)
+            self.updates_list.pack_start(card, False, False, 0)
+        else:
+            for app in ups:
+                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+                row.get_style_context().add_class("sw-row")
+                row.pack_start(_make_app_icon(app, 36), False, False, 0)
+
+                info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                ver_txt = f"{app.version} → {app.update_version}" if app.version else app.update_version
+                t = Gtk.Label()
+                t.set_markup(f"<b>{GLib.markup_escape_text(app.name)}</b>  <span alpha='75%'>{GLib.markup_escape_text(ver_txt)}</span>")
+                t.set_xalign(0.0)
+                s = Gtk.Label(label=app.summary or app.pkg_name)
+                s.set_xalign(0.0)
+                s.set_ellipsize(Pango.EllipsizeMode.END)
+                s.set_opacity(0.78)
+                info.pack_start(t, False, False, 0)
+                info.pack_start(s, False, False, 0)
+                row.pack_start(info, True, True, 0)
+
+                src = Gtk.Label(label=app.source)
+                src.get_style_context().add_class("sw-badge-source")
+                src.set_valign(Gtk.Align.CENTER)
+                row.pack_start(src, False, False, 4)
+
+                up_btn = Gtk.Button(label="Update")
+                up_btn.get_style_context().add_class("sw-action-install")
+                up_btn.connect("clicked", lambda _b, a=app: self._run_package_op("update", a))
+                row.pack_end(up_btn, False, False, 0)
+                self.updates_list.pack_start(row, False, False, 0)
+        self.updates_list.show_all()
+        return False
+
+    # ── Search View ───────────────────────────────────────────────────────
+    def _on_search_changed(self, text: str):
+        if self._search_debounce_id:
+            GLib.source_remove(self._search_debounce_id)
+            self._search_debounce_id = None
+        q = text.strip()
+        if len(q) >= 2:
+            self._search_debounce_id = GLib.timeout_add(320, self._trigger_search, q)
+
+    def _on_search_activate(self, entry: Gtk.Entry):
+        q = entry.get_text().strip()
+        if q:
+            self._trigger_search(q)
+
+    def _trigger_search(self, query: str):
+        self._search_debounce_id = None
+        if self.stack.get_visible_child_name() != "search":
+            self.lens_bar.select("search")
+        self.search_header.set_title(f'Search: "{query}"')
+        self._set_status(f'Searching "{query}" across repositories...', busy=True)
+
+        def _worker():
+            hits = self.mgr.search(query)
+            GLib.idle_add(self._set_search_results, query, hits)
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return False
+
+    def _set_search_results(self, query: str, hits: List[SoftwareApp]):
+        self.search_cache = hits
+        self._set_status("")
+        self.search_header.set_title(f'Search: "{query}" ({len(hits)})')
+        self._render_search_results()
+        return False
+
+    def _render_search_results(self):
+        self._clear_container(self.search_flow)
+        items = [
+            a
+            for a in self.search_cache
+            if self.active_source_filter == "all" or a.backend_id == self.active_source_filter
+        ]
+        if not items:
+            self.search_empty.set_text("No matching applications found.")
+            self.search_empty.show()
+        else:
+            self.search_empty.hide()
+            for app in items[:90]:
+                self.search_flow.add(self._make_app_card(app))
+        self.search_flow.show_all()
+
+    # ── App Details & Source Switcher ─────────────────────────────────────
+    def _open_details(self, app: SoftwareApp):
+        self.current_detail_app = app
+        self._push_page("details")
+        self.detail_log_view.hide()
+
+        # Populate source switcher with all alternatives
+        self.detail_source_combo.handler_block_by_func(self._on_detail_source_changed)
+        self.detail_source_combo.remove_all()
+        alts = app.alternatives if app.alternatives else [app]
+        active_idx = 0
+        for i, alt in enumerate(alts):
+            self.detail_source_combo.append_text(alt.source or alt.backend_id)
+            if alt.backend_id == app.backend_id and alt.pkg_name == app.pkg_name:
+                active_idx = i
+        self.detail_source_combo.set_active(active_idx)
+        self.detail_source_combo.set_sensitive(len(alts) > 1)
+        self.detail_source_combo.handler_unblock_by_func(self._on_detail_source_changed)
+
+        self._render_details_view(app)
+
+        # Fetch deeper metadata in background
+        def _worker():
+            b = self.mgr.get_backend(app.backend_id)
+            if b:
+                enriched = b.get_details(app)
+                GLib.idle_add(self._render_details_view, enriched)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_detail_source_changed(self, combo: Gtk.ComboBoxText):
+        if not self.current_detail_app:
+            return
+        alts = self.current_detail_app.alternatives or [self.current_detail_app]
+        idx = combo.get_active()
+        if 0 <= idx < len(alts):
+            chosen = alts[idx]
+            chosen.alternatives = alts
+            self.current_detail_app = chosen
+            self._render_details_view(chosen)
+
+    def _render_details_view(self, app: SoftwareApp):
+        if self.current_detail_app is not app:
+            return False
+        self._clear_container(self.detail_icon_box)
+        self.detail_icon_box.pack_start(_make_app_icon(app, 64), False, False, 0)
+        self.detail_icon_box.show_all()
+
+        self.detail_name.set_markup(f"<span size='xx-large' weight='bold'>{GLib.markup_escape_text(app.name)}</span>")
+        self.detail_summary.set_text(app.summary or app.pkg_name)
+        self.detail_desc.set_text(app.description or app.summary or "No description available.")
+
+        busy = bool(self._busy_ops.get(f"{app.backend_id}:{app.pkg_name}"))
+        self.detail_open_btn.set_visible(app.installed)
+        self.detail_remove_btn.set_visible(app.installed)
+        self.detail_install_btn.set_visible(not app.installed or app.updatable)
+        self.detail_install_btn.set_label("Update" if (app.installed and app.updatable) else "Install")
+        for b in (self.detail_open_btn, self.detail_install_btn, self.detail_remove_btn):
+            b.set_sensitive(not busy)
+
+        self._clear_container(self.detail_meta_grid)
+        rows = [
+            ("Source", app.source or app.backend_id),
+            ("Package ID", app.pkg_name),
+            ("Version", app.version or "Latest"),
+            ("Category", app.category.replace("-", " ").title()),
+        ]
+        if app.size:
+            rows.append(("Size", app.size))
+        if app.license:
+            rows.append(("License", app.license))
+        for r_idx, (k, v) in enumerate(rows):
+            kl = Gtk.Label(label=k)
+            kl.set_xalign(0.0)
+            kl.set_opacity(0.68)
+            vl = Gtk.Label(label=v)
+            vl.set_xalign(0.0)
+            vl.set_selectable(True)
+            self.detail_meta_grid.attach(kl, 0, r_idx, 1, 1)
+            self.detail_meta_grid.attach(vl, 1, r_idx, 1, 1)
+        if app.homepage:
+            hl = Gtk.Label(label="Website")
+            hl.set_xalign(0.0)
+            hl.set_opacity(0.68)
+            hbtn = Gtk.LinkButton.new_with_label(app.homepage, app.homepage)
+            hbtn.set_halign(Gtk.Align.START)
+            hbtn.connect("activate-link", lambda _w, u=app.homepage: (webbrowser.open(u), True)[1])
+            self.detail_meta_grid.attach(hl, 0, len(rows), 1, 1)
+            self.detail_meta_grid.attach(hbtn, 1, len(rows), 1, 1)
+        self.detail_meta_grid.show_all()
+        return False
+
+    # ── Package Actions ───────────────────────────────────────────────────
+    def _launch_current_detail(self):
+        if not self.current_detail_app:
+            return
+        b = self.mgr.get_backend(self.current_detail_app.backend_id)
+        if b and not b.launch(self.current_detail_app):
+            self._set_status(f"Could not launch {self.current_detail_app.name} directly.")
+
+    def _install_current_detail(self):
+        if not self.current_detail_app:
+            return
+        op = "update" if (self.current_detail_app.installed and self.current_detail_app.updatable) else "install"
+        self._run_package_op(op, self.current_detail_app)
+
+    def _remove_current_detail(self):
+        if not self.current_detail_app:
+            return
+        self._run_package_op("uninstall", self.current_detail_app)
+
+    def _run_package_op(self, op: str, app: SoftwareApp):
+        key = f"{app.backend_id}:{app.pkg_name}"
+        if self._busy_ops.get(key):
+            return
+        self._busy_ops[key] = True
+        verb = {"install": "Installing", "uninstall": "Removing", "update": "Updating"}[op]
+        self._set_status(f"{verb} {app.name} via {app.source}...", busy=True)
+        if self.current_detail_app is app:
+            self._render_details_view(app)
+            self.detail_log_view.set_text(f"{verb} {app.pkg_name} ({app.source})...")
+            self.detail_log_view.show()
+
+        def _prog(line: str):
+            self._set_status(f"{verb} {app.name}: {line[:90]}", busy=True)
+            if self.current_detail_app is app:
+                GLib.idle_add(self.detail_log_view.set_text, line)
+
+        def _worker():
+            if op == "install":
+                ok, msg = self.mgr.install(app, progress_cb=_prog)
+            elif op == "uninstall":
+                ok, msg = self.mgr.uninstall(app, progress_cb=_prog)
+            else:
+                ok, msg = self.mgr.update(app, progress_cb=_prog)
+            GLib.idle_add(self._on_op_done, op, app, ok, msg)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_op_done(self, op: str, app: SoftwareApp, ok: bool, msg: str):
+        key = f"{app.backend_id}:{app.pkg_name}"
+        self._busy_ops.pop(key, None)
+        state = "succeeded" if ok else "failed"
+        self._set_status(f"{op.title()} {app.name} {state}.", busy=False)
+        if self.current_detail_app is app:
+            self._render_details_view(app)
+            self.detail_log_view.set_text(msg[-400:] if msg else f"{op.title()} {state}.")
+            self.detail_log_view.show()
+        self.installed_cache = []
+        if self.stack.get_visible_child_name() == "installed":
+            self._load_installed()
+        elif self.stack.get_visible_child_name() == "updates":
+            self._load_updates()
+        return False
+
+    def _run_update_all(self):
+        self._set_status("Updating all packages across active backends...", busy=True)
+        self.update_all_btn.set_sensitive(False)
+
+        def _worker():
+            ok, msg = self.mgr.update_all(progress_cb=lambda l: self._set_status(l[:100], busy=True))
+            GLib.idle_add(self._on_update_all_done, ok, msg)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_update_all_done(self, ok: bool, msg: str):
+        self._set_status("All updates completed." if ok else "Some updates encountered errors.", busy=False)
+        self._load_updates()
+        return False
+
+    def _refresh_all(self):
+        self._set_status("Refreshing repositories...", busy=True)
+
+        def _worker():
+            self.mgr.refresh_all(progress_cb=lambda l: self._set_status(l[:100], busy=True))
+            GLib.idle_add(self._load_explore, True)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+
+def main():
+    initial_tab = "explore"
+    initial_file = None
+    args = sys.argv[1:]
+    i = 0
+    while i < len(args):
+        if args[i] == "--tab" and i + 1 < len(args):
+            initial_tab = args[i + 1]
+            i += 2
+        elif os.path.isfile(args[i]):
+            initial_file = os.path.abspath(args[i])
+            i += 1
+        else:
+            i += 1
+
+    app = MuaApplication("org.unity78.Software")
+
+    def _on_activate(_app):
+        wins = _app.get_windows()
+        if wins:
+            wins[0].present()
+            return
+        win = SoftwareWindow(_app, initial_tab=initial_tab, initial_file=initial_file)
+        win.show_all()
+
+    app.connect("activate", _on_activate)
+    sys.exit(app.run([]))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,26 @@
+[Desktop Entry]
+Type=Application
+Name=Software
+GenericName=Software Center
+Comment=Browse, search, install, remove, and update apps across Flatpak, Snap, and system repositories
+Exec=/opt/unity-7.8/bin/unity-software %U
+Icon=unity-software
+Terminal=false
+Categories=System;PackageManager;GTK;
+Keywords=Software;Apps;Store;Flatpak;Snap;APT;DEB;RPM;Pacman;Updates;Install;
+MimeType=application/vnd.debian.binary-package;application/x-rpm;application/vnd.flatpak.ref;
+StartupNotify=true
+StartupWMClass=unity-software
+Actions=Explore;Installed;Updates;
+
+[Desktop Action Explore]
+Name=Explore Software
+Exec=/opt/unity-7.8/bin/unity-software --tab explore
+
+[Desktop Action Installed]
+Name=Installed Applications
+Exec=/opt/unity-7.8/bin/unity-software --tab installed
+
+[Desktop Action Updates]
+Name=Check for Updates
+Exec=/opt/unity-7.8/bin/unity-software --tab updates
