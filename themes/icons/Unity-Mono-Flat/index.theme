@@ -1,0 +1,33 @@
+[Icon Theme]
+Name=Unity-Mono-Flat
+Comment=Flat monochrome Dash-lens-inspired icon theme for Unity 7.8.1 (MUA)
+Inherits=Adwaita,hicolor
+Directories=scalable/apps,scalable/places,scalable/mimetypes,scalable/categories
+
+[scalable/apps]
+Size=48
+MinSize=16
+MaxSize=256
+Type=Scalable
+Context=Applications
+
+[scalable/places]
+Size=48
+MinSize=16
+MaxSize=256
+Type=Scalable
+Context=Places
+
+[scalable/mimetypes]
+Size=48
+MinSize=16
+MaxSize=256
+Type=Scalable
+Context=MimeTypes
+
+[scalable/categories]
+Size=48
+MinSize=16
+MaxSize=256
+Type=Scalable
+Context=Categories

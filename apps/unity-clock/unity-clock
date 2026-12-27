@@ -1,0 +1,525 @@
+#!/usr/bin/env python3
+"""
+Clock — Modern Unity App (MUA)
+GPU Chameleon Blurred Glass World Clock, Alarms, Stopwatch & Timer:
+  - Dash-style bottom MuaLensBar switching World Clock, Alarms, Stopwatch, and Timer
+  - Live Cairo analog + digital clock, addable world cities (ZoneInfo), persistent alarms
+    with desktop notifications + sound, 10ms lap Stopwatch, and circular-ring countdown Timer.
+  - Full Unity Global Menu & Alt HUD support.
+"""
+
+import datetime
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+from zoneinfo import ZoneInfo
+
+for _p in ("/opt/unity-7.8/lib/mua", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mua")):
+    if os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GLib, Gtk
+
+from mua import MuaApplication, MuaComboRow, MuaDialog, MuaGlassCard, MuaLensBar, MuaSectionHeader, MuaWindow
+
+CFG_PATH = os.path.join(GLib.get_user_config_dir(), "unity-7.8", "clock.json")
+
+WORLD_CITIES = [
+    ("UTC", "UTC"),
+    ("London", "Europe/London"),
+    ("New York", "America/New_York"),
+    ("San Francisco", "America/Los_Angeles"),
+    ("Tokyo", "Asia/Tokyo"),
+    ("Sydney", "Australia/Sydney"),
+    ("Dubai", "Asia/Dubai"),
+    ("Berlin", "Europe/Berlin"),
+    ("Singapore", "Asia/Singapore"),
+    ("Mumbai", "Asia/Kolkata"),
+]
+
+
+def _alert(title, body):
+    subprocess.Popen(["notify-send", "-i", "unity-clock", title, body], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.Popen(["canberra-gtk-play", "-i", "alarm-clock-elapsed"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+class AnalogClockFace(Gtk.DrawingArea):
+    def __init__(self):
+        super().__init__()
+        self.set_size_request(156, 156)
+        self.connect("draw", self._on_draw)
+
+    def _on_draw(self, widget, cr):
+        alloc = widget.get_allocation()
+        cx, cy = alloc.width / 2.0, alloc.height / 2.0
+        r = min(cx, cy) - 8.0
+        now = datetime.datetime.now()
+
+        # Frosted glass dial
+        cr.arc(cx, cy, r, 0, 2 * math.pi)
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.28)
+        cr.fill_preserve()
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.36)
+        cr.set_line_width(1.6)
+        cr.stroke()
+
+        # Hour ticks
+        for i in range(12):
+            ang = i * (math.pi / 6.0) - math.pi / 2.0
+            inner = r - (10.0 if i % 3 == 0 else 6.0)
+            cr.move_to(cx + math.cos(ang) * inner, cy + math.sin(ang) * inner)
+            cr.line_to(cx + math.cos(ang) * (r - 2.0), cy + math.sin(ang) * (r - 2.0))
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.85 if i % 3 == 0 else 0.42)
+            cr.set_line_width(2.0 if i % 3 == 0 else 1.2)
+            cr.stroke()
+
+        # Hour, Minute, Second hands
+        sec_a = (now.second / 60.0) * 2 * math.pi - math.pi / 2.0
+        min_a = ((now.minute + now.second / 60.0) / 60.0) * 2 * math.pi - math.pi / 2.0
+        hr_a = (((now.hour % 12) + now.minute / 60.0) / 12.0) * 2 * math.pi - math.pi / 2.0
+
+        def hand(ang, length, width, rgba):
+            cr.move_to(cx, cy)
+            cr.line_to(cx + math.cos(ang) * length, cy + math.sin(ang) * length)
+            cr.set_source_rgba(*rgba)
+            cr.set_line_width(width)
+            cr.set_line_cap(1)
+            cr.stroke()
+
+        hand(hr_a, r * 0.52, 3.4, (1.0, 1.0, 1.0, 0.96))
+        hand(min_a, r * 0.74, 2.4, (1.0, 1.0, 1.0, 0.90))
+        hand(sec_a, r * 0.82, 1.3, (0.914, 0.329, 0.125, 0.98))
+
+        cr.arc(cx, cy, 3.6, 0, 2 * math.pi)
+        cr.set_source_rgba(0.914, 0.329, 0.125, 1.0)
+        cr.fill()
+        return False
+
+
+class TimerRing(Gtk.DrawingArea):
+    def __init__(self):
+        super().__init__()
+        self.fraction = 1.0
+        self.text = "00:00"
+        self.set_size_request(176, 176)
+        self.connect("draw", self._on_draw)
+
+    def _on_draw(self, widget, cr):
+        alloc = widget.get_allocation()
+        cx, cy = alloc.width / 2.0, alloc.height / 2.0
+        r = min(cx, cy) - 10.0
+
+        cr.arc(cx, cy, r, 0, 2 * math.pi)
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.14)
+        cr.set_line_width(7.0)
+        cr.stroke()
+
+        if self.fraction > 0:
+            cr.arc(cx, cy, r, -math.pi / 2.0, -math.pi / 2.0 + 2 * math.pi * min(1.0, self.fraction))
+            cr.set_source_rgba(0.914, 0.329, 0.125, 0.95)
+            cr.set_line_width(7.0)
+            cr.set_line_cap(1)
+            cr.stroke()
+
+        cr.select_font_face("Ubuntu", 0, 0)
+        cr.set_font_size(26.0)
+        ext = cr.text_extents(self.text)
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.96)
+        cr.move_to(cx - ext.width / 2.0 - ext.x_bearing, cy + ext.height / 2.0)
+        cr.show_text(self.text)
+        return False
+
+
+class ClockWindow(MuaWindow):
+    def __init__(self, app):
+        super().__init__(app, title="Clock", width=720, height=520, frameless=True, radius=10.0)
+        self.set_icon_name("unity-clock")
+
+        self.cfg = self._load_cfg()
+        self._fired_min = ""
+        self._sw_running = False
+        self._sw_elapsed = 0.0
+        self._sw_start = 0.0
+        self._sw_laps = []
+        self._tm_running = False
+        self._tm_total = 300.0
+        self._tm_rem = 300.0
+        self._tm_last = 0.0
+
+        self.add_menu("_Clock", [
+            ("_World Clock", lambda: self.lens_bar.select("world"), "<Control>1"),
+            ("_Alarms", lambda: self.lens_bar.select("alarms"), "<Control>2"),
+            ("_Stopwatch", lambda: self.lens_bar.select("stopwatch"), "<Control>3"),
+            ("_Timer", lambda: self.lens_bar.select("timer"), "<Control>4"),
+            None,
+            ("_Quit", self.close, "<Control>q"),
+        ])
+        self.add_menu("_Help", [
+            ("_About Clock", self.action_about),
+        ])
+
+        self.stack = Gtk.Stack()
+        self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.stack.set_transition_duration(150)
+        self.content_area.pack_start(self.stack, True, True, 0)
+
+        self.stack.add_named(self._build_world_page(), "world")
+        self.stack.add_named(self._build_alarms_page(), "alarms")
+        self.stack.add_named(self._build_stopwatch_page(), "stopwatch")
+        self.stack.add_named(self._build_timer_page(), "timer")
+
+        self.lens_bar = MuaLensBar([
+            ("world", "World", "preferences-system-time-symbolic"),
+            ("alarms", "Alarms", "alarm-symbolic"),
+            ("stopwatch", "Stopwatch", "media-playback-start-symbolic"),
+            ("timer", "Timer", "appointment-soon-symbolic"),
+        ], on_select=lambda lid: self.stack.set_visible_child_name(lid), show_labels=True)
+        self.set_lens_bar(self.lens_bar)
+        self.lens_bar.select("world")
+
+        GLib.timeout_add(100, self._tick)
+
+    def _load_cfg(self):
+        default = {
+            "cities": [["London", "Europe/London"], ["New York", "America/New_York"], ["Tokyo", "Asia/Tokyo"]],
+            "alarms": [],
+        }
+        if os.path.isfile(CFG_PATH):
+            try:
+                d = json.load(open(CFG_PATH, "r", encoding="utf-8"))
+                if isinstance(d, dict):
+                    default.update(d)
+            except Exception:
+                pass
+        return default
+
+    def _save_cfg(self):
+        os.makedirs(os.path.dirname(CFG_PATH), exist_ok=True)
+        with open(CFG_PATH, "w", encoding="utf-8") as f:
+            json.dump(self.cfg, f, indent=2)
+
+    def _build_world_page(self):
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        vb.set_border_width(18)
+
+        hero = MuaGlassCard(spacing=10)
+        hb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=18)
+        self.analog = AnalogClockFace()
+        hb.pack_start(self.analog, False, False, 0)
+        col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        col.set_valign(Gtk.Align.CENTER)
+        self.local_time_lbl = Gtk.Label(xalign=0)
+        self.local_date_lbl = Gtk.Label(xalign=0)
+        self.local_date_lbl.get_style_context().add_class("mua-dim")
+        col.pack_start(self.local_time_lbl, False, False, 0)
+        col.pack_start(self.local_date_lbl, False, False, 0)
+        hb.pack_start(col, True, True, 0)
+        hero.pack_start(hb, False, False, 0)
+        vb.pack_start(hero, False, False, 0)
+
+        w_card = MuaGlassCard(spacing=8)
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hdr.pack_start(MuaSectionHeader("World Clocks", "preferences-system-time-symbolic"), True, True, 0)
+        self.city_combo = Gtk.ComboBoxText()
+        for nm, tz in WORLD_CITIES:
+            self.city_combo.append(tz, nm)
+        self.city_combo.set_active(0)
+        hdr.pack_end(self.city_combo, False, False, 0)
+        b_add = Gtk.Button(label="+ Add City")
+        b_add.get_style_context().add_class("mua-btn")
+        b_add.connect("clicked", lambda *_: self._add_city())
+        hdr.pack_end(b_add, False, False, 0)
+        w_card.pack_start(hdr, False, False, 0)
+
+        self.world_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        w_card.pack_start(self.world_box, False, False, 0)
+        vb.pack_start(w_card, False, False, 0)
+        self._world_labels = []
+        self._rebuild_world_rows()
+
+        sw.add(vb)
+        return sw
+
+    def _rebuild_world_rows(self):
+        for c in self.world_box.get_children():
+            self.world_box.remove(c)
+        self._world_labels = []
+        for nm, tz in self.cfg["cities"]:
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            row.pack_start(Gtk.Label(label=f"{nm}  ({tz})", xalign=0), True, True, 0)
+            tl = Gtk.Label(label="--:--", xalign=1)
+            row.pack_start(tl, False, False, 8)
+            bx = Gtk.Button(label="×")
+            bx.get_style_context().add_class("mua-icon-btn")
+            bx.connect("clicked", lambda _w, n=nm: self._remove_city(n))
+            row.pack_end(bx, False, False, 0)
+            self.world_box.pack_start(row, False, False, 2)
+            self._world_labels.append((tz, tl))
+        self.world_box.show_all()
+
+    def _add_city(self):
+        tz = self.city_combo.get_active_id()
+        nm = self.city_combo.get_active_text()
+        if tz and not any(c[1] == tz for c in self.cfg["cities"]):
+            self.cfg["cities"].append([nm, tz])
+            self._save_cfg()
+            self._rebuild_world_rows()
+
+    def _remove_city(self, name):
+        self.cfg["cities"] = [c for c in self.cfg["cities"] if c[0] != name]
+        self._save_cfg()
+        self._rebuild_world_rows()
+
+    def _build_alarms_page(self):
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        vb.set_border_width(18)
+
+        c_add = MuaGlassCard(spacing=8)
+        c_add.pack_start(MuaSectionHeader("Add Alarm", "alarm-symbolic"), False, False, 0)
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.al_hr = Gtk.SpinButton.new_with_range(0, 23, 1)
+        self.al_hr.set_value(7)
+        self.al_min = Gtk.SpinButton.new_with_range(0, 59, 1)
+        self.al_min.set_value(0)
+        self.al_lbl = Gtk.Entry()
+        self.al_lbl.set_placeholder_text("Alarm label (e.g. Wake up)")
+        b_add = Gtk.Button(label="Add Alarm")
+        b_add.get_style_context().add_class("mua-btn")
+        b_add.get_style_context().add_class("mua-btn-accent")
+        b_add.connect("clicked", lambda *_: self._add_alarm())
+        row.pack_start(self.al_hr, False, False, 0)
+        row.pack_start(Gtk.Label(label=":"), False, False, 0)
+        row.pack_start(self.al_min, False, False, 0)
+        row.pack_start(self.al_lbl, True, True, 0)
+        row.pack_end(b_add, False, False, 0)
+        c_add.pack_start(row, False, False, 0)
+        vb.pack_start(c_add, False, False, 0)
+
+        c_ls = MuaGlassCard(spacing=6)
+        c_ls.pack_start(MuaSectionHeader("Active Alarms"), False, False, 0)
+        self.alarms_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        c_ls.pack_start(self.alarms_box, False, False, 0)
+        vb.pack_start(c_ls, True, True, 0)
+        self._rebuild_alarms()
+        return vb
+
+    def _add_alarm(self):
+        t = f"{int(self.al_hr.get_value()):02d}:{int(self.al_min.get_value()):02d}"
+        lbl = self.al_lbl.get_text().strip() or "Alarm"
+        self.cfg["alarms"].append({"time": t, "label": lbl, "enabled": True})
+        self.al_lbl.set_text("")
+        self._save_cfg()
+        self._rebuild_alarms()
+
+    def _rebuild_alarms(self):
+        for c in self.alarms_box.get_children():
+            self.alarms_box.remove(c)
+        if not self.cfg["alarms"]:
+            l = Gtk.Label(label="No alarms configured", xalign=0)
+            l.get_style_context().add_class("mua-dim")
+            self.alarms_box.pack_start(l, False, False, 4)
+        for idx, al in enumerate(self.cfg["alarms"]):
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            row.pack_start(Gtk.Label(label=f"{al['time']}  —  {al['label']}", xalign=0), True, True, 0)
+            sw = Gtk.Switch()
+            sw.set_active(bool(al.get("enabled", True)))
+            sw.get_style_context().add_class("mua-switch")
+            sw.connect("notify::active", lambda w, _p, i=idx: (self.cfg["alarms"][i].__setitem__("enabled", w.get_active()), self._save_cfg()))
+            row.pack_start(sw, False, False, 0)
+            bx = Gtk.Button(label="×")
+            bx.get_style_context().add_class("mua-icon-btn")
+            bx.connect("clicked", lambda _w, i=idx: (self.cfg["alarms"].pop(i), self._save_cfg(), self._rebuild_alarms()))
+            row.pack_end(bx, False, False, 0)
+            self.alarms_box.pack_start(row, False, False, 2)
+        self.alarms_box.show_all()
+
+    def _build_stopwatch_page(self):
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        vb.set_border_width(18)
+
+        card = MuaGlassCard(spacing=12)
+        self.sw_lbl = Gtk.Label()
+        self.sw_lbl.set_markup("<span size='38000' font_family='Ubuntu Mono'>00:00.00</span>")
+        card.pack_start(self.sw_lbl, False, False, 8)
+
+        br = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        br.set_halign(Gtk.Align.CENTER)
+        self.btn_sw_go = Gtk.Button(label="Start")
+        self.btn_sw_go.get_style_context().add_class("mua-btn")
+        self.btn_sw_go.get_style_context().add_class("mua-btn-accent")
+        self.btn_sw_go.connect("clicked", lambda *_: self._sw_toggle())
+        b_lap = Gtk.Button(label="Lap")
+        b_lap.get_style_context().add_class("mua-btn")
+        b_lap.connect("clicked", lambda *_: self._sw_lap())
+        b_rst = Gtk.Button(label="Reset")
+        b_rst.get_style_context().add_class("mua-btn")
+        b_rst.connect("clicked", lambda *_: self._sw_reset())
+        for b in (self.btn_sw_go, b_lap, b_rst):
+            br.pack_start(b, False, False, 0)
+        card.pack_start(br, False, False, 0)
+        vb.pack_start(card, False, False, 0)
+
+        sw_sc = Gtk.ScrolledWindow()
+        self.lap_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        sw_sc.add(self.lap_box)
+        vb.pack_start(sw_sc, True, True, 0)
+        return vb
+
+    def _sw_toggle(self):
+        if self._sw_running:
+            self._sw_elapsed += time.monotonic() - self._sw_start
+            self._sw_running = False
+            self.btn_sw_go.set_label("Resume")
+        else:
+            self._sw_start = time.monotonic()
+            self._sw_running = True
+            self.btn_sw_go.set_label("Pause")
+
+    def _sw_lap(self):
+        tot = self._sw_elapsed + ((time.monotonic() - self._sw_start) if self._sw_running else 0.0)
+        m, s = divmod(tot, 60.0)
+        lbl = Gtk.Label(label=f"Lap {len(self._sw_laps) + 1}:  {int(m):02d}:{s:05.2f}", xalign=0)
+        self._sw_laps.append(tot)
+        self.lap_box.pack_start(lbl, False, False, 2)
+        self.lap_box.show_all()
+
+    def _sw_reset(self):
+        self._sw_running = False
+        self._sw_elapsed = 0.0
+        self._sw_laps.clear()
+        self.btn_sw_go.set_label("Start")
+        self.sw_lbl.set_markup("<span size='38000' font_family='Ubuntu Mono'>00:00.00</span>")
+        for c in self.lap_box.get_children():
+            self.lap_box.remove(c)
+
+    def _build_timer_page(self):
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        vb.set_border_width(18)
+
+        card = MuaGlassCard(spacing=12)
+        self.tm_ring = TimerRing()
+        self.tm_ring.set_halign(Gtk.Align.CENTER)
+        card.pack_start(self.tm_ring, False, False, 4)
+
+        presets = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        presets.set_halign(Gtk.Align.CENTER)
+        for lbl, sec in (("1m", 60), ("5m", 300), ("10m", 600), ("15m", 900), ("25m", 1500)):
+            b = Gtk.Button(label=lbl)
+            b.get_style_context().add_class("mua-btn")
+            b.connect("clicked", lambda _w, s=sec: self._set_timer(s))
+            presets.pack_start(b, False, False, 0)
+        card.pack_start(presets, False, False, 0)
+
+        br = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        br.set_halign(Gtk.Align.CENTER)
+        self.btn_tm_go = Gtk.Button(label="Start Timer")
+        self.btn_tm_go.get_style_context().add_class("mua-btn")
+        self.btn_tm_go.get_style_context().add_class("mua-btn-accent")
+        self.btn_tm_go.connect("clicked", lambda *_: self._tm_toggle())
+        b_rst = Gtk.Button(label="Reset")
+        b_rst.get_style_context().add_class("mua-btn")
+        b_rst.connect("clicked", lambda *_: self._set_timer(self._tm_total))
+        br.pack_start(self.btn_tm_go, False, False, 0)
+        br.pack_start(b_rst, False, False, 0)
+        card.pack_start(br, False, False, 0)
+        vb.pack_start(card, False, False, 0)
+        self._set_timer(300)
+        return vb
+
+    def _set_timer(self, secs):
+        self._tm_running = False
+        self._tm_total = max(1.0, float(secs))
+        self._tm_rem = self._tm_total
+        self.btn_tm_go.set_label("Start Timer")
+        self._update_ring()
+
+    def _tm_toggle(self):
+        if self._tm_running:
+            self._tm_running = False
+            self.btn_tm_go.set_label("Resume")
+        else:
+            if self._tm_rem <= 0.1:
+                self._tm_rem = self._tm_total
+            self._tm_last = time.monotonic()
+            self._tm_running = True
+            self.btn_tm_go.set_label("Pause")
+
+    def _update_ring(self):
+        s = int(math.ceil(max(0.0, self._tm_rem)))
+        m, sec = divmod(s, 60)
+        self.tm_ring.text = f"{m:02d}:{sec:02d}"
+        self.tm_ring.fraction = max(0.0, self._tm_rem / self._tm_total) if self._tm_total > 0 else 0.0
+        self.tm_ring.queue_draw()
+
+    def _tick(self):
+        now = datetime.datetime.now()
+        self.local_time_lbl.set_markup(f"<span size='28000' weight='light'>{now.strftime('%-I:%M:%S %p')}</span>")
+        self.local_date_lbl.set_text(now.strftime("%A, %B %-d, %Y"))
+        self.analog.queue_draw()
+
+        for tz, lbl in self._world_labels:
+            try:
+                t = datetime.datetime.now(ZoneInfo(tz))
+                lbl.set_text(t.strftime("%-I:%M %p  %a"))
+            except Exception:
+                pass
+
+        hm = now.strftime("%H:%M")
+        if hm != self._fired_min:
+            for al in self.cfg["alarms"]:
+                if al.get("enabled") and al.get("time") == hm:
+                    self._fired_min = hm
+                    _alert("Alarm", f"{al['time']} — {al['label']}")
+                    self.show_toast(f"Alarm: {al['label']}", 5000)
+
+        if self._sw_running:
+            tot = self._sw_elapsed + (time.monotonic() - self._sw_start)
+            m, s = divmod(tot, 60.0)
+            self.sw_lbl.set_markup(f"<span size='38000' font_family='Ubuntu Mono'>{int(m):02d}:{s:05.2f}</span>")
+
+        if self._tm_running:
+            dt = time.monotonic() - self._tm_last
+            self._tm_last = time.monotonic()
+            self._tm_rem -= dt
+            if self._tm_rem <= 0:
+                self._tm_rem = 0
+                self._tm_running = False
+                self.btn_tm_go.set_label("Start Timer")
+                _alert("Timer Complete", "Your countdown timer has finished.")
+                self.show_toast("Timer Complete!", 4000)
+            self._update_ring()
+        return True
+
+    def action_about(self):
+        dlg = MuaDialog(
+            self, self.chameleon, "Clock 7.8.1 (MUA)",
+            "Modern Unity App World Clock, Alarms, Stopwatch & Timer with live GPU Chameleon glass.",
+            [("Close", "window-close-symbolic", lambda: None)],
+        )
+        dlg.show_all()
+
+
+class ClockApp(MuaApplication):
+    def __init__(self):
+        super().__init__("org.unity78.Clock")
+
+    def do_activate(self):
+        win = self.get_active_window()
+        if win is None:
+            win = ClockWindow(self)
+            win.show_all()
+        else:
+            win.present()
+
+
+if __name__ == "__main__":
+    sys.exit(ClockApp().run([]))

@@ -79,18 +79,18 @@ systemctl --user reset-failed 2>/dev/null || true
 
 systemctl --user daemon-reload
 
-# Default to classic Ambiance theme (never Yaru) unless user explicitly chose another theme
+# Default to GPU-accelerated Unity-Chameleon GTK3 theme & Unity-Mono-Flat icons (phasing out Ambiance)
 CUR_THEME="$(gsettings get org.gnome.desktop.interface gtk-theme 2>/dev/null | tr -d "'")"
-if [[ -z "$CUR_THEME" ]] || [[ "$CUR_THEME" == Yaru* ]] || [[ "$CUR_THEME" == "Adwaita" ]]; then
-  gsettings set org.gnome.desktop.interface gtk-theme 'Ambiance' 2>/dev/null || true
+if [[ -z "$CUR_THEME" ]] || [[ "$CUR_THEME" == Yaru* ]] || [[ "$CUR_THEME" == "Adwaita" ]] || [[ "$CUR_THEME" == "Ambiance" ]]; then
+  gsettings set org.gnome.desktop.interface gtk-theme 'Unity-Chameleon' 2>/dev/null || true
 fi
 CUR_WM_THEME="$(gsettings get org.gnome.desktop.wm.preferences theme 2>/dev/null | tr -d "'")"
-if [[ -z "$CUR_WM_THEME" ]] || [[ "$CUR_WM_THEME" == Yaru* ]] || [[ "$CUR_WM_THEME" == "Adwaita" ]]; then
-  gsettings set org.gnome.desktop.wm.preferences theme 'Ambiance' 2>/dev/null || true
+if [[ -z "$CUR_WM_THEME" ]] || [[ "$CUR_WM_THEME" == Yaru* ]] || [[ "$CUR_WM_THEME" == "Adwaita" ]] || [[ "$CUR_WM_THEME" == "Ambiance" ]]; then
+  gsettings set org.gnome.desktop.wm.preferences theme 'Unity-Chameleon' 2>/dev/null || true
 fi
 CUR_ICON="$(gsettings get org.gnome.desktop.interface icon-theme 2>/dev/null | tr -d "'")"
-if [[ -z "$CUR_ICON" ]] || [[ "$CUR_ICON" == Yaru* ]] || [[ "$CUR_ICON" == "Adwaita" ]]; then
-  gsettings set org.gnome.desktop.interface icon-theme 'ubuntu-mono-dark' 2>/dev/null || true
+if [[ -z "$CUR_ICON" ]] || [[ "$CUR_ICON" == Yaru* ]] || [[ "$CUR_ICON" == "Adwaita" ]] || [[ "$CUR_ICON" == ubuntu-mono* ]]; then
+  gsettings set org.gnome.desktop.interface icon-theme 'Unity-Mono-Flat' 2>/dev/null || true
 fi
 
 # Register native generic apps (Files, Text Editor, Archive Manager, Media Player, Terminal) as defaults

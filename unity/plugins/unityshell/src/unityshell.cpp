@@ -3334,6 +3334,15 @@ bool UnityWindow::glDraw(const GLMatrix& matrix,
     float blur_op = mua_sliding ? 1.0f : (attrib.opacity / 65535.0f);
     uScreen->paintMuaBackdropBlur(this, win_rect, region, blur_op, radius, false, mua_clip_h_);
   }
+  else if (IsChameleonMenuPopup() &&
+           !(mask & PAINT_WINDOW_ON_TRANSFORMED_SCREEN_MASK) &&
+           window->isMapped() && !window->minimized() && attrib.opacity > 0)
+  {
+    // GPU-accelerated Chameleon blur for ALL context menus, dropdowns, combo popups, and tooltips!
+    CompRect pop_rect(window->x(), window->y(), window->width(), window->height());
+    float rad = (window->type() & CompWindowTypeTooltipMask) ? 6.0f : 8.0f;
+    uScreen->paintMuaBackdropBlur(this, pop_rect, region, attrib.opacity / 65535.0f, rad, false);
+  }
   else if (!is_nux_window_ &&
            g_getenv("UNITY_AMBIANCE_PANEL") == nullptr &&
            window->border().top > 4 &&
@@ -3378,7 +3387,7 @@ bool UnityWindow::damageRect(bool initial, CompRect const& rect)
   if (initial)
   {
     deco_win_->Update();
-    if (is_mua_glass_ || window->border().top > 4)
+    if (is_mua_glass_ || IsChameleonMenuPopup() || window->border().top > 4)
       mua_blur_dirty_ = true;
   }
   else if (!is_mua_glass_ && !uScreen->mua_glass_windows_.empty())
@@ -3661,7 +3670,7 @@ void UnityWindow::getOutputExtents(CompWindowExtents& output)
 
 void UnityWindow::moveNotify(int x, int y, bool immediate)
 {
-  if (is_mua_glass_ || window->border().top > 4)
+  if (is_mua_glass_ || IsChameleonMenuPopup() || window->border().top > 4)
     mua_blur_dirty_ = true;
   deco_win_->UpdateDecorationPositionDelayed();
   PluginAdapter::Default().NotifyMoved(window, x, y);
@@ -3670,7 +3679,7 @@ void UnityWindow::moveNotify(int x, int y, bool immediate)
 
 void UnityWindow::resizeNotify(int x, int y, int w, int h)
 {
-  if (is_mua_glass_ || window->border().top > 4)
+  if (is_mua_glass_ || IsChameleonMenuPopup() || window->border().top > 4)
     mua_blur_dirty_ = true;
   deco_win_->UpdateDecorationPositionDelayed();
   CleanupCachedTextures();
@@ -5407,6 +5416,21 @@ MuaBackdropBlurState& GetMuaBlurState()
   return st;
 }
 } // anonymous namespace
+
+bool UnityWindow::IsChameleonMenuPopup() const
+{
+  if (is_nux_window_ || is_mua_glass_ || !window)
+    return false;
+  if (g_getenv("UNITY_AMBIANCE_PANEL") != nullptr)
+    return false;
+  const unsigned int popup_mask = CompWindowTypeMenuMask |
+                                  CompWindowTypeDropdownMenuMask |
+                                  CompWindowTypePopupMenuMask |
+                                  CompWindowTypeComboMask |
+                                  CompWindowTypeTooltipMask;
+  return (window->type() & popup_mask) != 0 &&
+         window->width() > 16 && window->height() > 16;
+}
 
 void UnityWindow::UpdateMuaGlassProperty()
 {

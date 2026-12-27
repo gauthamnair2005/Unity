@@ -1,0 +1,355 @@
+/*
+ * Unity-Chameleon GTK3 Theme (Unity 7.8.1 MUA)
+ * Phases out legacy Ambiance gradients in favor of GPU-accelerated translucent
+ * Chameleon blurred glass for context menus, dropdowns, popovers, tooltips,
+ * and modern dark-glass widgets for traditional GTK3 applications.
+ */
+
+@define-color theme_bg_color #1e1820;
+@define-color theme_fg_color #f5f5f5;
+@define-color theme_base_color #161118;
+@define-color theme_text_color #ffffff;
+@define-color theme_selected_bg_color #dd4814;
+@define-color theme_selected_fg_color #ffffff;
+@define-color borders rgba(255, 255, 255, 0.14);
+@define-color insensitive_fg_color rgba(255, 255, 255, 0.45);
+@define-color warning_color #f5a623;
+@define-color error_color #e53935;
+@define-color success_color #4cd964;
+
+* {
+    -GtkScrollbar-has-backward-stepper: false;
+    -GtkScrollbar-has-forward-stepper: false;
+    outline-color: rgba(233, 84, 32, 0.55);
+    outline-style: solid;
+    outline-width: 1px;
+    outline-offset: -2px;
+}
+
+/* Base Windows & Dialogs */
+window,
+.background {
+    background-color: @theme_bg_color;
+    color: @theme_fg_color;
+    font-family: "Ubuntu", "Cantarell", sans-serif;
+}
+
+window.mua-window,
+dialog.mua-dialog,
+window.cc-popup,
+window.ce-popup {
+    background-color: transparent;
+}
+
+/*
+ * GPU Chameleon Blurred Context Menus, Global Menu Dropdowns, Combo Popups & Tooltips
+ * Background stays subtly translucent so Compiz's hardware Gaussian blur + Chameleon
+ * OVERLAY + dash_sheen shader renders crisp 8px rounded glass directly underneath
+ * with zero self-blurring or CSD shadow clipping glitches!
+ */
+window.popup,
+window.menu,
+menu,
+.menu,
+.context-menu,
+combobox window.popup,
+popover,
+popover.background,
+tooltip,
+tooltip.background {
+    background-image: none;
+    background-color: rgba(16, 11, 18, 0.16);
+    color: #ffffff;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 8px;
+    box-shadow: none;
+    margin: 0;
+    padding: 4px;
+}
+
+window.popup decoration,
+menu decoration,
+popover decoration,
+tooltip decoration {
+    box-shadow: none;
+    margin: 0;
+    border: none;
+    background: transparent;
+}
+
+menu menuitem,
+.menu menuitem,
+.context-menu menuitem,
+popover modelbutton {
+    background-image: none;
+    background-color: transparent;
+    color: #ffffff;
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85);
+    border-radius: 5px;
+    padding: 5px 12px;
+    margin: 1px 2px;
+    min-height: 22px;
+    transition: background-color 90ms ease-out;
+}
+
+menu menuitem:hover,
+.menu menuitem:hover,
+.context-menu menuitem:hover,
+popover modelbutton:hover {
+    background-color: rgba(221, 72, 20, 0.86);
+    color: #ffffff;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.65);
+}
+
+menu menuitem:disabled,
+.menu menuitem:disabled,
+popover modelbutton:disabled {
+    color: rgba(255, 255, 255, 0.38);
+    text-shadow: none;
+}
+
+menu menuitem accelerator {
+    color: rgba(255, 255, 255, 0.56);
+    margin-left: 16px;
+}
+
+menu separator,
+.menu separator,
+popover separator {
+    background-color: rgba(255, 255, 255, 0.14);
+    min-height: 1px;
+    margin: 4px 8px;
+}
+
+tooltip label {
+    color: #ffffff;
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85);
+    padding: 3px 6px;
+}
+
+/* Headerbars, Menubars & Toolbars */
+headerbar,
+.titlebar,
+menubar,
+toolbar {
+    background-image: none;
+    background-color: rgba(20, 15, 22, 0.92);
+    color: #ffffff;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+    box-shadow: none;
+}
+
+/* Buttons */
+button {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.08);
+    color: #ffffff;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 5px;
+    padding: 5px 12px;
+    box-shadow: none;
+    transition: all 110ms ease-out;
+}
+
+button:hover {
+    background-color: rgba(255, 255, 255, 0.16);
+    border-color: rgba(255, 255, 255, 0.34);
+}
+
+button:active,
+button:checked {
+    background-color: rgba(221, 72, 20, 0.85);
+    border-color: rgba(255, 185, 155, 0.55);
+    color: #ffffff;
+}
+
+button.suggested-action {
+    background-color: #dd4814;
+    border-color: rgba(255, 185, 155, 0.50);
+    color: #ffffff;
+}
+
+button.suggested-action:hover {
+    background-color: #e95420;
+}
+
+button.destructive-action {
+    background-color: rgba(229, 57, 53, 0.85);
+    border-color: rgba(255, 150, 145, 0.45);
+    color: #ffffff;
+}
+
+button.flat {
+    background-color: transparent;
+    border-color: transparent;
+}
+
+button.flat:hover {
+    background-color: rgba(255, 255, 255, 0.14);
+    border-color: rgba(255, 255, 255, 0.22);
+}
+
+button:disabled {
+    opacity: 0.45;
+}
+
+/* Entries & Spinbuttons */
+entry,
+spinbutton {
+    background-image: none;
+    background-color: rgba(0, 0, 0, 0.32);
+    color: #ffffff;
+    caret-color: #e95420;
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    border-radius: 5px;
+    padding: 5px 9px;
+    box-shadow: none;
+}
+
+entry:focus,
+spinbutton:focus {
+    border-color: #e95420;
+}
+
+entry selection,
+textview text selection,
+label selection {
+    background-color: rgba(221, 72, 20, 0.82);
+    color: #ffffff;
+}
+
+/* Views, Lists & Trees */
+.view,
+textview text,
+treeview.view,
+iconview.view,
+list {
+    background-color: @theme_base_color;
+    color: @theme_text_color;
+}
+
+treeview.view:selected,
+iconview.view:selected,
+list row:selected {
+    background-color: #dd4814;
+    color: #ffffff;
+}
+
+treeview header button {
+    background-color: #251d28;
+    color: rgba(255, 255, 255, 0.86);
+    border: none;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+    border-right: 1px solid rgba(255, 255, 255, 0.06);
+    border-radius: 0;
+    padding: 5px 8px;
+}
+
+/* Notebooks / Tabs */
+notebook > header {
+    background-color: rgba(0, 0, 0, 0.24);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+notebook > header tab {
+    background-color: transparent;
+    border: none;
+    border-bottom: 2px solid transparent;
+    padding: 6px 12px;
+    color: rgba(255, 255, 255, 0.68);
+}
+
+notebook > header tab:checked {
+    color: #ffffff;
+    border-bottom-color: #e95420;
+    background-color: rgba(255, 255, 255, 0.07);
+}
+
+/* Switches, Checkboxes, Radios, Sliders & Progressbars */
+switch {
+    background-color: rgba(255, 255, 255, 0.16);
+    border: 1px solid rgba(255, 255, 255, 0.24);
+    border-radius: 14px;
+    color: transparent;
+}
+
+switch:checked {
+    background-color: #dd4814;
+    border-color: rgba(255, 185, 155, 0.55);
+}
+
+switch slider {
+    background-color: #ffffff;
+    border-radius: 12px;
+    min-width: 18px;
+    min-height: 18px;
+}
+
+check,
+radio {
+    background-color: rgba(0, 0, 0, 0.35);
+    border: 1px solid rgba(255, 255, 255, 0.35);
+    color: #ffffff;
+    min-width: 16px;
+    min-height: 16px;
+}
+
+check { border-radius: 3px; }
+radio { border-radius: 999px; }
+
+check:checked,
+radio:checked {
+    background-color: #dd4814;
+    border-color: #e95420;
+}
+
+scale trough,
+progressbar trough {
+    background-color: rgba(255, 255, 255, 0.16);
+    border-radius: 4px;
+    min-height: 5px;
+    border: none;
+}
+
+scale highlight,
+progressbar progress {
+    background-color: #e95420;
+    border-radius: 4px;
+}
+
+scale slider {
+    background-color: #ffffff;
+    border: 1px solid rgba(0, 0, 0, 0.35);
+    border-radius: 999px;
+    min-width: 15px;
+    min-height: 15px;
+}
+
+/* Scrollbars & Separators */
+scrollbar {
+    background-color: transparent;
+}
+
+scrollbar slider {
+    background-color: rgba(255, 255, 255, 0.28);
+    border-radius: 6px;
+    min-width: 6px;
+    min-height: 6px;
+}
+
+scrollbar slider:hover {
+    background-color: rgba(255, 255, 255, 0.48);
+}
+
+separator {
+    background-color: rgba(255, 255, 255, 0.12);
+    min-width: 1px;
+    min-height: 1px;
+}
+
+/* Unity Decoration & Panel Styling Hook */
+UnityDecoration.top {
+    border-radius: 6px 6px 0 0;
+    background-color: transparent;
+    color: #ffffff;
+}

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=X-GNOME-Metatheme
+Name=Unity-Chameleon
+Comment=GPU-accelerated translucent Chameleon Glass GTK3 theme for Unity 7.8.1 (MUA)
+Encoding=UTF-8
+
+[X-GNOME-Metatheme]
+GtkTheme=Unity-Chameleon
+IconTheme=Unity-Mono-Flat
+CursorTheme=DMZ-White
+CursorSize=24
+ButtonLayout=close,minimize,maximize:

@@ -206,10 +206,15 @@ install -d "$STAGE/share/icons/hicolor/scalable/apps"
 install -m 644 "$ROOT/apps/icons"/*.svg "$STAGE/share/icons/hicolor/scalable/apps/"
 install -m 644 "$ROOT/scopes/applications/unity-dash-music.desktop" "$STAGE/share/applications/unity-dash-music.desktop"
 
-echo "=== [6/7] Building & Installing Native Unity 7.8.1 MUA Apps (Files, Notes, Archiver, Media Player, Tweak Tool, Settings) ==="
+echo "=== [6/7] Building & Installing Native Unity 7.8.1 MUA Apps, Chameleon Theme & Mono-Flat Icons ==="
 install -d "$STAGE/lib/mua/mua"
 install -m 644 "$ROOT/apps/mua/mua"/*.py "$STAGE/lib/mua/mua/"
-install -m 755 "$ROOT/apps/mua/mua-demo" "$STAGE/bin/mua-demo"
+
+# Install Unity-Chameleon GTK3 theme & Unity-Mono-Flat monochrome Dash-style icon theme
+install -d "$STAGE/share/themes/Unity-Chameleon/gtk-3.0"
+install -m 644 "$ROOT/themes/gtk/Unity-Chameleon/index.theme" "$STAGE/share/themes/Unity-Chameleon/index.theme"
+install -m 644 "$ROOT/themes/gtk/Unity-Chameleon/gtk-3.0/gtk.css" "$STAGE/share/themes/Unity-Chameleon/gtk-3.0/gtk.css"
+python3 "$ROOT/scripts/generate-mono-flat-icons.py" "$STAGE/share/icons/Unity-Mono-Flat"
 
 # Preserve compiled C classic control center as optional fallback, install MUA Settings as primary
 if [ -f "$STAGE/bin/unity-control-center" ] && file "$STAGE/bin/unity-control-center" | grep -q ELF; then
@@ -217,26 +222,19 @@ if [ -f "$STAGE/bin/unity-control-center" ] && file "$STAGE/bin/unity-control-ce
 fi
 install -m 755 "$ROOT/apps/unity-settings/unity-control-center" "$STAGE/bin/unity-control-center"
 install -m 755 "$ROOT/apps/unity-files/unity-files" "$STAGE/bin/unity-files"
+install -m 755 "$ROOT/apps/unity-files/unity-file-dialog" "$STAGE/bin/unity-file-dialog"
 install -m 755 "$ROOT/apps/unity-notes/unity-notes" "$STAGE/bin/unity-notes"
 install -m 755 "$ROOT/apps/unity-archiver/unity-archiver" "$STAGE/bin/unity-archiver"
 install -m 755 "$ROOT/apps/unity-media-player/unity-media-player" "$STAGE/bin/unity-media-player"
 install -m 755 "$ROOT/apps/unity-tweak-tool/unity-tweak-tool" "$STAGE/bin/unity-tweak-tool"
+install -m 755 "$ROOT/apps/unity-clock/unity-clock" "$STAGE/bin/unity-clock"
 install -m 755 "$ROOT/apps/unity-terminal/unity-terminal" "$STAGE/bin/unity-terminal"
 ln -sf "$PREFIX/bin/unity-terminal" "$STAGE/bin/gnome-terminal"
 ln -sf "$PREFIX/bin/unity-terminal" "$STAGE/bin/x-terminal-emulator"
 
-valac -X -w --pkg gtk+-3.0 --pkg gio-2.0 --pkg gdk-3.0 \
-  -o "$STAGE/bin/unity-file-dialog" \
-  "$ROOT/apps/unity-files/unity-file-dialog.vala"
-
 valac -X -w --pkg gtk+-3.0 --pkg gio-2.0 --pkg gio-unix-2.0 --pkg gdk-3.0 --pkg cairo --pkg gtk-layer-shell-0 \
   -o "$STAGE/libexec/unity-desktop" \
   "$ROOT/apps/unity-files/unity-desktop.vala"
-
-valac -X -w --pkg gtk+-3.0 --pkg gio-2.0 --pkg gdk-3.0 --pkg cairo --pkg json-glib-1.0 --pkg libnotify --pkg libcanberra --pkg libcanberra-gtk \
-  -X -lcanberra-gtk3 -X -lm \
-  -o "$STAGE/bin/unity-clock" \
-  "$ROOT/apps/unity-clock/unity-clock.vala"
 
 valac -X -w --pkg gtk+-3.0 --pkg gio-2.0 --pkg gdk-3.0 \
   -X -lm \

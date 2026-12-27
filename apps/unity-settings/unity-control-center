@@ -392,8 +392,8 @@ class SettingsWindow(MuaWindow):
         c_th = MuaGlassCard(spacing=10)
         c_th.pack_start(MuaSectionHeader("Theme & Launcher", "preferences-desktop-theme-symbolic"), False, False, 0)
         if self.iface_s:
-            c_th.pack_start(MuaComboRow("GTK Theme", ["Ambiance", "Radiance", "Yaru", "Yaru-dark"], self.iface_s.get_string("gtk-theme"), on_change=lambda v: self.iface_s.set_string("gtk-theme", v)), False, False, 0)
-            c_th.pack_start(MuaComboRow("Icon Theme", ["ubuntu-mono-dark", "ubuntu-mono-light", "Humanity", "Yaru"], self.iface_s.get_string("icon-theme"), on_change=lambda v: self.iface_s.set_string("icon-theme", v)), False, False, 0)
+            c_th.pack_start(MuaComboRow("GTK Theme", ["Unity-Chameleon", "Adwaita-dark", "Yaru-dark"], self.iface_s.get_string("gtk-theme"), on_change=lambda v: self.iface_s.set_string("gtk-theme", v)), False, False, 0)
+            c_th.pack_start(MuaComboRow("Icon Theme", ["Unity-Mono-Flat", "Adwaita", "Yaru"], self.iface_s.get_string("icon-theme"), on_change=lambda v: self.iface_s.set_string("icon-theme", v)), False, False, 0)
         if self.unity_c:
             try:
                 sz = self.unity_c.get_int("icon-size")

@@ -551,6 +551,7 @@ private:
   void BuildDecorationTexture();
   void CleanupCachedTextures();
   void UpdateMuaGlassProperty();
+  bool IsChameleonMenuPopup() const;
 
 public:
   std::unique_ptr <UnityMinimizedHandler> mMinimizeHandler;

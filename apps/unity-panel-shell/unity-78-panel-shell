@@ -574,23 +574,70 @@ def _write_cc_pill_svg(net_kind, vol_pct, vol_muted, has_bat, bat_pct, bat_statu
         )
     vol_svg = spkr + waves
 
-    # 3. Battery glyph (x=45..66)
+    # 3. State-based Battery icon + live percentage readout (x=45..)
     if has_bat:
-        fill_w = max(1.5, min(14.0, 14.0 * (bat_pct / 100.0)))
-        fill_col = "#E95420" if (bat_pct <= 15 and bat_status != "Charging") else fg
-        bolt = ""
-        if bat_status == "Charging":
-            bolt = f'<polygon points="54.5,3.2 51.2,9.3 53.8,9.3 52.5,14.8 56.5,8.4 53.9,8.4" fill="{bolt_fg}"/>'
-        bat_svg = (
-            f'<rect x="45.5" y="4" width="18" height="10" rx="2" fill="none" stroke="{fg}" stroke-width="1.4"/>'
-            f'<rect x="64" y="6.8" width="2" height="4.4" rx="0.8" fill="{fg}"/>'
-            f'<rect x="47.5" y="6" width="{fill_w:.1f}" height="6" rx="1" fill="{fill_col}"/>'
-            + bolt
+        pct = max(0, min(100, int(bat_pct)))
+        is_charging = bat_status == "Charging"
+        is_full = (bat_status in ("Full", "Not charging") and pct >= 98) or pct >= 99
+        fill_w = max(0.0, min(14.5, 14.5 * (pct / 100.0)))
+
+        if is_charging:
+            fill_col = "#1B8A34" if dark_fg else "#32D74B"
+            stroke_col = fill_col
+        elif pct <= 15:
+            fill_col = "#D70015" if dark_fg else "#FF453A"
+            stroke_col = fill_col
+        elif pct <= 25:
+            fill_col = "#C97A00" if dark_fg else "#FF9F0A"
+            stroke_col = fill_col
+        else:
+            fill_col = fg
+            stroke_col = fg
+
+        # Crisp flat-monochrome battery shell with proportional state fill
+        fill_rect = (
+            f'<rect x="47.2" y="5.6" width="{fill_w:.1f}" height="6.8" rx="1.1" fill="{fill_col}"/>'
+            if fill_w > 0.6 else ""
         )
-        width = 68
+        overlay_glyph = ""
+        if is_charging:
+            # High-contrast lightning bolt badge over battery reflecting charging state
+            overlay_glyph = (
+                f'<polygon points="55.4,1.8 50.6,9.4 54.0,9.4 52.8,16.2 58.0,8.2 54.6,8.2" '
+                f'fill="{fg}" stroke="{bolt_fg}" stroke-width="0.9" stroke-linejoin="round"/>'
+            )
+        elif is_full:
+            # Crisp small check mark when charged full
+            overlay_glyph = (
+                f'<path d="M51.5 9.1 L53.6 11.2 L57.4 7.0" fill="none" '
+                f'stroke="{bolt_fg}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>'
+            )
+        elif pct <= 15:
+            # Alert exclamation when critically low
+            overlay_glyph = (
+                f'<line x1="54.5" y1="6.3" x2="54.5" y2="9.8" stroke="{fg}" stroke-width="1.5" stroke-linecap="round"/>'
+                f'<circle cx="54.5" cy="11.6" r="0.85" fill="{fg}"/>'
+            )
+
+        pct_str = f"{pct}%"
+        pct_x = 69.5
+        bat_svg = (
+            f'<rect x="45.5" y="3.8" width="18.2" height="10.4" rx="2.2" fill="none" stroke="{stroke_col}" stroke-width="1.45"/>'
+            f'<rect x="64.2" y="6.6" width="2.2" height="4.8" rx="0.9" fill="{stroke_col}"/>'
+            + fill_rect
+            + overlay_glyph
+            + f'<text x="{pct_x}" y="12.7" font-family="Ubuntu, sans-serif" font-size="10.5" font-weight="600" fill="{fg}">{pct_str}</text>'
+        )
+        width = 98 if pct == 100 else 93
     else:
-        bat_svg = ""
-        width = 43
+        # Clean AC power plug glyph
+        bat_svg = (
+            f'<line x1="49" y1="4.5" x2="49" y2="7.5" stroke="{fg}" stroke-width="1.5" stroke-linecap="round"/>'
+            f'<line x1="54" y1="4.5" x2="54" y2="7.5" stroke="{fg}" stroke-width="1.5" stroke-linecap="round"/>'
+            f'<path d="M47 7.5 H56 V10.2 C56 12.6 54 14.2 51.5 14.2 C49 14.2 47 12.6 47 10.2 Z" fill="{fg}"/>'
+            f'<line x1="51.5" y1="14.2" x2="51.5" y2="16.5" stroke="{fg}" stroke-width="1.5" stroke-linecap="round"/>'
+        )
+        width = 61
 
     svg = (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="18" viewBox="0 0 {width} 18">'
