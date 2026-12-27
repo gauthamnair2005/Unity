@@ -4,7 +4,7 @@ PartOf=graphical-session.target
 After=graphical-session.target
 
 [Service]
-Environment=PATH=/opt/unity-7.8/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PATH=/opt/unity-7.8/bin:/usr/local/bin:/usr/bin:/bin:/snap/bin
 ExecStart=/usr/bin/python3 /opt/unity-7.8/libexec/unity-78-gestures
 Restart=on-failure
 RestartSec=3
