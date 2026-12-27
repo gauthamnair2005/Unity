@@ -159,10 +159,7 @@ def dispatch_action(action: str):
     if not action or action == "none":
         return
 
-    is_wayland = (
-        os.environ.get("UNITY_78_WAYLAND_HOSTED") == "1"
-        or (os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland" and not os.environ.get("DISPLAY"))
-    )
+    is_wayland = bool(os.environ.get("WAYLAND_DISPLAY")) and not os.environ.get("DISPLAY") and os.path.exists(WL_SOCK)
 
     if is_wayland:
         if action in ("expo", "overview"):
@@ -512,8 +509,5 @@ if __name__ == "__main__":
     if len(sys.argv) >= 3 and sys.argv[1] == "--trigger":
         load_config()
         dispatch_action(sys.argv[2])
-    elif os.environ.get("UNITY_78_WAYLAND_HOSTED") == "1":
-        while True:
-            time.sleep(3600)
     else:
         run_daemon()
