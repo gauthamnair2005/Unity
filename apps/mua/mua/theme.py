@@ -72,7 +72,9 @@ def paint_mua_glass(cr, width, height, chameleon, radius=0.0, draw_border=True):
       - When custom presets/opacity/software-fallback are explicitly requested, falls
         back cleanly to software Cairo tinting over the GPU blur.
     """
-    glass_enabled = getattr(chameleon, "glass_enabled", True)
+    screen = Gdk.Screen.get_default()
+    composited = bool(screen is not None and screen.is_composited())
+    glass_enabled = getattr(chameleon, "glass_enabled", True) and composited
     use_gpu_only = (
         glass_enabled
         and os.environ.get("MUA_SOFTWARE_GLASS") != "1"

@@ -641,7 +641,7 @@ def _setup_chameleon_glass_window(win, chameleon, radius=12):
     win.set_decorated(False)
     screen = win.get_screen()
     visual = screen.get_rgba_visual()
-    if visual is not None and screen.is_composited():
+    if visual is not None:
         win.set_visual(visual)
     win.set_app_paintable(True)
     win.connect("realize", lambda *_: _set_x11_mua_glass_property(win.get_window(), 1 if chameleon.glass_enabled else 0, radius=radius))

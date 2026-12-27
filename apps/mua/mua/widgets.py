@@ -264,7 +264,7 @@ class MuaWindow(Gtk.ApplicationWindow):
         # Enable true per-pixel RGBA translucency
         screen = self.get_screen()
         visual = screen.get_rgba_visual()
-        if visual is not None and screen.is_composited():
+        if visual is not None:
             self.set_visual(visual)
         self.set_app_paintable(True)
 
@@ -843,7 +843,7 @@ class MuaDialog(Gtk.Window):
 
         screen = self.get_screen()
         visual = screen.get_rgba_visual()
-        if visual is not None and screen.is_composited():
+        if visual is not None:
             self.set_visual(visual)
         self.set_app_paintable(True)
         self.connect(

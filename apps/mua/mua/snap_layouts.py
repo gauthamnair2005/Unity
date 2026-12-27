@@ -378,7 +378,7 @@ class MuaSnapLayoutsPopup(Gtk.Window):
 
         screen = self.get_screen()
         visual = screen.get_rgba_visual()
-        if visual is not None and screen.is_composited():
+        if visual is not None:
             self.set_visual(visual)
         self.set_app_paintable(True)
 
