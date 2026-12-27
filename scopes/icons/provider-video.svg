@@ -1,20 +1,3 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
-  <defs>
-    <linearGradient id="amb-bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#4B4944"/>
-      <stop offset="100%" stop-color="#2E2D2A"/>
-    </linearGradient>
-    <linearGradient id="amb-hi" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.14"/>
-      <stop offset="45%" stop-color="#FFFFFF" stop-opacity="0.0"/>
-    </linearGradient>
-  </defs>
-  <rect x="6" y="6" width="116" height="116" rx="22" fill="url(#amb-bg)" stroke="#1E1D1B" stroke-width="2"/>
-  <rect x="7" y="7" width="114" height="114" rx="21" fill="url(#amb-hi)" stroke="#63605A" stroke-opacity="0.35" stroke-width="1"/>
-  
-  <rect x="24" y="32" width="80" height="64" rx="9" fill="none" stroke="#DFD8C8" stroke-width="5.5"/>
-  <polygon points="54,48 54,80 82,64" fill="#DD4814"/>
-  <line x1="36" y1="32" x2="36" y2="96" stroke="#DFD8C8" stroke-width="3" opacity="0.45"/>
-  <line x1="92" y1="32" x2="92" y2="96" stroke="#DFD8C8" stroke-width="3" opacity="0.45"/>
-
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <path fill="#ffffff" d="M4 4.5h16A1.5 1.5 0 0 1 21.5 6v12a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 18V6A1.5 1.5 0 0 1 4 4.5Zm.5 2.5v2h2V7h-2Zm0 4v2h2v-2h-2Zm0 4v2h2v-2h-2Zm13-8v2h2V7h-2Zm0 4v2h2v-2h-2Zm0 4v2h2v-2h-2ZM10 8.5v7l5.5-3.5L10 8.5Z"/>
 </svg>
