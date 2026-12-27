@@ -16,6 +16,8 @@ import calendar
 from concurrent.futures import ThreadPoolExecutor
 import datetime
 import glob
+import hashlib
+import math
 import os
 import re
 import signal
@@ -23,6 +25,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
+import urllib.request
 
 EXECUTOR = ThreadPoolExecutor(max_workers=6, thread_name_prefix="unity78-panel")
 
@@ -243,6 +247,32 @@ window.cc-popup.mua-light .cc-footer {
 .cc-icon-btn:hover {
     background-color: rgba(255, 255, 255, 0.14);
     border-color: rgba(255, 255, 255, 0.22);
+}
+.cc-media-play {
+    background-image: none;
+    background-color: alpha(@mua_accent, 0.88);
+    border: 1px solid alpha(@mua_accent, 0.65);
+    border-radius: 999px;
+    min-width: 30px;
+    min-height: 30px;
+    padding: 0;
+    color: #FFFFFF;
+    box-shadow: none;
+}
+.cc-media-play:hover {
+    background-color: shade(@mua_accent, 1.12);
+}
+progressbar.cc-media-prog trough {
+    min-height: 3px;
+    border-radius: 2px;
+    background-color: rgba(255, 255, 255, 0.18);
+    border: none;
+}
+progressbar.cc-media-prog progress {
+    min-height: 3px;
+    border-radius: 2px;
+    background-color: @mua_accent;
+    border: none;
 }
 .cc-row-btn {
     background-image: none;
@@ -625,7 +655,42 @@ def _read_power_profile():
     return "balanced"
 
 
+MPRIS_ART_CACHE_DIR = os.path.join(RUNTIME_DIR, "unity78-mpris-art")
+
+
+def _resolve_mpris_art_path(art_url):
+    """Resolve an MPRIS2 mpris:artUrl (file://, local path, or http(s)://) to a local file path."""
+    if not art_url:
+        return ""
+    url = str(art_url).strip()
+    if url.startswith("file://"):
+        local = urllib.parse.unquote(url[7:])
+        return local if os.path.isfile(local) else ""
+    if os.path.isfile(url):
+        return url
+    if url.startswith(("http://", "https://")):
+        try:
+            os.makedirs(MPRIS_ART_CACHE_DIR, exist_ok=True)
+            key = hashlib.sha256(url.encode("utf-8")).hexdigest()[:24]
+            dst = os.path.join(MPRIS_ART_CACHE_DIR, f"{key}.img")
+            if os.path.isfile(dst) and os.path.getsize(dst) > 128:
+                return dst
+            req = urllib.request.Request(url, headers={"User-Agent": "Unity-7.8-PanelShell/1.0"})
+            with urllib.request.urlopen(req, timeout=2.5) as resp:
+                data = resp.read(2 * 1024 * 1024)
+            if data and len(data) > 64:
+                tmp = dst + ".tmp"
+                with open(tmp, "wb") as f:
+                    f.write(data)
+                os.replace(tmp, dst)
+                return dst
+        except Exception:
+            pass
+    return ""
+
+
 def _read_mpris():
+    """Query active MPRIS2 players (preferring Playing over Paused) with artUrl, identity & progress."""
     try:
         bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
         names = bus.call_sync(
@@ -633,6 +698,7 @@ def _read_mpris():
             "ListNames", None, None, Gio.DBusCallFlags.NONE, 1000, None
         ).unpack()[0]
         players = [n for n in names if n.startswith("org.mpris.MediaPlayer2.")]
+        best = None
         for p in players:
             try:
                 props = bus.call_sync(
@@ -640,17 +706,47 @@ def _read_mpris():
                     "GetAll", GLib.Variant("(s)", ("org.mpris.MediaPlayer2.Player",)),
                     None, Gio.DBusCallFlags.NONE, 800, None
                 ).unpack()[0]
-                status = props.get("PlaybackStatus", "Stopped")
-                if status in ("Playing", "Paused"):
-                    meta = props.get("Metadata", {})
-                    title = str(meta.get("xesam:title") or "").strip()
-                    artists = meta.get("xesam:artist") or []
-                    artist = ", ".join(str(a) for a in artists if a) if isinstance(artists, (list, tuple)) else str(artists)
-                    if not title:
-                        title = p.split(".")[-1].capitalize()
-                    return p, status, title, artist
+                status = str(props.get("PlaybackStatus", "Stopped"))
+                if status not in ("Playing", "Paused"):
+                    continue
+                meta = props.get("Metadata", {}) or {}
+                title = str(meta.get("xesam:title") or "").strip()
+                artists = meta.get("xesam:artist") or []
+                artist = ", ".join(str(a) for a in artists if a) if isinstance(artists, (list, tuple)) else str(artists)
+                album = str(meta.get("xesam:album") or "").strip()
+                if not artist and album:
+                    artist = album
+                art_url = str(meta.get("mpris:artUrl") or "").strip()
+                try:
+                    length_us = int(meta.get("mpris:length") or 0)
+                except Exception:
+                    length_us = 0
+                try:
+                    pos_us = int(props.get("Position") or 0)
+                except Exception:
+                    pos_us = 0
+                identity = ""
+                try:
+                    identity = str(bus.call_sync(
+                        p, "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties",
+                        "Get", GLib.Variant("(ss)", ("org.mpris.MediaPlayer2", "Identity")),
+                        None, Gio.DBusCallFlags.NONE, 400, None
+                    ).unpack()[0] or "").strip()
+                except Exception:
+                    pass
+                if not identity:
+                    parts = [s for s in p.replace("org.mpris.MediaPlayer2.", "").split(".") if not s.startswith("instance")]
+                    identity = (parts[0] if parts else "Media").capitalize()
+                if not title:
+                    title = identity
+                entry = (p, status, title, artist, art_url, identity, pos_us, length_us)
+                if status == "Playing":
+                    return entry
+                if best is None:
+                    best = entry
             except Exception:
                 continue
+        return best
     except Exception:
         pass
     return None
@@ -667,7 +763,81 @@ def _mpris_cmd(bus_name, method):
         pass
 
 
-def _write_cc_pill_svg(net_kind, vol_pct, vol_muted, has_bat, bat_pct, bat_status, dark_fg=False):
+def _mpris_raise(bus_name):
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        bus.call(
+            bus_name, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2",
+            "Raise", None, None, Gio.DBusCallFlags.NONE, 1000, None, None, None
+        )
+    except Exception:
+        pass
+
+
+class _MediaArtPreview(Gtk.DrawingArea):
+    """56x56 rounded-corner center-cropped album/video thumbnail preview for Control Center."""
+
+    def __init__(self, size=56):
+        super().__init__()
+        self._size = size
+        self._pixbuf = None
+        self._fallback_pb = None
+        self.set_size_request(size, size)
+        self.connect("draw", self._on_draw)
+
+    def set_pixbuf(self, pb):
+        self._pixbuf = pb
+        self.queue_draw()
+
+    def _get_fallback(self):
+        if self._fallback_pb is None:
+            try:
+                th = Gtk.IconTheme.get_default()
+                self._fallback_pb = th.load_icon("audio-x-generic-symbolic", 26, Gtk.IconLookupFlags.FORCE_SIZE)
+            except Exception:
+                self._fallback_pb = False
+        return self._fallback_pb if self._fallback_pb else None
+
+    def _on_draw(self, _w, cr):
+        s = float(self._size)
+        r = 7.0
+        cr.new_sub_path()
+        cr.arc(s - r, r, r, -math.pi / 2.0, 0.0)
+        cr.arc(s - r, s - r, r, 0.0, math.pi / 2.0)
+        cr.arc(r, s - r, r, math.pi / 2.0, math.pi)
+        cr.arc(r, r, r, math.pi, 3.0 * math.pi / 2.0)
+        cr.close_path()
+
+        cr.save()
+        cr.clip_preserve()
+        if self._pixbuf is not None:
+            pw, ph = self._pixbuf.get_width(), self._pixbuf.get_height()
+            if pw > 0 and ph > 0:
+                scale = max(s / pw, s / ph)
+                sw, sh = pw * scale, ph * scale
+                ox, oy = (s - sw) / 2.0, (s - sh) / 2.0
+                cr.translate(ox, oy)
+                cr.scale(scale, scale)
+                Gdk.cairo_set_source_pixbuf(cr, self._pixbuf, 0, 0)
+                cr.paint()
+        else:
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.11)
+            cr.paint()
+            fb = self._get_fallback()
+            if fb is not None:
+                fx = (s - fb.get_width()) / 2.0
+                fy = (s - fb.get_height()) / 2.0
+                Gdk.cairo_set_source_pixbuf(cr, fb, fx, fy)
+                cr.paint_with_alpha(0.85)
+        cr.restore()
+
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.24)
+        cr.set_line_width(1.0)
+        cr.stroke()
+        return False
+
+
+def _write_cc_pill_svg(net_kind, vol_pct, vol_muted, has_bat, bat_pct, bat_status, dark_fg=False, media_state="", accent_hex="#E95420"):
     """Render a crisp 68x18 adaptive monochrome composite SVG for Unity's Top Panel."""
     fg = "#141414" if dark_fg else "#ffffff"
     bolt_fg = "#ffffff" if dark_fg else "#1a0510"
@@ -809,10 +979,25 @@ def _write_cc_pill_svg(net_kind, vol_pct, vol_muted, has_bat, bat_pct, bat_statu
         )
         width = 61
 
-    svg = (
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="18" viewBox="0 0 {width} 18">'
-        f'{net_svg}{vol_svg}{bat_svg}</svg>'
-    )
+    if media_state in ("Playing", "Paused"):
+        m_col = (accent_hex or fg) if media_state == "Playing" else fg
+        m_op = "1.0" if media_state == "Playing" else "0.55"
+        media_svg = (
+            f'<rect x="2.0" y="9.2" width="2.4" height="5.6" rx="1.1" fill="{m_col}" fill-opacity="{m_op}"/>'
+            f'<rect x="6.0" y="4.0" width="2.4" height="10.8" rx="1.1" fill="{m_col}" fill-opacity="{m_op}"/>'
+            f'<rect x="10.0" y="6.8" width="2.4" height="8.0" rx="1.1" fill="{m_col}" fill-opacity="{m_op}"/>'
+            f'<rect x="14.0" y="10.4" width="2.4" height="4.4" rx="1.1" fill="{m_col}" fill-opacity="{m_op}"/>'
+        )
+        total_w = width + 22
+        svg = (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{total_w}" height="18" viewBox="0 0 {total_w} 18">'
+            f'{media_svg}<g transform="translate(22, 0)">{net_svg}{vol_svg}{bat_svg}</g></svg>'
+        )
+    else:
+        svg = (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="18" viewBox="0 0 {width} 18">'
+            f'{net_svg}{vol_svg}{bat_svg}</svg>'
+        )
     tmp = CC_PILL_SVG + ".tmp"
     try:
         with open(tmp, "w", encoding="utf-8") as f:
@@ -1319,16 +1504,27 @@ class ControlCenterPopup(BaseGlassPopup):
 
         vb.pack_start(sliders, False, False, 0)
 
-        # Live Media Card (hidden unless MPRIS2 active)
-        self.media_card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        # Live Media Card with Rounded Thumbnail Preview & Progress Bar (hidden unless MPRIS2 active)
+        self.media_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
         self.media_card.get_style_context().add_class("cc-section")
         self.media_card.set_no_show_all(True)
+        self._last_art_url = None
 
-        m_ic = Gtk.Image.new_from_icon_name("audio-x-generic-symbolic", Gtk.IconSize.DND)
-        m_ic.set_pixel_size(24)
-        self.media_card.pack_start(m_ic, False, False, 2)
+        m_top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
 
-        m_txt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        art_ev = Gtk.EventBox()
+        art_ev.set_visible_window(False)
+        art_ev.set_tooltip_text("Click to raise media player")
+        self.media_art = _MediaArtPreview(size=56)
+        art_ev.add(self.media_art)
+        art_ev.connect("button-press-event", lambda *_: (self._mpris_bus and EXECUTOR.submit(_mpris_raise, self._mpris_bus), True)[1])
+        m_top.pack_start(art_ev, False, False, 0)
+
+        m_txt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        m_txt.set_valign(Gtk.Align.CENTER)
+        self.media_player_lbl = Gtk.Label(label="", xalign=0)
+        self.media_player_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        self.media_player_lbl.get_style_context().add_class("cc-dim")
         self.media_title = Gtk.Label(label="", xalign=0)
         self.media_title.set_ellipsize(Pango.EllipsizeMode.END)
         self.media_title.set_max_width_chars(20)
@@ -1336,18 +1532,20 @@ class ControlCenterPopup(BaseGlassPopup):
         self.media_artist.set_ellipsize(Pango.EllipsizeMode.END)
         self.media_artist.set_max_width_chars(22)
         self.media_artist.get_style_context().add_class("cc-dim")
+        m_txt.pack_start(self.media_player_lbl, False, False, 0)
         m_txt.pack_start(self.media_title, False, False, 0)
         m_txt.pack_start(self.media_artist, False, False, 0)
-        self.media_card.pack_start(m_txt, True, True, 0)
+        m_top.pack_start(m_txt, True, True, 0)
 
-        m_ctrl = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        m_ctrl = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3)
+        m_ctrl.set_valign(Gtk.Align.CENTER)
         for icon, method in (
             ("media-skip-backward-symbolic", "Previous"),
             ("media-playback-pause-symbolic", "PlayPause"),
             ("media-skip-forward-symbolic", "Next"),
         ):
             b = Gtk.Button()
-            b.get_style_context().add_class("cc-icon-btn")
+            b.get_style_context().add_class("cc-media-play" if method == "PlayPause" else "cc-icon-btn")
             im = Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.MENU)
             im.set_pixel_size(15)
             b.add(im)
@@ -1355,7 +1553,13 @@ class ControlCenterPopup(BaseGlassPopup):
                 self.media_play_img = im
             b.connect("clicked", lambda _w, m=method: self._on_mpris_btn(m))
             m_ctrl.pack_start(b, False, False, 0)
-        self.media_card.pack_end(m_ctrl, False, False, 0)
+        m_top.pack_end(m_ctrl, False, False, 0)
+        self.media_card.pack_start(m_top, False, False, 0)
+
+        self.media_prog = Gtk.ProgressBar()
+        self.media_prog.get_style_context().add_class("cc-media-prog")
+        self.media_prog.set_no_show_all(True)
+        self.media_card.pack_start(self.media_prog, False, False, 0)
         vb.pack_start(self.media_card, False, False, 0)
 
         return vb
@@ -1546,17 +1750,46 @@ class ControlCenterPopup(BaseGlassPopup):
 
         mpris = snap["mpris"]
         if mpris:
-            bus_n, status, title, artist = mpris
+            bus_n, status, title, artist, art_url, identity, pos_us, length_us = mpris
             self._mpris_bus = bus_n
-            self.media_title.set_text(title)
-            self.media_artist.set_text(artist or status)
+            self.media_player_lbl.set_markup(
+                f"<small>{GLib.markup_escape_text(identity)} • {GLib.markup_escape_text(status)}</small>"
+            )
+            self.media_title.set_markup(f"<b>{GLib.markup_escape_text(title)}</b>")
+            self.media_artist.set_text(artist or identity)
             self.media_play_img.set_from_icon_name(
                 "media-playback-pause-symbolic" if status == "Playing" else "media-playback-start-symbolic",
                 Gtk.IconSize.MENU,
             )
+            if length_us > 0 and pos_us >= 0:
+                self.media_prog.set_fraction(max(0.0, min(1.0, float(pos_us) / float(length_us))))
+                self.media_prog.show()
+            else:
+                self.media_prog.hide()
+            if art_url != self._last_art_url:
+                self._last_art_url = art_url
+                if not art_url:
+                    self.media_art.set_pixbuf(None)
+                else:
+                    def _load_art(url=art_url):
+                        pb = None
+                        local = _resolve_mpris_art_path(url)
+                        if local:
+                            try:
+                                pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(local, 112, 112, True)
+                            except Exception:
+                                pb = None
+                        def _set_art():
+                            if self._last_art_url == url:
+                                self.media_art.set_pixbuf(pb)
+                            return False
+                        GLib.idle_add(_set_art)
+                    EXECUTOR.submit(_load_art)
             self.media_card.show_all()
         else:
             self._mpris_bus = None
+            self._last_art_url = None
+            self.media_art.set_pixbuf(None)
             self.media_card.hide()
 
     def refresh_ui(self):
@@ -2930,10 +3163,15 @@ class UnityPanelShell:
                 vol_bucket = 0 if (muted or vol == 0) else (1 if vol < 45 else 2)
                 dark_fg = self.chameleon.is_light_panel
                 accent_hex = self.chameleon.accent_hex
-                pill_key = (net_kind, vol_bucket, muted, has_bat, bat_pct, bat_st, self._unread > 0, self.dnd, dark_fg, accent_hex)
+                mpris_snap = snap.get("mpris")
+                media_state = mpris_snap[1] if mpris_snap else ""
+                pill_key = (net_kind, vol_bucket, muted, has_bat, bat_pct, bat_st, self._unread > 0, self.dnd, dark_fg, accent_hex, media_state)
                 changed = force_emit or (pill_key != self._last_pill_key)
                 if changed:
-                    cc_svg = _write_cc_pill_svg(net_kind, vol, muted, has_bat, bat_pct, bat_st, dark_fg=dark_fg)
+                    cc_svg = _write_cc_pill_svg(
+                        net_kind, vol, muted, has_bat, bat_pct, bat_st,
+                        dark_fg=dark_fg, media_state=media_state, accent_hex=accent_hex,
+                    )
                     notif_svg = _write_notif_dot_svg(self._unread, self.dnd, dark_fg=dark_fg, accent_hex=accent_hex)
                     clock_str = datetime.datetime.now().strftime("%b %-d  %-I:%M %p")
                 else:
