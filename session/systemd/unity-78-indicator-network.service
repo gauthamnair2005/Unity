@@ -11,6 +11,5 @@ Environment=XDG_DATA_DIRS=/opt/unity-7.8/share:/usr/share/ubuntu:/usr/local/shar
 ExecStart=/opt/unity-7.8/libexec/indicator-network/indicator-network-service
 Restart=on-failure
 RestartSec=2
-
-[Install]
-WantedBy=unity-78-session.target
+# Superseded by unified libcontrolcenter.so + unity-78-panel-shell.
+# Start manually only when opting into UNITY_CLASSIC_INDICATORS=1.

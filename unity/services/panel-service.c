@@ -1481,7 +1481,10 @@ load_indicators (PanelService *self)
       /* Modern unified panel mode: drop legacy standalone indicators unless UNITY_CLASSIC_INDICATORS is set */
       if (g_getenv ("UNITY_CLASSIC_INDICATORS") == NULL &&
           (g_strcmp0 (name, "libprintersmenu.so") == 0 ||
-           g_strcmp0 (name, "libnotifications.so") == 0))
+           g_strcmp0 (name, "libnotifications.so") == 0 ||
+           g_strcmp0 (name, "libnetwork.so") == 0 ||
+           g_strcmp0 (name, "libnetworkmenu.so") == 0 ||
+           g_strcmp0 (name, "liba11y.so") == 0))
         continue;
 
       path = g_build_filename (INDICATORDIR, name, NULL);
@@ -1530,7 +1533,9 @@ load_indicators_from_indicator_files (PanelService *self)
            g_strcmp0 (name, "com.canonical.indicator.bluetooth") == 0 ||
            g_strcmp0 (name, "com.canonical.indicator.datetime") == 0 ||
            g_strcmp0 (name, "com.canonical.indicator.session") == 0 ||
-           g_strcmp0 (name, "com.canonical.indicator.keyboard") == 0))
+           g_strcmp0 (name, "com.canonical.indicator.keyboard") == 0 ||
+           g_strcmp0 (name, "com.canonical.indicator.network") == 0 ||
+           g_strcmp0 (name, "com.canonical.indicator.a11y") == 0))
         continue;
 
       filename = g_build_filename (INDICATOR_SERVICE_DIR, name, NULL);
@@ -1747,6 +1752,28 @@ indicator_entry_null_to_variant (const gchar     *indicator_id,
                          -1);
 }
 
+static gboolean
+is_suppressed_legacy_entry (const gchar *indicator_id, const gchar *name_hint)
+{
+  if (g_getenv ("UNITY_CLASSIC_INDICATORS") != NULL)
+    return FALSE;
+  if (!name_hint || !*name_hint)
+    return FALSE;
+  if (g_strcmp0 (indicator_id, "libapplication.so") != 0)
+    return FALSE;
+
+  gchar *low = g_ascii_strdown (name_hint, -1);
+  gboolean suppress = (strstr (low, "nm-applet") != NULL ||
+                       strstr (low, "unity-legacy-network") != NULL ||
+                       strstr (low, "indicator-network") != NULL ||
+                       strstr (low, "network-manager") != NULL ||
+                       strstr (low, "a11y-profile-manager") != NULL ||
+                       strstr (low, "a11y") != NULL ||
+                       strstr (low, "accessibility") != NULL);
+  g_free (low);
+  return suppress;
+}
+
 static void
 indicator_object_full_to_variant (PanelService *self, IndicatorObject *object,
                                   const gchar *indicator_id, GVariantBuilder *b)
@@ -1762,10 +1789,15 @@ indicator_object_full_to_variant (PanelService *self, IndicatorObject *object,
       if (object == self->priv->appmenu_indicator)
         index_hash = g_hash_table_new_full (g_direct_hash, g_direct_equal, NULL, NULL);
 
+      guint emitted = 0;
       for (e = entries; e; e = e->next)
         {
           gint prio = -1;
           IndicatorObjectEntry *entry = e->data;
+
+          if (is_suppressed_legacy_entry (indicator_id, entry->name_hint))
+            continue;
+
           gchar *id = get_indicator_entry_id_by_entry (entry);
 
           if (entry->name_hint)
@@ -1792,8 +1824,12 @@ indicator_object_full_to_variant (PanelService *self, IndicatorObject *object,
             }
 
           indicator_entry_to_variant (entry, id, indicator_id, b, prio);
+          emitted++;
           g_free (id);
         }
+
+      if (emitted == 0)
+        indicator_entry_null_to_variant (indicator_id, b);
 
       if (index_hash)
         g_hash_table_destroy (index_hash);

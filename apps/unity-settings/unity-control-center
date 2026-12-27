@@ -1,36 +1,48 @@
 #!/usr/bin/env python3
 """
 System Settings (Unity Control Center 7.8.1) — Modern Unity App (MUA)
-Compact, Dash-styled Chameleon Blurred Glass System Settings sized cleanly for 1366x768+:
-  - Personal: Appearance (live Wallpaper gallery + Themes + Launcher), Brightness & Lock,
-    Online Accounts (live ~/.config/unity-7.8/online-accounts.ini synced with MUA Files),
-    Text Entry & Language
-  - Hardware: Bluetooth (BlueZ D-Bus), Displays (xrandr + scaling), Keyboard & Fn-Lock,
-    Mouse & Touchpad (Natural/Reverse scrolling + tap-to-click), Network (NM D-Bus),
-    Power (battery + power-profiles-daemon), Sound (PipeWire wpctl)
-  - System: Date & Time, Details (Unity 7.8.1 hardware/OS & Default Apps), Universal Access,
-    Users & Sharing
-  - Full Unity Global Menu & Alt HUD support, live MuaSearchBar filter, CLI panel jump
-    (`unity-control-center appearance|mouse|network|bluetooth|sound|power|display|online-accounts|info|…`)
+Unified, Dash-styled Chameleon Blurred Glass Control & Customization Suite:
+  - Personal: Appearance, Brightness & Lock, Online Accounts (Google OAuth 2.0 PKCE,
+    Microsoft OAuth 2.0 & 2FA Device Code/Browser, GitHub 2FA, Nextcloud Login v2,
+    WebDAV/SFTP/SMB, GOA D-Bus), Text Entry
+  - Tweaks & Desktop (Merged Tweak Tool): Launcher & Panel, Themes/Icons/Cursors,
+    Fonts, Workspaces & Effects, 3/4-Finger Touchpad Gestures, Desktop & Scrolling
+  - Hardware: Dedicated Power Controls (live battery health/wattage telemetry, AC vs Battery
+    policies, lid/button actions, performance profile, session actions), Bluetooth, Displays,
+    Keyboard & Fn-Lock, Mouse & Touchpad, Network, Sound
+  - Wellbeing & Safety: Digital Wellbeing & Screen Time (live 7-day Cairo chart, per-app
+    usage & daily limits, 20-20-20 break reminders, Wind-Down Night Light), Parental Controls
+    (salted SHA-256 PIN lock, app blocklist, screen-time cap, curfew, Family DNS filter)
+  - System: Details (Flavor-Aware Real OS Logo from host OS + hardware specs), Date & Time,
+    Universal Access, Users & Sharing
 """
 
 import configparser
 from concurrent.futures import ThreadPoolExecutor
 import datetime
 import glob
+import hashlib
+import json
 import os
 import platform
 import re
+import secrets
 import shutil
 import socket
 import subprocess
 import sys
-import urllib.parse
+import threading
 
-for _p in ("/opt/unity-7.8/lib/mua", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mua")):
+for _p in (
+    "/opt/unity-7.8/lib/mua",
+    "/opt/unity-7.8/libexec/unity-settings",
+    os.path.dirname(os.path.abspath(__file__)),
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mua"),
+):
     if os.path.isdir(_p) and _p not in sys.path:
         sys.path.insert(0, _p)
 
+import cairo
 import gi
 
 gi.require_version("Gtk", "3.0")
@@ -51,12 +63,34 @@ from mua import (
     MuaTile,
     MuaTileGrid,
     MuaWindow,
+    resolve_os_branding,
 )
+import oauth_helper
 
 EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="mua-settings")
-ACCOUNTS_INI = os.path.join(GLib.get_user_config_dir(), "unity-7.8", "online-accounts.ini")
+CFG_DIR = os.path.join(GLib.get_user_config_dir(), "unity-7.8")
+DATA_DIR = os.path.join(GLib.get_user_data_dir(), "unity-7.8")
+ACCOUNTS_INI = os.path.join(CFG_DIR, "online-accounts.ini")
+TWEAK_PATH = os.path.join(CFG_DIR, "tweak.json")
+GESTURES_PATH = os.path.join(CFG_DIR, "gestures.json")
+WB_CFG_PATH = os.path.join(CFG_DIR, "wellbeing.json")
+PC_CFG_PATH = os.path.join(CFG_DIR, "parental.json")
+WB_STATS_PATH = os.path.join(DATA_DIR, "wellbeing-stats.json")
 FNLOCK_FILE = os.path.expanduser("~/.config/unity-78/fn-lock")
 CLASSIC_CC = "/opt/unity-7.8/libexec/unity-control-center-classic"
+
+GESTURE_OPTIONS = [
+    ("overview", "Window Overview / Spread (Super+W)"),
+    ("show-desktop", "Show Desktop (Ctrl+Super+D)"),
+    ("next-window", "Switch to Next Window (Alt+Tab)"),
+    ("prev-window", "Switch to Previous Window (Alt+Shift+Tab)"),
+    ("desktop-next", "Switch to Next Workspace"),
+    ("desktop-prev", "Switch to Previous Workspace"),
+    ("expo", "Workspace Grid / Expo (Super+S)"),
+    ("toggle-dash", "Toggle Application Dash (Super)"),
+    ("toggle-hud", "Toggle HUD Menu Search (Alt)"),
+    ("none", "Disabled"),
+]
 
 
 def _safe_settings(schema_id, path=None):
@@ -72,6 +106,43 @@ def _run(cmd, timeout=2.5):
         return r.returncode, r.stdout.strip()
     except Exception:
         return 1, ""
+
+
+def _load_json(path, defaults):
+    data = dict(defaults)
+    if os.path.isfile(path):
+        try:
+            raw = json.load(open(path, "r", encoding="utf-8"))
+            if isinstance(raw, dict):
+                data.update(raw)
+        except Exception:
+            pass
+    return data
+
+
+def _save_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def _scan_dirs(roots, check_subdir=None):
+    found = set()
+    for r in roots:
+        if not os.path.isdir(r):
+            continue
+        try:
+            for name in os.listdir(r):
+                full = os.path.join(r, name)
+                if not os.path.isdir(full):
+                    continue
+                if check_subdir is None or os.path.exists(os.path.join(full, check_subdir)):
+                    found.add(name)
+        except Exception:
+            pass
+    return sorted(found)
 
 
 def _read_backlight():
@@ -93,23 +164,158 @@ def _set_backlight(dev, pct, mx):
     try:
         bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
         bus.call_sync(
-            "org.freedesktop.login1", "/org/freedesktop/login1/session/auto",
-            "org.freedesktop.login1.Session", "SetBrightness",
-            GLib.Variant("(ssu)", ("backlight", dev, raw)), None, Gio.DBusCallFlags.NONE, 1500, None,
+            "org.freedesktop.login1",
+            "/org/freedesktop/login1/session/auto",
+            "org.freedesktop.login1.Session",
+            "SetBrightness",
+            GLib.Variant("(ssu)", ("backlight", dev, raw)),
+            None,
+            Gio.DBusCallFlags.NONE,
+            1500,
+            None,
         )
     except Exception:
         pass
 
 
-def _read_battery():
+def _read_battery_detailed():
+    info = {
+        "present": False,
+        "capacity": 100,
+        "status": "AC Power",
+        "health_pct": None,
+        "watts": None,
+        "voltage_v": None,
+        "cycles": None,
+        "model": "",
+        "time_str": "",
+    }
     for d in sorted(glob.glob("/sys/class/power_supply/BAT*")):
+        def _r(fn):
+            p = os.path.join(d, fn)
+            if os.path.isfile(p):
+                try:
+                    return open(p, encoding="utf-8", errors="ignore").read().strip()
+                except Exception:
+                    return ""
+            return ""
+
+        cap_s = _r("capacity")
+        if not cap_s:
+            continue
+        info["present"] = True
+        info["capacity"] = max(0, min(100, int(cap_s)))
+        info["status"] = _r("status") or "Unknown"
+        mfr = _r("manufacturer")
+        mdl = _r("model_name")
+        info["model"] = f"{mfr} {mdl}".strip()
+        cyc = _r("cycle_count")
+        if cyc.isdigit() and int(cyc) > 0:
+            info["cycles"] = int(cyc)
+
+        # Health % (charge_full/charge_full_design or energy_full/energy_full_design)
+        for full_k, des_k in (("charge_full", "charge_full_design"), ("energy_full", "energy_full_design")):
+            fs, ds = _r(full_k), _r(des_k)
+            if fs.isdigit() and ds.isdigit() and int(ds) > 0:
+                info["health_pct"] = min(100, int(round(int(fs) * 100.0 / int(ds))))
+                break
+
+        volt_s = _r("voltage_now")
+        curr_s = _r("current_now")
+        pwr_s = _r("power_now")
+        if volt_s.isdigit() and int(volt_s) > 0:
+            info["voltage_v"] = int(volt_s) / 1e6
+        if pwr_s.isdigit() and int(pwr_s) > 0:
+            info["watts"] = int(pwr_s) / 1e6
+        elif volt_s.isdigit() and curr_s.isdigit() and int(curr_s) > 0:
+            info["watts"] = (int(volt_s) * int(curr_s)) / 1e12
+
+        # Estimate time from UPower if available
+        rc, up = _run(["upower", "-i", f"/org/freedesktop/UPower/devices/battery_{os.path.basename(d)}"], 1.5)
+        if rc == 0:
+            for ln in up.splitlines():
+                if "time to empty:" in ln or "time to full:" in ln:
+                    info["time_str"] = ln.split(":", 1)[1].strip()
+                    break
+        break
+    return info
+
+
+def _get_power_profile():
+    rc, out = _run(["powerprofilesctl", "get"], 1.2)
+    if rc == 0 and out.strip():
+        return out.strip(), "powerprofilesctl"
+    pp = "/sys/firmware/acpi/platform_profile"
+    if os.path.isfile(pp):
         try:
-            cap = int(open(os.path.join(d, "capacity")).read().strip())
-            st = open(os.path.join(d, "status")).read().strip()
-            return True, cap, st
+            v = open(pp).read().strip()
+            if v == "low-power":
+                return "power-saver", "acpi"
+            if v in ("balanced", "performance"):
+                return v, "acpi"
         except Exception:
             pass
-    return False, 100, "AC Power"
+    gov = "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"
+    if os.path.isfile(gov):
+        try:
+            g = open(gov).read().strip()
+            return ("performance" if g == "performance" else "balanced"), "cpufreq"
+        except Exception:
+            pass
+    return "balanced", "default"
+
+
+def _set_power_profile(val):
+    rc, _ = _run(["powerprofilesctl", "set", val], 2.0)
+    if rc == 0:
+        return True
+    # Try org.freedesktop.UPower.PowerProfiles D-Bus
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        bus.call_sync(
+            "org.freedesktop.UPower.PowerProfiles",
+            "/org/freedesktop/UPower/PowerProfiles",
+            "org.freedesktop.DBus.Properties",
+            "Set",
+            GLib.Variant("(ssv)", ("org.freedesktop.UPower.PowerProfiles", "ActiveProfile", GLib.Variant("s", val))),
+            None,
+            Gio.DBusCallFlags.NONE,
+            1500,
+            None,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def _apply_night_light_now(enabled, temp_k):
+    t = max(2700, min(6500, int(temp_k)))
+    if enabled:
+        frac = (6500 - t) / float(6500 - 2700)
+        gamma = f"1.0:{round(1.0 - 0.19 * frac, 3)}:{round(1.0 - 0.42 * frac, 3)}"
+    else:
+        gamma = "1.0:1.0:1.0"
+    rc, out = _run(["xrandr", "--query"], 1.5)
+    if rc == 0:
+        for ln in out.splitlines():
+            if " connected" in ln:
+                mon = ln.split()[0]
+                _run(["xrandr", "--output", mon, "--gamma", gamma], 1.5)
+
+
+def _fmt_duration(sec):
+    sec = max(0, int(sec))
+    h, rem = divmod(sec, 3600)
+    m = rem // 60
+    if h > 0:
+        return f"{h}h {m}m"
+    if m > 0:
+        return f"{m}m"
+    return f"{sec}s"
+
+
+def _hash_pin(pin, salt_hex):
+    return hashlib.pbkdf2_hmac("sha256", pin.encode("utf-8"), bytes.fromhex(salt_hex), 100_000).hex()
 
 
 def _read_hw_info():
@@ -143,16 +349,11 @@ def _read_hw_info():
         disk = f"{st.used / (1024**3):.1f} GB used / {st.total / (1024**3):.1f} GB total"
     except Exception:
         pass
-    os_name = "Ubuntu 26.10 (Unity 7.8.1 MUA)"
-    try:
-        for ln in open("/etc/os-release", encoding="utf-8"):
-            if ln.startswith("PRETTY_NAME="):
-                os_name = ln.split("=", 1)[1].strip().strip('"')
-                break
-    except Exception:
-        pass
+    logo_path, os_name, flavor_label = resolve_os_branding()
     return {
         "os": os_name,
+        "flavor": flavor_label or "Base Distribution",
+        "logo_path": logo_path,
         "desktop": "Unity 7.8.1 (MUA / Wayland)",
         "kernel": platform.release(),
         "host": socket.gethostname(),
@@ -163,6 +364,81 @@ def _read_hw_info():
     }
 
 
+class ScreenTimeChart(Gtk.DrawingArea):
+    """Crisp Cairo 7-day screen time bar chart rendered on Chameleon glass."""
+
+    def __init__(self):
+        super().__init__()
+        self.set_size_request(-1, 148)
+        self._bars = []  # list of (label, minutes, is_today)
+        self.connect("draw", self._on_draw)
+
+    def set_data(self, bars):
+        self._bars = bars
+        self.queue_draw()
+
+    def _on_draw(self, _widget, cr):
+        alloc = self.get_allocation()
+        w, h = alloc.width, alloc.height
+        if not self._bars or w < 40 or h < 40:
+            return False
+
+        pad_l, pad_r, pad_t, pad_b = 14, 14, 20, 26
+        plot_w = w - pad_l - pad_r
+        plot_h = h - pad_t - pad_b
+        max_m = max([b[1] for b in self._bars] + [30])
+
+        # Subtle horizontal guide lines
+        cr.set_line_width(1.0)
+        for frac in (0.25, 0.5, 0.75, 1.0):
+            y = pad_t + plot_h * (1.0 - frac)
+            cr.set_source_rgba(1, 1, 1, 0.12)
+            cr.move_to(pad_l, y)
+            cr.line_to(w - pad_r, y)
+            cr.stroke()
+
+        n = len(self._bars)
+        slot_w = plot_w / float(max(1, n))
+        bar_w = min(42.0, slot_w * 0.54)
+
+        cr.select_font_face("Ubuntu", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+        for i, (lbl, mins, is_today) in enumerate(self._bars):
+            cx = pad_l + slot_w * (i + 0.5)
+            bh = max(4.0, (mins / float(max_m)) * plot_h) if mins > 0 else 3.0
+            bx = cx - bar_w / 2.0
+            by = pad_t + plot_h - bh
+
+            # Rounded top bar
+            r = min(5.0, bar_w / 2.0, bh / 2.0)
+            cr.new_sub_path()
+            cr.arc(bx + bar_w - r, by + r, r, -1.5708, 0)
+            cr.line_to(bx + bar_w, pad_t + plot_h)
+            cr.line_to(bx, pad_t + plot_h)
+            cr.arc(bx + r, by + r, r, 3.14159, 4.71239)
+            cr.close_path()
+            if is_today:
+                cr.set_source_rgba(0.91, 0.33, 0.13, 0.95)
+            else:
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.55)
+            cr.fill()
+
+            # Value label above bar
+            val_txt = f"{mins // 60}h{mins % 60:02d}" if mins >= 60 else f"{mins}m"
+            cr.set_font_size(10.0)
+            ext = cr.text_extents(val_txt)
+            cr.set_source_rgba(1, 1, 1, 0.92 if is_today else 0.72)
+            cr.move_to(cx - ext.width / 2.0, max(12.0, by - 5.0))
+            cr.show_text(val_txt)
+
+            # Day label below axis
+            cr.set_font_size(11.0)
+            ext2 = cr.text_extents(lbl)
+            cr.set_source_rgba(1, 1, 1, 0.96 if is_today else 0.75)
+            cr.move_to(cx - ext2.width / 2.0, h - 8.0)
+            cr.show_text(lbl)
+        return False
+
+
 class SettingsWindow(MuaWindow):
     PANEL_ALIASES = {
         "appearance": "appearance",
@@ -170,6 +446,8 @@ class SettingsWindow(MuaWindow):
         "screen": "brightness",
         "brightness": "brightness",
         "online-accounts": "online-accounts",
+        "accounts": "online-accounts",
+        "oauth": "online-accounts",
         "region": "region",
         "bluetooth": "bluetooth",
         "display": "display",
@@ -178,30 +456,122 @@ class SettingsWindow(MuaWindow):
         "mouse": "mouse",
         "network": "network",
         "power": "power",
+        "battery": "power",
         "sound": "sound",
         "datetime": "datetime",
         "info": "info",
         "details": "info",
+        "about": "info",
         "universal-access": "universal-access",
         "user-accounts": "users",
         "users": "users",
         "sharing": "users",
+        # Merged Tweak Tool aliases
+        "tweaks": "tweaks-launcher",
+        "tweak": "tweaks-launcher",
+        "launcher": "tweaks-launcher",
+        "panel": "tweaks-launcher",
+        "tweaks-launcher": "tweaks-launcher",
+        "tweaks-panel": "tweaks-launcher",
+        "theme": "tweaks-theme",
+        "themes": "tweaks-theme",
+        "icons": "tweaks-theme",
+        "cursors": "tweaks-theme",
+        "tweaks-theme": "tweaks-theme",
+        "fonts": "tweaks-fonts",
+        "tweaks-fonts": "tweaks-fonts",
+        "workspaces": "tweaks-workspaces",
+        "animations": "tweaks-workspaces",
+        "tweaks-workspaces": "tweaks-workspaces",
+        "tweaks-animations": "tweaks-workspaces",
+        "gestures": "tweaks-gestures",
+        "tweaks-gestures": "tweaks-gestures",
+        "desktop": "tweaks-desktop",
+        "scrolling": "tweaks-desktop",
+        "tweaks-desktop": "tweaks-desktop",
+        # Wellbeing & Parental Controls aliases
+        "wellbeing": "wellbeing",
+        "digital-wellbeing": "wellbeing",
+        "screentime": "wellbeing",
+        "screen-time": "wellbeing",
+        "parental": "parental",
+        "parental-controls": "parental",
+        "family": "parental",
     }
 
     def __init__(self, app, start_panel=None):
-        super().__init__(app, title="System Settings", width=860, height=580, frameless=True, radius=10.0)
+        super().__init__(app, title="System Settings", width=920, height=610, frameless=True, radius=10.0)
         self.set_icon_name("preferences-system")
 
         self.bg_s = _safe_settings("org.gnome.desktop.background")
         self.iface_s = _safe_settings("org.gnome.desktop.interface")
+        self.wm_s = _safe_settings("org.gnome.desktop.wm.preferences")
         self.mouse_s = _safe_settings("org.gnome.desktop.peripherals.mouse")
         self.tp_s = _safe_settings("org.gnome.desktop.peripherals.touchpad")
         self.kbd_s = _safe_settings("org.gnome.desktop.peripherals.keyboard")
         self.sess_s = _safe_settings("org.gnome.desktop.session")
         self.ss_s = _safe_settings("org.gnome.desktop.screensaver")
+        self.pwr_s = _safe_settings("org.gnome.settings-daemon.plugins.power")
         self.a11y_s = _safe_settings("org.gnome.desktop.a11y.interface")
         self.dt_s = _safe_settings("com.canonical.indicator.datetime")
+        self.launcher_s = _safe_settings("com.canonical.Unity.Launcher")
         self.unity_c = _safe_settings("org.compiz.unityshell", "/org/compiz/profiles/unity-7.8/plugins/unityshell/")
+        self.core_c = _safe_settings("org.compiz.core", "/org/compiz/profiles/unity-7.8/plugins/core/")
+
+        self.tweak = _load_json(TWEAK_PATH, {
+            "launcher_size": "48",
+            "launcher_autohide": "false",
+            "launcher_opacity": "0.85",
+            "launcher_position": "Left",
+            "panel_opacity": "0.92",
+            "desktops_hsize": "2",
+            "desktops_vsize": "2",
+            "animations_enabled": "true",
+            "animation_style": "Glide",
+            "animation_duration_ms": "200",
+            "window_snapping": "true",
+            "window_shadows": "true",
+            "show_desktop_icons": "true",
+            "desktop_icon_spacing": "4",
+        })
+        self.gestures = _load_json(GESTURES_PATH, {
+            "enabled": "true",
+            "swipe_3_up": "overview",
+            "swipe_3_down": "show-desktop",
+            "swipe_3_left": "next-window",
+            "swipe_3_right": "prev-window",
+            "swipe_4_left": "desktop-next",
+            "swipe_4_right": "desktop-prev",
+            "swipe_4_up": "expo",
+            "swipe_4_down": "toggle-dash",
+            "pinch_in": "expo",
+            "pinch_out": "toggle-dash",
+        })
+        self.wb_cfg = _load_json(WB_CFG_PATH, {
+            "tracking_enabled": True,
+            "break_reminder": False,
+            "break_interval_min": 20,
+            "night_light_enabled": False,
+            "night_light_manual": False,
+            "night_light_temp": 4200,
+            "winddown_start": "22:00",
+            "winddown_end": "07:00",
+            "app_limits_min": {},
+        })
+        self.pc_cfg = _load_json(PC_CFG_PATH, {
+            "enabled": False,
+            "pin_salt": "",
+            "pin_hash": "",
+            "daily_limit_min": 0,
+            "curfew_enabled": False,
+            "curfew_start": "21:30",
+            "curfew_end": "07:00",
+            "blocked_apps": [],
+            "strict_enforce": True,
+            "dns_filter": "none",
+            "lock_settings": False,
+        })
+        self._pc_unlocked = not bool(self.pc_cfg.get("pin_hash"))
 
         self._page_titles = {"overview": "All Settings"}
         self._grids = []
@@ -211,19 +581,25 @@ class SettingsWindow(MuaWindow):
             ("_All Settings", lambda: self.open_panel("overview"), "<Alt>Home"),
             None,
             ("A_ppearance", lambda: self.open_panel("appearance")),
-            ("_Displays", lambda: self.open_panel("display")),
-            ("_Network", lambda: self.open_panel("network")),
-            ("_Bluetooth", lambda: self.open_panel("bluetooth")),
-            ("_Sound", lambda: self.open_panel("sound")),
-            ("_Mouse & Touchpad", lambda: self.open_panel("mouse")),
-            ("_Power", lambda: self.open_panel("power")),
-            ("_Online Accounts", lambda: self.open_panel("online-accounts")),
-            ("De_tails (About)", lambda: self.open_panel("info")),
+            ("_Online Accounts (OAuth / 2FA)", lambda: self.open_panel("online-accounts")),
+            ("_Power & Battery", lambda: self.open_panel("power")),
+            ("Digital _Wellbeing & Screen Time", lambda: self.open_panel("wellbeing")),
+            ("Pa_rental Controls", lambda: self.open_panel("parental")),
             None,
+            ("De_tails (About)", lambda: self.open_panel("info")),
             ("_Quit", self.close, "<Control>q"),
         ])
+        self.add_menu("_Tweaks", [
+            ("_Launcher & Panel", lambda: self.open_panel("tweaks-launcher")),
+            ("_Themes, Icons & Cursors", lambda: self.open_panel("tweaks-theme")),
+            ("_Fonts & Scaling", lambda: self.open_panel("tweaks-fonts")),
+            ("_Workspaces & Effects", lambda: self.open_panel("tweaks-workspaces")),
+            ("Touchpad _Gestures", lambda: self.open_panel("tweaks-gestures")),
+            ("_Desktop & Scrolling", lambda: self.open_panel("tweaks-desktop")),
+            None,
+            ("Restore _Chameleon Defaults", self._restore_chameleon_defaults),
+        ])
         self.add_menu("_Tools", [
-            ("Open _Tweak Tool", lambda: subprocess.Popen(["/opt/unity-7.8/bin/unity-tweak-tool"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)),
             ("Open _Classic Settings", self._open_classic),
         ])
         self.add_menu("_Help", [
@@ -242,17 +618,30 @@ class SettingsWindow(MuaWindow):
         self.content_area.pack_start(self.stack, True, True, 0)
 
         self.stack.add_named(self._build_overview(), "overview")
+        # Personal
         self._add_panel("appearance", "Appearance", self._build_appearance())
         self._add_panel("brightness", "Brightness & Lock", self._build_brightness())
         self._add_panel("online-accounts", "Online Accounts", self._build_online_accounts())
         self._add_panel("region", "Text Entry & Language", self._build_region())
+        # Merged Tweak Tool
+        self._add_panel("tweaks-launcher", "Launcher & Panel Tweaks", self._build_tweaks_launcher())
+        self._add_panel("tweaks-theme", "Themes, Icons & Cursors", self._build_tweaks_theme())
+        self._add_panel("tweaks-fonts", "Fonts & Typography", self._build_tweaks_fonts())
+        self._add_panel("tweaks-workspaces", "Workspaces & Effects", self._build_tweaks_workspaces())
+        self._add_panel("tweaks-gestures", "Touchpad Gestures", self._build_tweaks_gestures())
+        self._add_panel("tweaks-desktop", "Desktop & Scrolling", self._build_tweaks_desktop())
+        # Hardware
+        self._add_panel("power", "Power & Battery", self._build_power())
         self._add_panel("bluetooth", "Bluetooth", self._build_bluetooth())
         self._add_panel("display", "Displays", self._build_displays())
         self._add_panel("keyboard", "Keyboard", self._build_keyboard())
         self._add_panel("mouse", "Mouse & Touchpad", self._build_mouse())
         self._add_panel("network", "Network", self._build_network())
-        self._add_panel("power", "Power", self._build_power())
         self._add_panel("sound", "Sound", self._build_sound())
+        # Wellbeing & Parental
+        self._add_panel("wellbeing", "Digital Wellbeing & Screen Time", self._build_wellbeing())
+        self._add_panel("parental", "Parental Controls", self._build_parental())
+        # System
         self._add_panel("datetime", "Date & Time", self._build_datetime())
         self._add_panel("universal-access", "Universal Access", self._build_a11y())
         self._add_panel("users", "Users & Sharing", self._build_users())
@@ -260,10 +649,11 @@ class SettingsWindow(MuaWindow):
 
         self.lens_bar = MuaLensBar([
             ("overview", "All", "view-grid-symbolic"),
-            ("appearance", "Appearance", "preferences-desktop-wallpaper-symbolic"),
-            ("network", "Network", "network-wireless-symbolic"),
-            ("sound", "Sound", "audio-volume-high-symbolic"),
-            ("mouse", "Input", "input-mouse-symbolic"),
+            ("tweaks-launcher", "Tweaks", "preferences-desktop-symbolic"),
+            ("online-accounts", "Accounts", "unity-online-accounts-symbolic"),
+            ("power", "Power", "preferences-system-power-management-symbolic"),
+            ("wellbeing", "Wellbeing", "unity-wellbeing-symbolic"),
+            ("parental", "Parental", "unity-parental-controls-symbolic"),
             ("info", "Details", "help-about-symbolic"),
         ], on_select=self.open_panel, show_labels=True)
         self.set_lens_bar(self.lens_bar)
@@ -291,40 +681,55 @@ class SettingsWindow(MuaWindow):
         sw = Gtk.ScrolledWindow()
         sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        vb.set_border_width(16)
+        vb.set_border_width(14)
 
-        self.search = MuaSearchBar(placeholder="Search settings (wallpaper, wifi, bluetooth, scroll, sound, accounts…)", on_changed=self._filter_overview)
+        self.search = MuaSearchBar(
+            placeholder="Search settings & tweaks (oauth, microsoft, power, screen time, parental, gestures, themes…)",
+            on_changed=self._filter_overview,
+        )
         vb.pack_start(self.search, False, False, 0)
 
         groups = [
             ("Personal", "avatar-default-symbolic", [
-                ("Appearance", "Wallpaper & theme", "preferences-desktop-wallpaper", "appearance", "background launcher"),
-                ("Brightness & Lock", "Screen & security", "display-brightness-symbolic", "brightness", "dim lock timeout"),
-                ("Online Accounts", "Cloud Drives sync", "web-browser-symbolic", "online-accounts", "nextcloud google webdav sftp"),
-                ("Text Entry", "Language & layout", "preferences-desktop-keyboard-symbolic", "region", "locale input"),
+                ("Appearance", "Wallpaper & palette", "preferences-desktop-wallpaper", "appearance", "background"),
+                ("Brightness & Lock", "Screen & Night Light", "display-brightness-symbolic", "brightness", "dim lock timeout"),
+                ("Online Accounts", "Google OAuth & MS 2FA", "unity-online-accounts", "online-accounts", "google microsoft oauth 2fa nextcloud webdav sftp github"),
+                ("Text Entry", "Language & layout", "preferences-desktop-locale", "region", "locale input"),
+            ]),
+            ("Tweaks & Desktop", "preferences-desktop", [
+                ("Launcher & Panel", "Size, hide, opacity", "unity-tweak-launcher", "tweaks-launcher", "dock sidebar autohide topbar clock"),
+                ("Themes & Cursors", "GTK, icons, cursors", "unity-tweak-theme", "tweaks-theme", "chameleon mono cursor dmz"),
+                ("Fonts", "System & monospace", "unity-tweak-fonts", "tweaks-fonts", "typeface scaling dpi"),
+                ("Workspaces & FX", "Grid & animations", "unity-tweak-workspaces", "tweaks-workspaces", "expo glide fade shadows snapping"),
+                ("Gestures", "3 & 4 finger swipes", "unity-tweak-gestures", "tweaks-gestures", "touchpad pinch swipe"),
+                ("Desktop & Scroll", "Icons & scroll dir", "unity-tweak-desktop", "tweaks-desktop", "natural reverse scrolling"),
+            ]),
+            ("Wellbeing & Safety", "unity-wellbeing", [
+                ("Digital Wellbeing", "Screen time & focus", "unity-wellbeing", "wellbeing", "screen time apps break eye care winddown night light"),
+                ("Parental Controls", "PIN, limits & DNS", "unity-parental-controls", "parental", "family kids block apps curfew safe dns"),
             ]),
             ("Hardware", "computer-symbolic", [
-                ("Bluetooth", "Paired devices", "bluetooth-active-symbolic", "bluetooth", "audio headphones"),
-                ("Displays", "Resolution & scale", "video-display-symbolic", "display", "monitor screen hidpi"),
-                ("Keyboard", "Repeat & Fn-Lock", "input-keyboard-symbolic", "keyboard", "shortcuts keys"),
-                ("Mouse & Touchpad", "Scroll & gestures", "input-mouse-symbolic", "mouse", "natural reverse scrolling tap"),
-                ("Network", "Wi-Fi & Wired", "network-wireless-symbolic", "network", "internet ip"),
-                ("Power", "Battery & profile", "battery-good-symbolic", "power", "suspend performance"),
-                ("Sound", "Volume & outputs", "audio-volume-high-symbolic", "sound", "audio speaker mic"),
+                ("Power", "Battery, AC & profiles", "preferences-system-power-management", "power", "battery health wattage suspend lid performance"),
+                ("Bluetooth", "Paired devices", "bluetooth", "bluetooth", "audio headphones"),
+                ("Displays", "Resolution & scale", "preferences-desktop-display-randr", "display", "monitor screen hidpi"),
+                ("Keyboard", "Repeat & Fn-Lock", "preferences-desktop-keyboard", "keyboard", "shortcuts keys"),
+                ("Mouse & Touchpad", "Scroll & tap", "unity-tweak-scrolling", "mouse", "natural reverse scrolling tap"),
+                ("Network", "Wi-Fi & Wired", "preferences-system-network", "network", "internet ip wifi"),
+                ("Sound", "Volume & outputs", "unity-sound-panel", "sound", "audio speaker mic"),
             ]),
             ("System", "emblem-system-symbolic", [
-                ("Details", "Unity 7.8.1 & Apps", "help-about-symbolic", "info", "about cpu ram gpu default apps"),
-                ("Date & Time", "Clock & timezone", "preferences-system-time-symbolic", "datetime", "ntp 24h"),
-                ("Universal Access", "Accessibility", "preferences-desktop-accessibility-symbolic", "universal-access", "contrast text"),
-                ("Users & Sharing", "Account & host", "system-users-symbolic", "users", "hostname ssh"),
+                ("Details", "OS Logo & Hardware", "help-about-symbolic", "info", "about ubuntu flavor cpu ram gpu"),
+                ("Date & Time", "Clock & timezone", "unity-clock", "datetime", "ntp 24h"),
+                ("Universal Access", "Accessibility", "preferences-desktop-accessibility", "universal-access", "contrast text"),
+                ("Users & Sharing", "Account & host", "preferences-system-users", "users", "hostname ssh"),
             ]),
         ]
         for gname, gic, items in groups:
             vb.pack_start(MuaSectionHeader(gname, icon=gic), False, False, 0)
-            grid = MuaTileGrid(max_cols=5)
+            grid = MuaTileGrid(max_cols=6)
             for t, sub, ic, pid, kw in items:
                 tile = MuaTile(t, sub, icon=ic, on_click=lambda p=pid: self.open_panel(p), keywords=kw)
-                tile.set_size_request(118, 94)
+                tile.set_size_request(118, 90)
                 grid.add_tile(tile)
             self._grids.append(grid)
             vb.pack_start(grid, False, False, 0)
@@ -342,7 +747,7 @@ class SettingsWindow(MuaWindow):
 
         c_wp = MuaGlassCard(spacing=10)
         hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        hdr.pack_start(MuaSectionHeader("Wallpaper & Chameleon Palette", "preferences-desktop-wallpaper-symbolic"), True, True, 0)
+        hdr.pack_start(MuaSectionHeader("Wallpaper & Chameleon Palette", "preferences-desktop-wallpaper"), True, True, 0)
         b_add = Gtk.Button(label="+ Custom Wallpaper…")
         b_add.get_style_context().add_class("mua-btn")
         b_add.connect("clicked", lambda *_: self._pick_custom_wallpaper())
@@ -357,7 +762,6 @@ class SettingsWindow(MuaWindow):
         c_wp.pack_start(self.wp_flow, False, False, 0)
         vb.pack_start(c_wp, False, False, 0)
 
-        # Load thumbnails asynchronously so Settings opens in <30ms
         def _load_wps():
             files = []
             for d in ("/usr/share/backgrounds", os.path.expanduser("~/Pictures")):
@@ -389,18 +793,16 @@ class SettingsWindow(MuaWindow):
 
         EXECUTOR.submit(_load_wps)
 
-        c_th = MuaGlassCard(spacing=10)
-        c_th.pack_start(MuaSectionHeader("Theme & Launcher", "preferences-desktop-theme-symbolic"), False, False, 0)
-        if self.iface_s:
-            c_th.pack_start(MuaComboRow("GTK Theme", ["Unity-Chameleon", "Adwaita-dark", "Yaru-dark"], self.iface_s.get_string("gtk-theme"), on_change=lambda v: self.iface_s.set_string("gtk-theme", v)), False, False, 0)
-            c_th.pack_start(MuaComboRow("Icon Theme", ["Unity-Mono-Flat", "Adwaita", "Yaru"], self.iface_s.get_string("icon-theme"), on_change=lambda v: self.iface_s.set_string("icon-theme", v)), False, False, 0)
-        if self.unity_c:
-            try:
-                sz = self.unity_c.get_int("icon-size")
-            except Exception:
-                sz = 48
-            c_th.pack_start(MuaSliderRow("Launcher Icon Size", 24, 64, 2, sz, fmt=lambda v: f"{int(v)} px", on_change=lambda v: self.unity_c.set_int("icon-size", int(v))), False, False, 0)
-        vb.pack_start(c_th, False, False, 0)
+        c_q = MuaGlassCard(spacing=8)
+        c_q.pack_start(MuaSectionHeader("Quick Desktop Customization", "unity-tweak-theme"), False, False, 0)
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        for lbl, pid in (("Themes & Cursors →", "tweaks-theme"), ("Launcher & Panel →", "tweaks-launcher"), ("Fonts →", "tweaks-fonts")):
+            b = Gtk.Button(label=lbl)
+            b.get_style_context().add_class("mua-btn")
+            b.connect("clicked", lambda _w, p=pid: self.open_panel(p))
+            row.pack_start(b, False, False, 0)
+        c_q.pack_start(row, False, False, 0)
+        vb.pack_start(c_q, False, False, 0)
         return vb
 
     def _set_wallpaper(self, path):
@@ -423,8 +825,16 @@ class SettingsWindow(MuaWindow):
 
     def _build_brightness(self):
         c = MuaGlassCard(spacing=12)
-        c.pack_start(MuaSectionHeader("Screen Brightness & Lock", "display-brightness-symbolic"), False, False, 0)
+        c.pack_start(MuaSectionHeader("Screen Brightness, Night Light & Lock", "display-brightness-symbolic"), False, False, 0)
         c.pack_start(MuaSliderRow("Display Brightness", 5, 100, 1, self._bl_pct, fmt=lambda v: f"{int(v)}%", on_change=lambda v: EXECUTOR.submit(_set_backlight, self._bl_dev, int(v), self._bl_max)), False, False, 0)
+
+        def _toggle_nl(val):
+            self.wb_cfg["night_light_manual"] = bool(val)
+            _save_json(WB_CFG_PATH, self.wb_cfg)
+            EXECUTOR.submit(_apply_night_light_now, bool(val), int(self.wb_cfg.get("night_light_temp", 4200)))
+
+        c.pack_start(MuaSwitchRow("Night Light (Eye Comfort)", "Apply warm display color temperature immediately", bool(self.wb_cfg.get("night_light_manual", False)), _toggle_nl), False, False, 0)
+
         if self.sess_s:
             cur_idle = str(self.sess_s.get_uint("idle-delay"))
             opts = [("0", "Never"), ("60", "1 minute"), ("300", "5 minutes"), ("600", "10 minutes"), ("900", "15 minutes"), ("1800", "30 minutes")]
@@ -433,47 +843,307 @@ class SettingsWindow(MuaWindow):
             c.pack_start(MuaSwitchRow("Lock Screen Automatically", "Require password after screen turns off", self.ss_s.get_boolean("lock-enabled"), lambda v: self.ss_s.set_boolean("lock-enabled", v)), False, False, 0)
         return c
 
+    # ---------- ONLINE ACCOUNTS (GOOGLE OAUTH 2.0 + MICROSOFT 2FA + GITHUB + NEXTCLOUD + DAV/SFTP/SMB) ----------
     def _build_online_accounts(self):
         vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+
+        # Card 1: OAuth 2.0 & 2FA Quick Sign-In Providers
+        c_oauth = MuaGlassCard(spacing=10)
+        c_oauth.pack_start(MuaSectionHeader("Sign In with OAuth 2.0 & Two-Factor Authentication (2FA)", "unity-online-accounts"), False, False, 0)
+        desc = Gtk.Label(
+            label="Connect cloud accounts securely using browser OAuth 2.0 PKCE or 2FA Device Codes (Authenticator, Passkeys, TOTP). Tokens are stored privately (chmod 600) and synced with MUA Files.",
+            xalign=0,
+        )
+        desc.set_line_wrap(True)
+        desc.get_style_context().add_class("mua-dim")
+        c_oauth.pack_start(desc, False, False, 0)
+
+        prov_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        for lbl, fn in (
+            ("Google (OAuth 2.0 PKCE)", lambda: self._open_oauth_dialog("google")),
+            ("Microsoft (OAuth 2.0 / 2FA)", lambda: self._open_oauth_dialog("microsoft")),
+            ("GitHub (2FA Device Code)", lambda: self._open_oauth_dialog("github")),
+            ("Nextcloud (2FA Login v2)", self._open_nextcloud_v2_dialog),
+        ):
+            b = Gtk.Button(label=lbl)
+            b.get_style_context().add_class("mua-btn")
+            if "Google" in lbl or "Microsoft" in lbl:
+                b.get_style_context().add_class("mua-btn-accent")
+            b.connect("clicked", lambda _w, f=fn: f())
+            prov_row.pack_start(b, True, True, 0)
+        c_oauth.pack_start(prov_row, False, False, 2)
+
+        self.oauth_status_lbl = Gtk.Label(label="", xalign=0)
+        self.oauth_status_lbl.set_line_wrap(True)
+        self.oauth_status_lbl.get_style_context().add_class("mua-dim")
+        c_oauth.pack_start(self.oauth_status_lbl, False, False, 0)
+        vb.pack_start(c_oauth, False, False, 0)
+
+        # Card 2: Connected Accounts List (OAuth + GOA + Cloud Drives)
         c_list = MuaGlassCard(spacing=8)
-        c_list.pack_start(MuaSectionHeader("Connected Cloud Drives (Synced with Files)", "folder-remote-symbolic"), False, False, 0)
+        c_list.pack_start(MuaSectionHeader("Connected Accounts & Cloud Drives (Synced with Files)", "folder-remote"), False, False, 0)
         self.acc_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         c_list.pack_start(self.acc_box, False, False, 0)
         vb.pack_start(c_list, False, False, 0)
 
+        # Card 3: Manual Cloud / Network Drive (WebDAV, SFTP, SMB)
         c_add = MuaGlassCard(spacing=8)
-        c_add.pack_start(MuaSectionHeader("Add Account / Network Drive", "list-add-symbolic"), False, False, 0)
-        self.acc_prov = MuaComboRow("Provider", [("Nextcloud / WebDAV", "Nextcloud / WebDAV"), ("Google Drive (GVFS)", "Google Drive (GVFS)"), ("SFTP / SSH Server", "SFTP / SSH Server"), ("SMB / Network Share", "SMB / Network Share")], "Nextcloud / WebDAV")
+        c_add.pack_start(MuaSectionHeader("Add Network Drive Manually (WebDAV / SFTP / SMB)", "list-add-symbolic"), False, False, 0)
+        self.acc_prov = MuaComboRow(
+            "Protocol",
+            [
+                ("Nextcloud / WebDAV", "Nextcloud / WebDAV (davs://)"),
+                ("Google Drive (GVFS)", "Google Drive (google-drive://)"),
+                ("Microsoft OneDrive", "Microsoft OneDrive (onedrive://)"),
+                ("SFTP / SSH Server", "SFTP / SSH Server (sftp://)"),
+                ("SMB / Network Share", "SMB / Network Share (smb://)"),
+            ],
+            "Nextcloud / WebDAV",
+        )
         c_add.pack_start(self.acc_prov, False, False, 0)
 
         r1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.acc_name = Gtk.Entry()
-        self.acc_name.set_placeholder_text("Account display name (e.g. Work Cloud)")
+        self.acc_name.set_placeholder_text("Display name (e.g. Work Cloud)")
         r1.pack_start(self.acc_name, True, True, 0)
         self.acc_uri = Gtk.Entry()
         self.acc_uri.set_placeholder_text("URI (davs://… or sftp://user@host/ or smb://host/share)")
         r1.pack_start(self.acc_uri, True, True, 0)
         b_save = Gtk.Button(label="Add Drive")
         b_save.get_style_context().add_class("mua-btn")
-        b_save.get_style_context().add_class("mua-btn-accent")
         b_save.connect("clicked", lambda *_: self._add_online_account())
         r1.pack_end(b_save, False, False, 0)
         c_add.pack_start(r1, False, False, 0)
         vb.pack_start(c_add, False, False, 0)
+
         self._refresh_online_accounts()
         return vb
+
+    def _open_oauth_dialog(self, provider):
+        saved = oauth_helper.load_oauth_clients().get(provider, {})
+        dlg = Gtk.Dialog(
+            title=f"Sign in to {provider.title()} (OAuth 2.0 / 2FA)",
+            transient_for=self,
+            flags=Gtk.DialogFlags.MODAL | Gtk.DialogFlags.DESTROY_WITH_PARENT,
+        )
+        dlg.set_default_size(490, 260)
+        box = dlg.get_content_area()
+        box.set_border_width(14)
+        box.set_spacing(10)
+
+        if provider == "google":
+            info_txt = (
+                "Google OAuth 2.0 (Browser PKCE + 2FA):\n"
+                "Enter your Google Cloud Desktop OAuth Client ID (and optional secret). "
+                "Your default browser will open Google Sign-In with full 2-Step Verification / Passkey support."
+            )
+        elif provider == "microsoft":
+            info_txt = (
+                "Microsoft Account OAuth 2.0 & 2FA:\n"
+                "Enter your Microsoft Entra / Azure App Client ID (Public Client enabled). "
+                "Supports Microsoft Authenticator, SMS/TOTP 2FA, and Passkeys via Browser PKCE or Device Code."
+            )
+        else:
+            info_txt = (
+                "GitHub OAuth 2.0 + 2FA Device Flow:\n"
+                "Enter your GitHub OAuth App Client ID (Device Flow enabled) to sign in with 2FA."
+            )
+        lbl = Gtk.Label(label=info_txt, xalign=0)
+        lbl.set_line_wrap(True)
+        box.pack_start(lbl, False, False, 0)
+
+        cid_entry = Gtk.Entry()
+        cid_entry.set_placeholder_text(f"{provider.title()} OAuth Client ID")
+        cid_entry.set_text(saved.get("client_id", ""))
+        box.pack_start(cid_entry, False, False, 0)
+
+        sec_entry = None
+        if provider == "google":
+            sec_entry = Gtk.Entry()
+            sec_entry.set_placeholder_text("Client Secret (optional for PKCE Desktop client)")
+            sec_entry.set_visibility(False)
+            sec_entry.set_text(saved.get("client_secret", ""))
+            box.pack_start(sec_entry, False, False, 0)
+
+        mode_combo = None
+        if provider == "microsoft":
+            mode_combo = Gtk.ComboBoxText()
+            mode_combo.append("device", "2FA Device Code Flow (microsoft.com/devicelogin — recommended)")
+            mode_combo.append("pkce", "Browser OAuth 2.0 PKCE Redirect (http://127.0.0.1)")
+            mode_combo.set_active_id("device")
+            box.pack_start(mode_combo, False, False, 0)
+
+        dlg.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_Continue Sign-In", Gtk.ResponseType.OK)
+        dlg.show_all()
+        resp = dlg.run()
+        cid = cid_entry.get_text().strip()
+        csec = sec_entry.get_text().strip() if sec_entry else ""
+        mode = mode_combo.get_active_id() if mode_combo else ("device" if provider == "github" else "pkce")
+        dlg.destroy()
+
+        if resp != Gtk.ResponseType.OK:
+            return
+        if not cid:
+            self.show_toast("Please enter an OAuth Client ID")
+            return
+
+        if mode == "device":
+            self._start_device_code_flow(provider, cid)
+        else:
+            self.oauth_status_lbl.set_text(f"Launching {provider.title()} OAuth 2.0 browser sign-in…")
+
+            def worker():
+                ok, msg = oauth_helper.run_browser_pkce_oauth(
+                    provider,
+                    cid,
+                    csec,
+                    on_status=lambda s: GLib.idle_add(self.oauth_status_lbl.set_text, s),
+                )
+
+                def finish():
+                    if ok:
+                        self.oauth_status_lbl.set_text(f"Connected: {msg}")
+                        self.show_toast(f"Signed in: {msg}")
+                        self._refresh_online_accounts()
+                    else:
+                        self.oauth_status_lbl.set_text(f"Sign-in error: {msg}")
+                        self.show_toast(f"OAuth failed: {msg}")
+                    return False
+
+                GLib.idle_add(finish)
+
+            EXECUTOR.submit(worker)
+
+    def _start_device_code_flow(self, provider, client_id):
+        self.oauth_status_lbl.set_text(f"Requesting {provider.title()} 2FA device code…")
+
+        def init_worker():
+            ok, payload = oauth_helper.start_device_code_2fa(provider, client_id)
+            if not ok:
+                GLib.idle_add(self.oauth_status_lbl.set_text, f"2FA start failed: {payload}")
+                return
+
+            user_code = payload.get("user_code", "")
+            verify_url = payload.get("verification_uri") or payload.get("verification_uri_complete") or ""
+            cancel_ev = threading.Event()
+
+            def show_code_popup():
+                self.oauth_status_lbl.set_text(
+                    f"2FA Code: {user_code}  —  Open {verify_url} and approve 2FA on your device (waiting…)"
+                )
+                # Copy user_code to clipboard automatically and open verification page
+                try:
+                    cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+                    cb.set_text(user_code, -1)
+                except Exception:
+                    pass
+                if verify_url:
+                    oauth_helper._open_browser(verify_url)
+                self.show_toast(f"2FA Code {user_code} copied! Approve in browser.", 4500)
+                return False
+
+            GLib.idle_add(show_code_popup)
+
+            ok2, res = oauth_helper.poll_device_code_2fa(provider, client_id, payload, cancel_ev)
+
+            def done():
+                if ok2:
+                    self.oauth_status_lbl.set_text(f"Connected via 2FA: {res}")
+                    self.show_toast(f"Signed in: {res}")
+                    self._refresh_online_accounts()
+                else:
+                    self.oauth_status_lbl.set_text(f"2FA sign-in did not complete: {res}")
+                return False
+
+            GLib.idle_add(done)
+
+        EXECUTOR.submit(init_worker)
+
+    def _open_nextcloud_v2_dialog(self):
+        dlg = Gtk.Dialog(
+            title="Nextcloud Login Flow v2 (2FA Supported)",
+            transient_for=self,
+            flags=Gtk.DialogFlags.MODAL | Gtk.DialogFlags.DESTROY_WITH_PARENT,
+        )
+        dlg.set_default_size(440, 160)
+        box = dlg.get_content_area()
+        box.set_border_width(14)
+        box.set_spacing(10)
+        box.pack_start(Gtk.Label(label="Enter your Nextcloud server URL (supports browser TOTP / WebAuthn 2FA):", xalign=0), False, False, 0)
+        ent = Gtk.Entry()
+        ent.set_placeholder_text("https://cloud.example.com")
+        box.pack_start(ent, False, False, 0)
+        dlg.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_Sign In in Browser", Gtk.ResponseType.OK)
+        dlg.show_all()
+        resp = dlg.run()
+        url = ent.get_text().strip()
+        dlg.destroy()
+        if resp != Gtk.ResponseType.OK or not url:
+            return
+        self.oauth_status_lbl.set_text("Contacting Nextcloud Login Flow v2…")
+
+        def worker():
+            ok, msg = oauth_helper.run_nextcloud_login_v2(
+                url,
+                on_status=lambda s: GLib.idle_add(self.oauth_status_lbl.set_text, s),
+            )
+
+            def done():
+                if ok:
+                    self.oauth_status_lbl.set_text(f"Connected: {msg}")
+                    self.show_toast(f"Connected: {msg}")
+                    self._refresh_online_accounts()
+                else:
+                    self.oauth_status_lbl.set_text(f"Nextcloud login failed: {msg}")
+                return False
+
+            GLib.idle_add(done)
+
+        EXECUTOR.submit(worker)
 
     def _refresh_online_accounts(self):
         for c in self.acc_box.get_children():
             self.acc_box.remove(c)
+
+        oauth_tokens = oauth_helper.load_oauth_tokens()
+        goa_accounts = oauth_helper.list_goa_accounts()
         cp = configparser.ConfigParser()
         if os.path.isfile(ACCOUNTS_INI):
             cp.read(ACCOUNTS_INI, encoding="utf-8")
-        if not cp.sections():
-            l = Gtk.Label(label="No cloud drives connected yet. Add one below to mount it in Files.", xalign=0)
-            l.get_style_context().add_class("mua-dim")
-            self.acc_box.pack_start(l, False, False, 4)
+
+        shown = 0
+        # 1. Native OAuth2 / 2FA connected accounts
+        for acc_id, rec in oauth_tokens.items():
+            shown += 1
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+            title = rec.get("display_name") or acc_id
+            method = rec.get("auth_method", "oauth2")
+            vb.pack_start(Gtk.Label(label=f"✓ {title}", xalign=0), False, False, 0)
+            sub = Gtk.Label(xalign=0)
+            sub.get_style_context().add_class("mua-dim")
+            sub.set_markup(f"<small>{GLib.markup_escape_text(rec.get('provider', '').title())} • {GLib.markup_escape_text(method)}</small>")
+            vb.pack_start(sub, False, False, 0)
+            row.pack_start(vb, True, True, 0)
+            rm = Gtk.Button(label="Sign Out")
+            rm.get_style_context().add_class("mua-btn")
+            rm.connect("clicked", lambda _w, aid=acc_id: (oauth_helper.remove_oauth_account(aid), self._refresh_online_accounts(), self.show_toast("Signed out")))
+            row.pack_end(rm, False, False, 0)
+            self.acc_box.pack_start(row, False, False, 2)
+
+        # 2. GNOME Online Accounts (if goa-daemon is running)
+        for gacc in goa_accounts:
+            shown += 1
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            row.pack_start(Gtk.Label(label=f"{gacc['provider']} — {gacc['identity']} (GOA)", xalign=0), True, True, 0)
+            self.acc_box.pack_start(row, False, False, 2)
+
+        # 3. Manual / INI Cloud Drives (skip duplicates already shown in oauth_tokens)
+        oauth_secs = {re.sub(r"[^a-zA-Z0-9_-]+", "_", k) for k in oauth_tokens}
         for sec in cp.sections():
+            if sec in oauth_secs:
+                continue
+            shown += 1
             name = cp.get(sec, "Name", fallback=sec)
             uri = cp.get(sec, "Uri", fallback="")
             en = cp.getboolean(sec, "FilesEnabled", fallback=True)
@@ -496,6 +1166,12 @@ class SettingsWindow(MuaWindow):
             rm.connect("clicked", lambda _w, s=sec: self._remove_account(s))
             row.pack_end(rm, False, False, 0)
             self.acc_box.pack_start(row, False, False, 2)
+
+        if shown == 0:
+            l = Gtk.Label(label="No online accounts or cloud drives connected yet. Sign in above with Google OAuth / Microsoft 2FA or add a network drive below.", xalign=0)
+            l.set_line_wrap(True)
+            l.get_style_context().add_class("mua-dim")
+            self.acc_box.pack_start(l, False, False, 4)
         self.acc_box.show_all()
 
     def _add_online_account(self):
@@ -539,7 +1215,7 @@ class SettingsWindow(MuaWindow):
 
     def _build_region(self):
         c = MuaGlassCard(spacing=10)
-        c.pack_start(MuaSectionHeader("Text Entry & Regional Format", "preferences-desktop-locale-symbolic"), False, False, 0)
+        c.pack_start(MuaSectionHeader("Text Entry & Regional Format", "preferences-desktop-locale"), False, False, 0)
         lang = os.environ.get("LANG", "en_US.UTF-8")
         c.pack_start(Gtk.Label(label=f"Active System Locale: {lang}", xalign=0), False, False, 0)
         in_s = _safe_settings("org.gnome.desktop.input-sources")
@@ -549,11 +1225,865 @@ class SettingsWindow(MuaWindow):
             c.pack_start(Gtk.Label(label=f"Keyboard Input Sources: {txt}", xalign=0), False, False, 0)
         return c
 
-    # ---------- HARDWARE PANELS ----------
+    # ---------- MERGED TWEAK TOOL PANELS ----------
+    def _save_tweak(self, k, v):
+        self.tweak[k] = str(v)
+        _save_json(TWEAK_PATH, self.tweak)
+
+    def _save_gesture(self, k, v):
+        self.gestures[k] = str(v)
+        _save_json(GESTURES_PATH, self.gestures)
+        subprocess.Popen(["systemctl", "--user", "restart", "unity-78-gestures.service"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.show_toast("Gesture settings applied", 1400)
+
+    def _restore_chameleon_defaults(self):
+        if self.iface_s:
+            self.iface_s.set_string("gtk-theme", "Unity-Chameleon")
+            self.iface_s.set_string("icon-theme", "Unity-Mono-Flat")
+            self.iface_s.set_string("cursor-theme", "DMZ-White")
+            self.iface_s.set_int("cursor-size", 24)
+        self.show_toast("Restored Unity-Chameleon + Unity-Mono-Flat + DMZ-White")
+
+    def _build_tweaks_launcher(self):
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        c1 = MuaGlassCard(spacing=10)
+        c1.pack_start(MuaSectionHeader("Launcher Appearance & Behavior", "unity-tweak-launcher"), False, False, 0)
+
+        cur_sz = int(self.tweak.get("launcher_size", "48"))
+        if self.unity_c:
+            try:
+                cur_sz = self.unity_c.get_int("icon-size")
+            except Exception:
+                pass
+
+        def set_sz(v):
+            iv = int(round(v))
+            self._save_tweak("launcher_size", iv)
+            if self.unity_c:
+                try:
+                    self.unity_c.set_int("icon-size", iv)
+                except Exception:
+                    pass
+
+        c1.pack_start(MuaSliderRow("Launcher Icon Size", 24, 64, 2, cur_sz, fmt=lambda v: f"{int(v)} px", on_change=set_sz), False, False, 0)
+
+        cur_op = float(self.tweak.get("launcher_opacity", "0.85"))
+        def set_op(v):
+            self._save_tweak("launcher_opacity", f"{v:.2f}")
+            if self.unity_c:
+                try:
+                    self.unity_c.set_double("launcher-opacity", float(v))
+                except Exception:
+                    pass
+
+        c1.pack_start(MuaSliderRow("Launcher Opacity", 0.35, 1.0, 0.05, cur_op, fmt=lambda v: f"{int(v*100)}%", on_change=set_op), False, False, 0)
+
+        cur_hide = str(self.tweak.get("launcher_autohide", "false")).lower() == "true"
+        def set_hide(val):
+            self._save_tweak("launcher_autohide", "true" if val else "false")
+            if self.unity_c:
+                try:
+                    self.unity_c.set_int("launcher-hide-mode", 1 if val else 0)
+                except Exception:
+                    pass
+
+        c1.pack_start(MuaSwitchRow("Auto-Hide Launcher", "Reveal when pointer touches the screen edge", cur_hide, set_hide), False, False, 0)
+
+        def set_pos(pos):
+            self._save_tweak("launcher_position", pos)
+            if self.launcher_s:
+                try:
+                    self.launcher_s.set_string("launcher-position", pos)
+                except Exception:
+                    pass
+            self.show_toast(f"Launcher position: {pos}")
+
+        c1.pack_start(MuaComboRow("Launcher Position", [("Left", "Left"), ("Bottom", "Bottom")], str(self.tweak.get("launcher_position", "Left")), "Dock edge on screen", set_pos), False, False, 0)
+        vb.pack_start(c1, False, False, 0)
+
+        c2 = MuaGlassCard(spacing=10)
+        c2.pack_start(MuaSectionHeader("Top Panel & Chameleon Glass", "unity-tweak-panel"), False, False, 0)
+        cur_pop = float(self.tweak.get("panel_opacity", "0.92"))
+        def set_pop(v):
+            self._save_tweak("panel_opacity", f"{v:.2f}")
+            if self.unity_c:
+                try:
+                    self.unity_c.set_double("panel-opacity", float(v))
+                except Exception:
+                    pass
+        c2.pack_start(MuaSliderRow("Panel Opacity", 0.40, 1.0, 0.05, cur_pop, fmt=lambda v: f"{int(v*100)}%", on_change=set_pop), False, False, 0)
+        if self.dt_s:
+            c2.pack_start(MuaSwitchRow("Show Date in Clock", "Display weekday and calendar date in Top Panel", self.dt_s.get_boolean("show-date"), lambda v: self.dt_s.set_boolean("show-date", v)), False, False, 0)
+            c2.pack_start(MuaSwitchRow("Show Seconds", "Display live seconds in clock", self.dt_s.get_boolean("show-seconds"), lambda v: self.dt_s.set_boolean("show-seconds", v)), False, False, 0)
+        vb.pack_start(c2, False, False, 0)
+        return vb
+
+    def _build_tweaks_theme(self):
+        card = MuaGlassCard(spacing=12)
+        card.pack_start(MuaSectionHeader("GTK Theme, Icons & Cursor Theme", "unity-tweak-theme"), False, False, 0)
+
+        themes = _scan_dirs(["/opt/unity-7.8/share/themes", os.path.expanduser("~/.local/share/themes"), "/usr/share/themes", os.path.expanduser("~/.themes")], "gtk-3.0") or ["Unity-Chameleon"]
+        icons = _scan_dirs(["/opt/unity-7.8/share/icons", os.path.expanduser("~/.local/share/icons"), "/usr/share/icons", os.path.expanduser("~/.icons")], "index.theme") or ["Unity-Mono-Flat"]
+        cursors = _scan_dirs(["/usr/share/icons", os.path.expanduser("~/.icons")], "cursors") or ["DMZ-White", "DMZ-Black"]
+
+        cur_th = self.iface_s.get_string("gtk-theme") if self.iface_s else "Unity-Chameleon"
+        cur_ic = self.iface_s.get_string("icon-theme") if self.iface_s else "Unity-Mono-Flat"
+        cur_cu = self.iface_s.get_string("cursor-theme") if self.iface_s else "DMZ-White"
+        cur_csz = self.iface_s.get_int("cursor-size") if self.iface_s else 24
+
+        def set_if(k, v):
+            if self.iface_s and v:
+                self.iface_s.set_string(k, v)
+                self.show_toast(f"{k} → {v}", 1400)
+
+        card.pack_start(MuaComboRow("GTK Theme", themes, cur_th, "GPU Chameleon glass & dialog chrome", lambda v: set_if("gtk-theme", v)), False, False, 0)
+        card.pack_start(MuaComboRow("Icon Theme", icons, cur_ic, "Flat monochrome Dash-style icons", lambda v: set_if("icon-theme", v)), False, False, 0)
+        card.pack_start(MuaComboRow("Cursor Theme", cursors, cur_cu, "Pointer appearance (DMZ-White recommended)", lambda v: set_if("cursor-theme", v)), False, False, 0)
+        card.pack_start(MuaSliderRow("Cursor Size", 16, 48, 4, cur_csz, fmt=lambda v: f"{int(v)} px", on_change=lambda v: self.iface_s.set_int("cursor-size", int(v)) if self.iface_s else None), False, False, 0)
+
+        btn_def = Gtk.Button(label="Restore Unity-Chameleon + Unity-Mono-Flat + DMZ-White")
+        btn_def.get_style_context().add_class("mua-btn")
+        btn_def.get_style_context().add_class("mua-btn-accent")
+        btn_def.set_halign(Gtk.Align.START)
+        btn_def.connect("clicked", lambda *_: self._restore_chameleon_defaults())
+        card.pack_start(btn_def, False, False, 4)
+        return card
+
+    def _build_tweaks_fonts(self):
+        card = MuaGlassCard(spacing=12)
+        card.pack_start(MuaSectionHeader("System Typography", "unity-tweak-fonts"), False, False, 0)
+        if self.iface_s:
+            for lbl, key in (
+                ("Interface Font", "font-name"),
+                ("Document Font", "document-font-name"),
+                ("Monospace Font", "monospace-font-name"),
+            ):
+                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+                row.pack_start(Gtk.Label(label=lbl, xalign=0), True, True, 0)
+                fb = Gtk.FontButton.new_with_font(self.iface_s.get_string(key))
+                fb.connect("font-set", lambda w, k=key: self.iface_s.set_string(k, w.get_font()))
+                row.pack_end(fb, False, False, 0)
+                card.pack_start(row, False, False, 0)
+            card.pack_start(MuaSliderRow("Text Scaling Factor", 0.75, 1.50, 0.05, self.iface_s.get_double("text-scaling-factor"), fmt=lambda v: f"{v:.2f}×", on_change=lambda v: self.iface_s.set_double("text-scaling-factor", float(v))), False, False, 0)
+        return card
+
+    def _build_tweaks_workspaces(self):
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        c1 = MuaGlassCard(spacing=10)
+        c1.pack_start(MuaSectionHeader("Virtual Desktops (Workspace Grid)", "unity-tweak-workspaces"), False, False, 0)
+        h_cur = int(self.tweak.get("desktops_hsize", "2"))
+        v_cur = int(self.tweak.get("desktops_vsize", "2"))
+        if self.core_c:
+            try:
+                h_cur = self.core_c.get_int("hsize")
+                v_cur = self.core_c.get_int("vsize")
+            except Exception:
+                pass
+
+        def set_ws(axis, val):
+            iv = max(1, min(6, int(round(val))))
+            self._save_tweak(f"desktops_{axis}", iv)
+            if self.core_c:
+                try:
+                    self.core_c.set_int(axis, iv)
+                except Exception:
+                    pass
+
+        c1.pack_start(MuaSliderRow("Horizontal Desktops", 1, 6, 1, h_cur, on_change=lambda v: set_ws("hsize", v)), False, False, 0)
+        c1.pack_start(MuaSliderRow("Vertical Desktops", 1, 6, 1, v_cur, on_change=lambda v: set_ws("vsize", v)), False, False, 0)
+        vb.pack_start(c1, False, False, 0)
+
+        c2 = MuaGlassCard(spacing=10)
+        c2.pack_start(MuaSectionHeader("Window Animations & Effects", "unity-tweak-animations"), False, False, 0)
+        c2.pack_start(MuaSwitchRow("Enable Animations", "Smooth open, close, minimize, and slide transitions", str(self.tweak.get("animations_enabled", "true")).lower() == "true", lambda v: self._save_tweak("animations_enabled", "true" if v else "false")), False, False, 0)
+        c2.pack_start(MuaComboRow("Animation Style", ["Glide", "Zoom", "Magic Lamp", "Fade"], str(self.tweak.get("animation_style", "Glide")), "Window transition curve", lambda v: self._save_tweak("animation_style", v)), False, False, 0)
+        c2.pack_start(MuaSliderRow("Animation Speed", 80, 450, 10, int(self.tweak.get("animation_duration_ms", "200")), fmt=lambda v: f"{int(v)} ms", on_change=lambda v: self._save_tweak("animation_duration_ms", int(v))), False, False, 0)
+        c2.pack_start(MuaSwitchRow("Edge Window Snapping", "Snap windows to screen halves and corners", str(self.tweak.get("window_snapping", "true")).lower() == "true", lambda v: self._save_tweak("window_snapping", "true" if v else "false")), False, False, 0)
+        c2.pack_start(MuaSwitchRow("Window Drop Shadows", "Soft ambient elevation shadows", str(self.tweak.get("window_shadows", "true")).lower() == "true", lambda v: self._save_tweak("window_shadows", "true" if v else "false")), False, False, 0)
+        vb.pack_start(c2, False, False, 0)
+        return vb
+
+    def _build_tweaks_gestures(self):
+        card = MuaGlassCard(spacing=10)
+        card.pack_start(MuaSectionHeader("Multi-Finger Touchpad Gestures", "unity-tweak-gestures"), False, False, 0)
+        card.pack_start(MuaSwitchRow("Enable Touchpad Gestures", "3-finger and 4-finger swipe & pinch actions", str(self.gestures.get("enabled", "true")).lower() == "true", lambda v: self._save_gesture("enabled", "true" if v else "false")), False, False, 0)
+        for lbl, key in (
+            ("3-Finger Swipe Up", "swipe_3_up"),
+            ("3-Finger Swipe Down", "swipe_3_down"),
+            ("3-Finger Swipe Left", "swipe_3_left"),
+            ("3-Finger Swipe Right", "swipe_3_right"),
+            ("4-Finger Swipe Left", "swipe_4_left"),
+            ("4-Finger Swipe Right", "swipe_4_right"),
+            ("4-Finger Swipe Up", "swipe_4_up"),
+            ("4-Finger Swipe Down", "swipe_4_down"),
+            ("Pinch In", "pinch_in"),
+            ("Pinch Out", "pinch_out"),
+        ):
+            card.pack_start(MuaComboRow(lbl, GESTURE_OPTIONS, str(self.gestures.get(key, "none")), on_change=lambda v, k=key: self._save_gesture(k, v)), False, False, 0)
+        return card
+
+    def _build_tweaks_desktop(self):
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        c1 = MuaGlassCard(spacing=10)
+        c1.pack_start(MuaSectionHeader("Desktop Icons", "unity-tweak-desktop"), False, False, 0)
+        c1.pack_start(MuaSwitchRow("Show Desktop Icons", "Display Desktop files plus bottom-right Home & Trash", str(self.tweak.get("show_desktop_icons", "true")).lower() == "true", lambda v: self._save_tweak("show_desktop_icons", "true" if v else "false")), False, False, 0)
+        c1.pack_start(MuaSliderRow("Icon Grid Spacing", 0, 24, 2, int(self.tweak.get("desktop_icon_spacing", "4")), fmt=lambda v: f"{int(v)} px", on_change=lambda v: self._save_tweak("desktop_icon_spacing", int(v))), False, False, 0)
+        vb.pack_start(c1, False, False, 0)
+
+        c2 = MuaGlassCard(spacing=10)
+        c2.pack_start(MuaSectionHeader("Mouse & Touchpad Scrolling", "unity-tweak-scrolling"), False, False, 0)
+        if self.mouse_s:
+            c2.pack_start(MuaSwitchRow("Mouse Natural (Reverse) Scrolling", "Content tracks scroll wheel direction", self.mouse_s.get_boolean("natural-scroll"), lambda v: self.mouse_s.set_boolean("natural-scroll", v)), False, False, 0)
+        if self.tp_s:
+            c2.pack_start(MuaSwitchRow("Touchpad Natural (Reverse) Scrolling", "Content tracks finger movement", self.tp_s.get_boolean("natural-scroll"), lambda v: self.tp_s.set_boolean("natural-scroll", v)), False, False, 0)
+            c2.pack_start(MuaSwitchRow("Tap to Click", "Single tap clicks, two-finger tap right-clicks", self.tp_s.get_boolean("tap-to-click"), lambda v: self.tp_s.set_boolean("tap-to-click", v)), False, False, 0)
+        vb.pack_start(c2, False, False, 0)
+        return vb
+
+    # ---------- DEDICATED POWER CONTROLS ----------
+    def _build_power(self):
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+
+        # Card 1: Live Battery & Hardware Telemetry
+        c_bat = MuaGlassCard(spacing=10)
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hdr.pack_start(MuaSectionHeader("Battery & Power Telemetry", "preferences-system-power-management"), True, True, 0)
+        b_ref = Gtk.Button(label="Refresh")
+        b_ref.get_style_context().add_class("mua-btn")
+        b_ref.connect("clicked", lambda *_: self._refresh_power())
+        hdr.pack_end(b_ref, False, False, 0)
+        c_bat.pack_start(hdr, False, False, 0)
+
+        self.pwr_headline = Gtk.Label(label="Reading battery telemetry…", xalign=0)
+        c_bat.pack_start(self.pwr_headline, False, False, 0)
+        self.pwr_bar = Gtk.ProgressBar()
+        self.pwr_bar.set_show_text(True)
+        c_bat.pack_start(self.pwr_bar, False, False, 0)
+        self.pwr_meta = Gtk.Label(label="", xalign=0)
+        self.pwr_meta.set_line_wrap(True)
+        self.pwr_meta.get_style_context().add_class("mua-dim")
+        c_bat.pack_start(self.pwr_meta, False, False, 0)
+        vb.pack_start(c_bat, False, False, 0)
+
+        # Card 2: Performance Profile
+        c_prof = MuaGlassCard(spacing=10)
+        c_prof.pack_start(MuaSectionHeader("Performance & Thermal Profile", "org.gnome.SystemMonitor"), False, False, 0)
+        cur_prof, _src = _get_power_profile()
+        c_prof.pack_start(
+            MuaComboRow(
+                "Power Mode",
+                [("power-saver", "Power Saver (Max Battery)"), ("balanced", "Balanced (Recommended)"), ("performance", "Performance (Max Speed)")],
+                cur_prof,
+                "Adjusts CPU frequency scaling and thermal envelope",
+                lambda v: (EXECUTOR.submit(_set_power_profile, v), self.show_toast(f"Power Mode → {v}")),
+            ),
+            False,
+            False,
+            0,
+        )
+        vb.pack_start(c_prof, False, False, 0)
+
+        # Card 3: Independent Battery vs Plugged-In Policies & Hardware Actions
+        c_pol = MuaGlassCard(spacing=10)
+        c_pol.pack_start(MuaSectionHeader("Suspend, Lid & Power Button Controls", "system-lock-screen"), False, False, 0)
+
+        if self.pwr_s:
+            pwr_schema = self.pwr_s.props.settings_schema
+
+            def _has_k(k):
+                return pwr_schema is not None and pwr_schema.has_key(k)
+
+            def _try_get_str(k, default):
+                if _has_k(k):
+                    try:
+                        return self.pwr_s.get_string(k)
+                    except Exception:
+                        pass
+                return default
+
+            def _try_get_int(k, default):
+                if _has_k(k):
+                    try:
+                        return int(self.pwr_s.get_int(k))
+                    except Exception:
+                        pass
+                return default
+
+            def _try_set_str(k, v):
+                if _has_k(k):
+                    try:
+                        self.pwr_s.set_string(k, v)
+                    except Exception:
+                        pass
+
+            def _try_set_int(k, v):
+                if _has_k(k):
+                    try:
+                        self.pwr_s.set_int(k, int(v))
+                    except Exception:
+                        pass
+
+            susp_opts = [("0", "Never"), ("600", "10 minutes"), ("900", "15 minutes"), ("1200", "20 minutes"), ("1800", "30 minutes"), ("3600", "1 hour")]
+            if _has_k("sleep-inactive-battery-timeout"):
+                c_pol.pack_start(MuaComboRow("Automatic Suspend (On Battery)", susp_opts, str(_try_get_int("sleep-inactive-battery-timeout", 900)), on_change=lambda v: (_try_set_int("sleep-inactive-battery-timeout", int(v)), _try_set_str("sleep-inactive-battery-type", "nothing" if int(v) == 0 else "suspend"))), False, False, 0)
+            if _has_k("sleep-inactive-ac-timeout"):
+                c_pol.pack_start(MuaComboRow("Automatic Suspend (Plugged In)", susp_opts, str(_try_get_int("sleep-inactive-ac-timeout", 0)), on_change=lambda v: (_try_set_int("sleep-inactive-ac-timeout", int(v)), _try_set_str("sleep-inactive-ac-type", "nothing" if int(v) == 0 else "suspend"))), False, False, 0)
+
+            lid_opts = [("suspend", "Suspend"), ("blank", "Blank Screen"), ("hibernate", "Hibernate"), ("nothing", "Do Nothing")]
+            if _has_k("lid-close-battery-action"):
+                c_pol.pack_start(MuaComboRow("When Lid Is Closed (On Battery)", lid_opts, _try_get_str("lid-close-battery-action", "suspend"), on_change=lambda v: _try_set_str("lid-close-battery-action", v)), False, False, 0)
+            if _has_k("lid-close-ac-action"):
+                c_pol.pack_start(MuaComboRow("When Lid Is Closed (Plugged In)", lid_opts, _try_get_str("lid-close-ac-action", "suspend"), on_change=lambda v: _try_set_str("lid-close-ac-action", v)), False, False, 0)
+
+            pbtn_key = "power-button-action" if _has_k("power-button-action") else ("button-power" if _has_k("button-power") else None)
+            if pbtn_key:
+                btn_opts = [("interactive", "Ask What To Do"), ("suspend", "Suspend"), ("hibernate", "Hibernate"), ("nothing", "Nothing")]
+                c_pol.pack_start(MuaComboRow("Power Button Action", btn_opts, _try_get_str(pbtn_key, "interactive"), on_change=lambda v, pk=pbtn_key: _try_set_str(pk, v)), False, False, 0)
+            if _has_k("power-saver-profile-on-low-battery"):
+                c_pol.pack_start(MuaSwitchRow("Auto Power Saver on Low Battery", "Switch to Power Saver automatically when battery is low", self.pwr_s.get_boolean("power-saver-profile-on-low-battery"), lambda v: self.pwr_s.set_boolean("power-saver-profile-on-low-battery", v)), False, False, 0)
+            if _has_k("idle-dim"):
+                c_pol.pack_start(MuaSwitchRow("Dim Screen When Idle", "Reduce screen brightness on battery to save energy", self.pwr_s.get_boolean("idle-dim"), lambda v: self.pwr_s.set_boolean("idle-dim", v)), False, False, 0)
+        vb.pack_start(c_pol, False, False, 0)
+
+        # Card 4: Quick Session Power Actions
+        c_act = MuaGlassCard(spacing=8)
+        c_act.pack_start(MuaSectionHeader("Session & Power Actions", "system-shutdown-symbolic"), False, False, 0)
+        arow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        for lbl, cmd in (
+            ("Lock Screen", ["loginctl", "lock-session"]),
+            ("Suspend", ["systemctl", "suspend"]),
+            ("Log Out", ["/opt/unity-7.8/libexec/unity-78-session-manager", "--logout"]),
+            ("Restart", ["systemctl", "reboot"]),
+            ("Shut Down", ["systemctl", "poweroff"]),
+        ):
+            b = Gtk.Button(label=lbl)
+            b.get_style_context().add_class("mua-btn")
+            b.connect("clicked", lambda _w, c=cmd, l=lbl: self._confirm_power_action(l, c))
+            arow.pack_start(b, True, True, 0)
+        c_act.pack_start(arow, False, False, 0)
+        vb.pack_start(c_act, False, False, 0)
+        return vb
+
+    def _confirm_power_action(self, label, cmd):
+        if label in ("Lock Screen", "Suspend"):
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return
+        dlg = MuaDialog(
+            self,
+            self.chameleon,
+            f"{label}?",
+            f"Are you sure you want to {label.lower()} your computer now?",
+            [
+                ("Cancel", "window-close-symbolic", lambda: None),
+                (label, "system-shutdown-symbolic", lambda: subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)),
+            ],
+        )
+        dlg.show_all()
+
+    def _refresh_power(self):
+        def w():
+            info = _read_battery_detailed()
+
+            def apply():
+                if info["present"]:
+                    self.pwr_headline.set_markup(
+                        f"<b>Battery: {info['capacity']}% — {GLib.markup_escape_text(info['status'])}</b>"
+                        + (f"  ({GLib.markup_escape_text(info['time_str'])})" if info["time_str"] else "")
+                    )
+                    self.pwr_bar.set_fraction(info["capacity"] / 100.0)
+                    self.pwr_bar.set_text(f"{info['capacity']}%")
+                    bits = []
+                    if info["health_pct"] is not None:
+                        bits.append(f"Health: {info['health_pct']}%")
+                    if info["watts"] is not None:
+                        bits.append(f"Power Draw: {info['watts']:.1f} W")
+                    if info["voltage_v"] is not None:
+                        bits.append(f"Voltage: {info['voltage_v']:.2f} V")
+                    if info["cycles"] is not None:
+                        bits.append(f"Cycles: {info['cycles']}")
+                    if info["model"]:
+                        bits.append(f"Cell: {info['model']}")
+                    self.pwr_meta.set_text("  •  ".join(bits) if bits else "Battery healthy and reporting via ACPI/UPower")
+                else:
+                    self.pwr_headline.set_markup("<b>Power Source: AC Desktop Power</b>")
+                    self.pwr_bar.set_fraction(1.0)
+                    self.pwr_bar.set_text("AC Power")
+                    self.pwr_meta.set_text("No internal battery detected")
+                return False
+
+            GLib.idle_add(apply)
+
+        EXECUTOR.submit(w)
+
+    # ---------- DIGITAL WELLBEING & SCREEN TIME ----------
+    def _save_wb(self):
+        _save_json(WB_CFG_PATH, self.wb_cfg)
+
+    def _build_wellbeing(self):
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+
+        # Card 1: Screen Time Summary + 7-Day Cairo Chart
+        c_st = MuaGlassCard(spacing=10)
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hdr.pack_start(MuaSectionHeader("Screen Time Overview (Last 7 Days)", "unity-wellbeing"), True, True, 0)
+        b_ref = Gtk.Button(label="Refresh")
+        b_ref.get_style_context().add_class("mua-btn")
+        b_ref.connect("clicked", lambda *_: self._refresh_wellbeing())
+        hdr.pack_end(b_ref, False, False, 0)
+        b_rst = Gtk.Button(label="Reset Today")
+        b_rst.get_style_context().add_class("mua-btn")
+        b_rst.connect("clicked", lambda *_: self._reset_today_screentime())
+        hdr.pack_end(b_rst, False, False, 0)
+        c_st.pack_start(hdr, False, False, 0)
+
+        self.wb_summary_lbl = Gtk.Label(label="Loading screen time statistics…", xalign=0)
+        c_st.pack_start(self.wb_summary_lbl, False, False, 0)
+
+        self.wb_chart = ScreenTimeChart()
+        c_st.pack_start(self.wb_chart, False, False, 0)
+
+        c_st.pack_start(
+            MuaSwitchRow(
+                "Track Active Screen Time",
+                "Log per-app focus time locally in ~/.local/share/unity-7.8/wellbeing-stats.json",
+                bool(self.wb_cfg.get("tracking_enabled", True)),
+                lambda v: (self.wb_cfg.__setitem__("tracking_enabled", bool(v)), self._save_wb()),
+            ),
+            False,
+            False,
+            0,
+        )
+        vb.pack_start(c_st, False, False, 0)
+
+        # Card 2: Top Apps Today & Per-App Daily Limits
+        c_apps = MuaGlassCard(spacing=8)
+        c_apps.pack_start(MuaSectionHeader("App Activity Today & Daily Limits", "view-app-grid-symbolic"), False, False, 0)
+        self.wb_apps_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        c_apps.pack_start(self.wb_apps_box, False, False, 0)
+
+        lim_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.wb_lim_app = Gtk.Entry()
+        self.wb_lim_app.set_placeholder_text("App name (e.g. Firefox)")
+        lim_row.pack_start(self.wb_lim_app, True, True, 0)
+        self.wb_lim_min = Gtk.SpinButton.new_with_range(0, 720, 15)
+        self.wb_lim_min.set_value(60)
+        lim_row.pack_start(self.wb_lim_min, False, False, 0)
+        lim_row.pack_start(Gtk.Label(label="min/day"), False, False, 0)
+        b_lim = Gtk.Button(label="Set Limit")
+        b_lim.get_style_context().add_class("mua-btn")
+        b_lim.connect("clicked", lambda *_: self._set_app_limit())
+        lim_row.pack_end(b_lim, False, False, 0)
+        c_apps.pack_start(lim_row, False, False, 2)
+        vb.pack_start(c_apps, False, False, 0)
+
+        # Card 3: Eye Care Break Reminders & Wind-Down Night Light
+        c_care = MuaGlassCard(spacing=10)
+        c_care.pack_start(MuaSectionHeader("Eye Care, Break Reminders & Wind-Down", "display-brightness-symbolic"), False, False, 0)
+        c_care.pack_start(
+            MuaSwitchRow(
+                "20-20-20 Eye-Care Break Reminders",
+                "Remind you to rest your eyes and stretch after continuous screen use",
+                bool(self.wb_cfg.get("break_reminder", False)),
+                lambda v: (self.wb_cfg.__setitem__("break_reminder", bool(v)), self._save_wb()),
+            ),
+            False,
+            False,
+            0,
+        )
+        c_care.pack_start(
+            MuaComboRow(
+                "Break Interval",
+                [("20", "Every 20 minutes (20-20-20)"), ("30", "Every 30 minutes"), ("45", "Every 45 minutes"), ("60", "Every 60 minutes")],
+                str(self.wb_cfg.get("break_interval_min", 20)),
+                on_change=lambda v: (self.wb_cfg.__setitem__("break_interval_min", int(v)), self._save_wb()),
+            ),
+            False,
+            False,
+            0,
+        )
+        c_care.pack_start(
+            MuaSwitchRow(
+                "Scheduled Night Light (Wind-Down)",
+                "Automatically shift display to warm eye-comfort tones during evening hours",
+                bool(self.wb_cfg.get("night_light_enabled", False)),
+                lambda v: (self.wb_cfg.__setitem__("night_light_enabled", bool(v)), self._save_wb()),
+            ),
+            False,
+            False,
+            0,
+        )
+        c_care.pack_start(
+            MuaSliderRow(
+                "Night Light Color Temperature",
+                2800,
+                6000,
+                100,
+                int(self.wb_cfg.get("night_light_temp", 4200)),
+                fmt=lambda v: f"{int(v)} K",
+                on_change=lambda v: (
+                    self.wb_cfg.__setitem__("night_light_temp", int(v)),
+                    self._save_wb(),
+                    EXECUTOR.submit(_apply_night_light_now, bool(self.wb_cfg.get("night_light_manual") or self.wb_cfg.get("night_light_enabled")), int(v)),
+                ),
+            ),
+            False,
+            False,
+            0,
+        )
+        sched_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        sched_row.pack_start(Gtk.Label(label="Wind-Down Window:", xalign=0), False, False, 0)
+        ws_e = Gtk.Entry()
+        ws_e.set_width_chars(6)
+        ws_e.set_text(str(self.wb_cfg.get("winddown_start", "22:00")))
+        we_e = Gtk.Entry()
+        we_e.set_width_chars(6)
+        we_e.set_text(str(self.wb_cfg.get("winddown_end", "07:00")))
+        b_ws = Gtk.Button(label="Save Schedule")
+        b_ws.get_style_context().add_class("mua-btn")
+        b_ws.connect("clicked", lambda *_: (self.wb_cfg.update({"winddown_start": ws_e.get_text().strip() or "22:00", "winddown_end": we_e.get_text().strip() or "07:00"}), self._save_wb(), self.show_toast("Wind-Down schedule saved")))
+        sched_row.pack_start(ws_e, False, False, 0)
+        sched_row.pack_start(Gtk.Label(label="to"), False, False, 0)
+        sched_row.pack_start(we_e, False, False, 0)
+        sched_row.pack_end(b_ws, False, False, 0)
+        c_care.pack_start(sched_row, False, False, 0)
+        vb.pack_start(c_care, False, False, 0)
+        return vb
+
+    def _set_app_limit(self):
+        app = self.wb_lim_app.get_text().strip()
+        mins = int(self.wb_lim_min.get_value())
+        if not app:
+            self.show_toast("Enter an app name")
+            return
+        lims = self.wb_cfg.setdefault("app_limits_min", {})
+        if mins <= 0:
+            lims.pop(app, None)
+            self.show_toast(f"Removed daily limit for {app}")
+        else:
+            lims[app] = mins
+            self.show_toast(f"Set {mins}m/day limit for {app}")
+        self._save_wb()
+        self.wb_lim_app.set_text("")
+        self._refresh_wellbeing()
+
+    def _reset_today_screentime(self):
+        stats = _load_json(WB_STATS_PATH, {"days": {}})
+        today = datetime.date.today().strftime("%Y-%m-%d")
+        stats.setdefault("days", {})[today] = {"total_sec": 0, "apps": {}}
+        _save_json(WB_STATS_PATH, stats)
+        self._refresh_wellbeing()
+        self.show_toast("Today's screen time reset")
+
+    def _refresh_wellbeing(self):
+        stats = _load_json(WB_STATS_PATH, {"days": {}})
+        days = stats.get("days", {})
+        today_d = datetime.date.today()
+        bars = []
+        total_7d = 0
+        for offset in range(6, -1, -1):
+            d = today_d - datetime.timedelta(days=offset)
+            key = d.strftime("%Y-%m-%d")
+            sec = int(days.get(key, {}).get("total_sec", 0))
+            total_7d += sec
+            lbl = "Today" if offset == 0 else d.strftime("%a")
+            bars.append((lbl, sec // 60, offset == 0))
+
+        today_key = today_d.strftime("%Y-%m-%d")
+        today_bucket = days.get(today_key, {})
+        today_sec = int(today_bucket.get("total_sec", 0))
+        avg_sec = total_7d // 7
+        self.wb_summary_lbl.set_markup(
+            f"<b>Today: {_fmt_duration(today_sec)}</b>   •   7-Day Daily Average: {_fmt_duration(avg_sec)}"
+        )
+        self.wb_chart.set_data(bars)
+
+        for ch in self.wb_apps_box.get_children():
+            self.wb_apps_box.remove(ch)
+        apps = today_bucket.get("apps", {})
+        lims = self.wb_cfg.get("app_limits_min", {})
+        ranked = sorted(apps.items(), key=lambda kv: kv[1], reverse=True)[:8]
+        if not ranked:
+            l = Gtk.Label(label="Activity tracking active — app usage will populate automatically as you work.", xalign=0)
+            l.get_style_context().add_class("mua-dim")
+            self.wb_apps_box.pack_start(l, False, False, 2)
+        else:
+            top_s = max(1, ranked[0][1])
+            for name, sec in ranked:
+                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                nl = Gtk.Label(label=name, xalign=0)
+                nl.set_width_chars(18)
+                nl.set_ellipsize(Pango.EllipsizeMode.END)
+                row.pack_start(nl, False, False, 0)
+                pb = Gtk.ProgressBar()
+                pb.set_fraction(min(1.0, sec / float(top_s)))
+                pb.set_valign(Gtk.Align.CENTER)
+                row.pack_start(pb, True, True, 0)
+                lim_txt = f" / {lims[name]}m" if name in lims else ""
+                tl = Gtk.Label(label=_fmt_duration(sec) + lim_txt, xalign=1)
+                tl.set_width_chars(12)
+                row.pack_end(tl, False, False, 0)
+                self.wb_apps_box.pack_start(row, False, False, 1)
+        self.wb_apps_box.show_all()
+
+    # ---------- PARENTAL CONTROLS ----------
+    def _save_pc(self):
+        _save_json(PC_CFG_PATH, self.pc_cfg)
+
+    def _build_parental(self):
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+
+        # PIN Lock Header Card
+        c_pin = MuaGlassCard(spacing=8)
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hdr.pack_start(MuaSectionHeader("Parental Controls & PIN Security", "unity-parental-controls"), True, True, 0)
+        self.pc_lock_btn = Gtk.Button(label="Set / Change PIN…")
+        self.pc_lock_btn.get_style_context().add_class("mua-btn")
+        self.pc_lock_btn.get_style_context().add_class("mua-btn-accent")
+        self.pc_lock_btn.connect("clicked", lambda *_: self._pc_pin_action())
+        hdr.pack_end(self.pc_lock_btn, False, False, 0)
+        c_pin.pack_start(hdr, False, False, 0)
+        self.pc_lock_status = Gtk.Label(label="", xalign=0)
+        self.pc_lock_status.get_style_context().add_class("mua-dim")
+        c_pin.pack_start(self.pc_lock_status, False, False, 0)
+        vb.pack_start(c_pin, False, False, 0)
+
+        # Protected controls container
+        self.pc_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+
+        c_rules = MuaGlassCard(spacing=10)
+        c_rules.pack_start(MuaSectionHeader("Screen Time Cap & Bedtime Curfew", "unity-clock"), False, False, 0)
+        c_rules.pack_start(
+            MuaSwitchRow(
+                "Enable Parental Controls",
+                "Enforce blocked apps, daily time cap, and bedtime curfew via background guard",
+                bool(self.pc_cfg.get("enabled", False)),
+                lambda v: (self.pc_cfg.__setitem__("enabled", bool(v)), self._save_pc()),
+            ),
+            False,
+            False,
+            0,
+        )
+        c_rules.pack_start(
+            MuaComboRow(
+                "Daily Screen Time Cap",
+                [("0", "Unlimited"), ("60", "1 hour"), ("120", "2 hours"), ("180", "3 hours"), ("240", "4 hours")],
+                str(self.pc_cfg.get("daily_limit_min", 0)),
+                on_change=lambda v: (self.pc_cfg.__setitem__("daily_limit_min", int(v)), self._save_pc()),
+            ),
+            False,
+            False,
+            0,
+        )
+        c_rules.pack_start(
+            MuaSwitchRow(
+                "Bedtime Curfew",
+                "Alert when screen is used during restricted night hours",
+                bool(self.pc_cfg.get("curfew_enabled", False)),
+                lambda v: (self.pc_cfg.__setitem__("curfew_enabled", bool(v)), self._save_pc()),
+            ),
+            False,
+            False,
+            0,
+        )
+        crow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        crow.pack_start(Gtk.Label(label="Curfew Hours:", xalign=0), False, False, 0)
+        cs_e = Gtk.Entry()
+        cs_e.set_width_chars(6)
+        cs_e.set_text(str(self.pc_cfg.get("curfew_start", "21:30")))
+        ce_e = Gtk.Entry()
+        ce_e.set_width_chars(6)
+        ce_e.set_text(str(self.pc_cfg.get("curfew_end", "07:00")))
+        b_cs = Gtk.Button(label="Save Curfew")
+        b_cs.get_style_context().add_class("mua-btn")
+        b_cs.connect("clicked", lambda *_: (self.pc_cfg.update({"curfew_start": cs_e.get_text().strip() or "21:30", "curfew_end": ce_e.get_text().strip() or "07:00"}), self._save_pc(), self.show_toast("Curfew saved")))
+        crow.pack_start(cs_e, False, False, 0)
+        crow.pack_start(Gtk.Label(label="to"), False, False, 0)
+        crow.pack_start(ce_e, False, False, 0)
+        crow.pack_end(b_cs, False, False, 0)
+        c_rules.pack_start(crow, False, False, 0)
+        self.pc_body.pack_start(c_rules, False, False, 0)
+
+        # App Restrictions Card
+        c_blk = MuaGlassCard(spacing=8)
+        c_blk.pack_start(MuaSectionHeader("Restricted Applications", "system-lock-screen"), False, False, 0)
+        c_blk.pack_start(
+            MuaSwitchRow(
+                "Close Blocked Apps Automatically",
+                "Immediately close any restricted app window when opened",
+                bool(self.pc_cfg.get("strict_enforce", True)),
+                lambda v: (self.pc_cfg.__setitem__("strict_enforce", bool(v)), self._save_pc()),
+            ),
+            False,
+            False,
+            0,
+        )
+        arow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.pc_app_entry = Gtk.Entry()
+        self.pc_app_entry.set_placeholder_text("Application name to restrict (e.g. Steam, Discord, Firefox)")
+        arow.pack_start(self.pc_app_entry, True, True, 0)
+        b_blk = Gtk.Button(label="Restrict App")
+        b_blk.get_style_context().add_class("mua-btn")
+        b_blk.connect("clicked", lambda *_: self._pc_add_blocked())
+        arow.pack_end(b_blk, False, False, 0)
+        c_blk.pack_start(arow, False, False, 0)
+        self.pc_blocked_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        c_blk.pack_start(self.pc_blocked_box, False, False, 0)
+        self.pc_body.pack_start(c_blk, False, False, 0)
+
+        # Safe Web / Family DNS Filter Card
+        c_dns = MuaGlassCard(spacing=8)
+        c_dns.pack_start(MuaSectionHeader("Safe Web & Family DNS Filter", "preferences-system-network"), False, False, 0)
+        c_dns.pack_start(
+            MuaComboRow(
+                "Family DNS Content Filter",
+                [
+                    ("none", "Automatic (ISP Default DNS)"),
+                    ("cloudflare-family", "Cloudflare for Families (Malware + Adult Filter: 1.1.1.3)"),
+                    ("cleanbrowsing-family", "CleanBrowsing Family Filter (SafeSearch: 185.228.168.168)"),
+                ],
+                str(self.pc_cfg.get("dns_filter", "none")),
+                "Applied directly to your active NetworkManager connection",
+                self._apply_family_dns,
+            ),
+            False,
+            False,
+            0,
+        )
+        self.pc_body.pack_start(c_dns, False, False, 0)
+
+        vb.pack_start(self.pc_body, False, False, 0)
+        self._refresh_parental_ui()
+        return vb
+
+    def _pc_pin_action(self):
+        has_pin = bool(self.pc_cfg.get("pin_hash"))
+        if has_pin and not self._pc_unlocked:
+            pin = self._prompt_pin("Unlock Parental Controls", "Enter Parental Controls PIN:")
+            if pin is None:
+                return
+            if _hash_pin(pin, self.pc_cfg["pin_salt"]) == self.pc_cfg["pin_hash"]:
+                self._pc_unlocked = True
+                self.show_toast("Parental Controls unlocked")
+                self._refresh_parental_ui()
+            else:
+                self.show_toast("Incorrect PIN")
+        elif has_pin and self._pc_unlocked:
+            self._pc_unlocked = False
+            self.show_toast("Parental Controls locked")
+            self._refresh_parental_ui()
+        else:
+            pin = self._prompt_pin("Set Parental Controls PIN", "Choose a 4–8 digit PIN to protect Parental Controls:")
+            if not pin or len(pin) < 4:
+                if pin is not None:
+                    self.show_toast("PIN must be at least 4 characters")
+                return
+            salt = secrets.token_hex(16)
+            self.pc_cfg["pin_salt"] = salt
+            self.pc_cfg["pin_hash"] = _hash_pin(pin, salt)
+            self._save_pc()
+            self._pc_unlocked = True
+            self.show_toast("Parental Controls PIN set")
+            self._refresh_parental_ui()
+
+    def _prompt_pin(self, title, prompt):
+        dlg = Gtk.Dialog(title=title, transient_for=self, flags=Gtk.DialogFlags.MODAL | Gtk.DialogFlags.DESTROY_WITH_PARENT)
+        box = dlg.get_content_area()
+        box.set_border_width(14)
+        box.set_spacing(8)
+        box.pack_start(Gtk.Label(label=prompt, xalign=0), False, False, 0)
+        e = Gtk.Entry()
+        e.set_visibility(False)
+        e.set_activates_default(True)
+        box.pack_start(e, False, False, 0)
+        dlg.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_OK", Gtk.ResponseType.OK)
+        dlg.set_default_response(Gtk.ResponseType.OK)
+        dlg.show_all()
+        resp = dlg.run()
+        val = e.get_text().strip() if resp == Gtk.ResponseType.OK else None
+        dlg.destroy()
+        return val
+
+    def _pc_add_blocked(self):
+        app = self.pc_app_entry.get_text().strip()
+        if not app:
+            return
+        lst = list(self.pc_cfg.get("blocked_apps", []))
+        if app not in lst:
+            lst.append(app)
+            self.pc_cfg["blocked_apps"] = lst
+            self._save_pc()
+        self.pc_app_entry.set_text("")
+        self._refresh_parental_ui()
+
+    def _pc_remove_blocked(self, app):
+        lst = [x for x in self.pc_cfg.get("blocked_apps", []) if x != app]
+        self.pc_cfg["blocked_apps"] = lst
+        self._save_pc()
+        self._refresh_parental_ui()
+
+    def _apply_family_dns(self, mode):
+        self.pc_cfg["dns_filter"] = mode
+        self._save_pc()
+
+        def w():
+            rc, out = _run(["nmcli", "-t", "-f", "NAME,TYPE", "con", "show", "--active"], 2.0)
+            if rc != 0 or not out:
+                return
+            dns_map = {
+                "cloudflare-family": ("1.1.1.3 1.0.0.3", "yes"),
+                "cleanbrowsing-family": ("185.228.168.168 185.228.169.168", "yes"),
+                "none": ("", "no"),
+            }
+            dns_val, ign = dns_map.get(mode, ("", "no"))
+            for ln in out.splitlines():
+                parts = ln.split(":")
+                if len(parts) >= 2 and parts[1] in ("802-11-wireless", "802-3-ethernet"):
+                    cname = parts[0]
+                    _run(["nmcli", "con", "mod", cname, "ipv4.dns", dns_val, "ipv4.ignore-auto-dns", ign], 2.5)
+                    _run(["nmcli", "con", "up", cname], 4.0)
+                    break
+
+        EXECUTOR.submit(w)
+        self.show_toast(f"Family DNS Filter → {mode}")
+
+    def _refresh_parental_ui(self):
+        has_pin = bool(self.pc_cfg.get("pin_hash"))
+        if has_pin and not self._pc_unlocked:
+            self.pc_lock_btn.set_label("Unlock with PIN…")
+            self.pc_lock_status.set_text("Locked — Enter PIN to modify Parental Controls.")
+            self.pc_body.set_sensitive(False)
+        elif has_pin:
+            self.pc_lock_btn.set_label("Lock Controls")
+            self.pc_lock_status.set_text("Unlocked — PIN protection is active.")
+            self.pc_body.set_sensitive(True)
+        else:
+            self.pc_lock_btn.set_label("Set PIN…")
+            self.pc_lock_status.set_text("No PIN set yet. Set a PIN to lock Parental Controls.")
+            self.pc_body.set_sensitive(True)
+
+        for ch in self.pc_blocked_box.get_children():
+            self.pc_blocked_box.remove(ch)
+        blocked = self.pc_cfg.get("blocked_apps", [])
+        if not blocked:
+            l = Gtk.Label(label="No applications restricted.", xalign=0)
+            l.get_style_context().add_class("mua-dim")
+            self.pc_blocked_box.pack_start(l, False, False, 2)
+        else:
+            for app in blocked:
+                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                row.pack_start(Gtk.Label(label=f"⊘  {app}", xalign=0), True, True, 0)
+                rm = Gtk.Button(label="Allow")
+                rm.get_style_context().add_class("mua-btn")
+                rm.connect("clicked", lambda _w, a=app: self._pc_remove_blocked(a))
+                row.pack_end(rm, False, False, 0)
+                self.pc_blocked_box.pack_start(row, False, False, 1)
+        self.pc_blocked_box.show_all()
+
+    # ---------- OTHER HARDWARE PANELS ----------
     def _build_bluetooth(self):
         c = MuaGlassCard(spacing=10)
         hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        hdr.pack_start(MuaSectionHeader("Bluetooth Devices", "bluetooth-active-symbolic"), True, True, 0)
+        hdr.pack_start(MuaSectionHeader("Bluetooth Devices", "bluetooth"), True, True, 0)
         b_pair = Gtk.Button(label="Pair New Device…")
         b_pair.get_style_context().add_class("mua-btn")
         b_pair.get_style_context().add_class("mua-btn-accent")
@@ -618,7 +2148,7 @@ class SettingsWindow(MuaWindow):
 
     def _build_displays(self):
         c = MuaGlassCard(spacing=10)
-        c.pack_start(MuaSectionHeader("Displays & Resolution", "video-display-symbolic"), False, False, 0)
+        c.pack_start(MuaSectionHeader("Displays & Resolution", "preferences-desktop-display-randr"), False, False, 0)
         self.disp_lbl = Gtk.Label(label="Detecting displays…", xalign=0)
         self.disp_lbl.set_line_wrap(True)
         c.pack_start(self.disp_lbl, False, False, 0)
@@ -635,7 +2165,7 @@ class SettingsWindow(MuaWindow):
 
     def _build_keyboard(self):
         c = MuaGlassCard(spacing=10)
-        c.pack_start(MuaSectionHeader("Keyboard & Function Keys", "input-keyboard-symbolic"), False, False, 0)
+        c.pack_start(MuaSectionHeader("Keyboard & Function Keys", "preferences-desktop-keyboard"), False, False, 0)
         if self.kbd_s:
             c.pack_start(MuaSwitchRow("Key Repeat", "Repeat keys while held down", self.kbd_s.get_boolean("repeat"), lambda v: self.kbd_s.set_boolean("repeat", v)), False, False, 0)
             c.pack_start(MuaSliderRow("Repeat Delay", 150, 1000, 25, self.kbd_s.get_uint("delay"), fmt=lambda v: f"{int(v)} ms", on_change=lambda v: self.kbd_s.set_uint("delay", int(v))), False, False, 0)
@@ -658,7 +2188,7 @@ class SettingsWindow(MuaWindow):
     def _build_mouse(self):
         vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         c1 = MuaGlassCard(spacing=10)
-        c1.pack_start(MuaSectionHeader("Mouse", "input-mouse-symbolic"), False, False, 0)
+        c1.pack_start(MuaSectionHeader("Mouse", "unity-tweak-scrolling"), False, False, 0)
         if self.mouse_s:
             c1.pack_start(MuaSwitchRow("Natural (Reverse) Scrolling", "Reverse vertical scroll wheel direction", self.mouse_s.get_boolean("natural-scroll"), lambda v: self.mouse_s.set_boolean("natural-scroll", v)), False, False, 0)
             c1.pack_start(MuaSwitchRow("Left-Handed Primary Button", "Swap left and right mouse buttons", self.mouse_s.get_boolean("left-handed"), lambda v: self.mouse_s.set_boolean("left-handed", v)), False, False, 0)
@@ -666,7 +2196,7 @@ class SettingsWindow(MuaWindow):
         vb.pack_start(c1, False, False, 0)
 
         c2 = MuaGlassCard(spacing=10)
-        c2.pack_start(MuaSectionHeader("Touchpad", "input-touchpad-symbolic"), False, False, 0)
+        c2.pack_start(MuaSectionHeader("Touchpad", "unity-tweak-gestures"), False, False, 0)
         if self.tp_s:
             c2.pack_start(MuaSwitchRow("Touchpad Natural (Reverse) Scrolling", "Content follows two-finger scroll direction", self.tp_s.get_boolean("natural-scroll"), lambda v: self.tp_s.set_boolean("natural-scroll", v)), False, False, 0)
             c2.pack_start(MuaSwitchRow("Tap to Click", "Tap with one finger to click, two fingers to right-click", self.tp_s.get_boolean("tap-to-click"), lambda v: self.tp_s.set_boolean("tap-to-click", v)), False, False, 0)
@@ -679,7 +2209,7 @@ class SettingsWindow(MuaWindow):
     def _build_network(self):
         c = MuaGlassCard(spacing=10)
         hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        hdr.pack_start(MuaSectionHeader("Network & Wi-Fi", "network-wireless-symbolic"), True, True, 0)
+        hdr.pack_start(MuaSectionHeader("Network & Wi-Fi", "preferences-system-network"), True, True, 0)
         b_adv = Gtk.Button(label="Advanced Connections…")
         b_adv.get_style_context().add_class("mua-btn")
         b_adv.connect("clicked", lambda *_: subprocess.Popen(["nm-connection-editor"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
@@ -700,20 +2230,9 @@ class SettingsWindow(MuaWindow):
             GLib.idle_add(lambda: (self.net_status_lbl.set_text(txt), self.wifi_sw.switch.set_active(wifi_st.strip() == "enabled"), False)[2])
         EXECUTOR.submit(w)
 
-    def _build_power(self):
-        c = MuaGlassCard(spacing=10)
-        c.pack_start(MuaSectionHeader("Power & Battery", "battery-good-symbolic"), False, False, 0)
-        has_b, cap, st = _read_battery()
-        self.pwr_bat_lbl = Gtk.Label(label=f"Battery: {cap}% ({st})" if has_b else "Power Source: AC Power", xalign=0)
-        c.pack_start(self.pwr_bat_lbl, False, False, 0)
-        _, cur_prof = _run(["powerprofilesctl", "get"], timeout=1.5)
-        cur_prof = cur_prof.strip() or "balanced"
-        c.pack_start(MuaComboRow("Performance Profile", [("power-saver", "Power Saver"), ("balanced", "Balanced"), ("performance", "Performance")], cur_prof, "Hardware CPU & thermal policy", lambda v: EXECUTOR.submit(_run, ["powerprofilesctl", "set", v], 2.0)), False, False, 0)
-        return c
-
     def _build_sound(self):
         c = MuaGlassCard(spacing=10)
-        c.pack_start(MuaSectionHeader("Sound & Audio Outputs", "audio-volume-high-symbolic"), False, False, 0)
+        c.pack_start(MuaSectionHeader("Sound & Audio Outputs", "unity-sound-panel"), False, False, 0)
         self.snd_vol = MuaSliderRow("Output Volume", 0, 100, 2, 50, fmt=lambda v: f"{int(v)}%", on_change=lambda v: subprocess.Popen(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{int(v)}%"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
         c.pack_start(self.snd_vol, False, False, 0)
         b_mute = Gtk.Button(label="Toggle Output Mute")
@@ -769,7 +2288,7 @@ class SettingsWindow(MuaWindow):
     # ---------- SYSTEM PANELS ----------
     def _build_datetime(self):
         c = MuaGlassCard(spacing=10)
-        c.pack_start(MuaSectionHeader("Date & Time", "preferences-system-time-symbolic"), False, False, 0)
+        c.pack_start(MuaSectionHeader("Date & Time", "unity-clock"), False, False, 0)
         now = datetime.datetime.now()
         c.pack_start(Gtk.Label(label=now.strftime("%A, %B %-d, %Y  •  %-I:%M %p"), xalign=0), False, False, 0)
         if self.dt_s:
@@ -779,7 +2298,7 @@ class SettingsWindow(MuaWindow):
 
     def _build_a11y(self):
         c = MuaGlassCard(spacing=10)
-        c.pack_start(MuaSectionHeader("Universal Access", "preferences-desktop-accessibility-symbolic"), False, False, 0)
+        c.pack_start(MuaSectionHeader("Universal Access", "preferences-desktop-accessibility"), False, False, 0)
         if self.a11y_s:
             c.pack_start(MuaSwitchRow("High Contrast", "Increase UI border and text contrast", self.a11y_s.get_boolean("high-contrast"), lambda v: self.a11y_s.set_boolean("high-contrast", v)), False, False, 0)
         if self.iface_s:
@@ -788,7 +2307,7 @@ class SettingsWindow(MuaWindow):
 
     def _build_users(self):
         c = MuaGlassCard(spacing=10)
-        c.pack_start(MuaSectionHeader("Users & Device Identity", "system-users-symbolic"), False, False, 0)
+        c.pack_start(MuaSectionHeader("Users & Device Identity", "preferences-system-users"), False, False, 0)
         c.pack_start(Gtk.Label(label=f"Current User: {os.environ.get('USER', 'user')}", xalign=0), False, False, 0)
         c.pack_start(Gtk.Label(label=f"Device Hostname: {socket.gethostname()}", xalign=0), False, False, 0)
         return c
@@ -797,11 +2316,31 @@ class SettingsWindow(MuaWindow):
         info = _read_hw_info()
         c = MuaGlassCard(spacing=10)
         c.pack_start(MuaSectionHeader("About This Computer", "help-about-symbolic"), False, False, 0)
+
+        hero_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+        # Real installed OS / Ubuntu flavor logo (never generated!)
+        if info["logo_path"] and os.path.isfile(info["logo_path"]):
+            try:
+                pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(info["logo_path"], 64, 64, True)
+                hero_box.pack_start(Gtk.Image.new_from_pixbuf(pb), False, False, 0)
+            except Exception:
+                pass
+        title_vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        title_vb.set_valign(Gtk.Align.CENTER)
         hero = Gtk.Label(xalign=0)
-        hero.set_markup(f"<span size='x-large'><b>{GLib.markup_escape_text(info['desktop'])}</b></span>")
-        c.pack_start(hero, False, False, 4)
+        hero.set_markup(f"<span size='x-large'><b>{GLib.markup_escape_text(info['os'])}</b></span>")
+        title_vb.pack_start(hero, False, False, 0)
+        sub = Gtk.Label(xalign=0)
+        sub.get_style_context().add_class("mua-dim")
+        sub.set_markup(f"<span>{GLib.markup_escape_text(info['desktop'])}</span>")
+        title_vb.pack_start(sub, False, False, 0)
+        hero_box.pack_start(title_vb, True, True, 0)
+        c.pack_start(hero_box, False, False, 6)
+
         for k, v in (
             ("Operating System", info["os"]),
+            ("OS Flavor", info["flavor"]),
+            ("OS Logo Source", info["logo_path"] or "System Theme"),
             ("Device Name", info["host"]),
             ("Processor", info["cpu"]),
             ("Memory", info["ram"]),
@@ -840,6 +2379,12 @@ class SettingsWindow(MuaWindow):
             self._refresh_network()
         elif pid == "sound":
             self._refresh_sound()
+        elif pid == "power":
+            self._refresh_power()
+        elif pid == "wellbeing":
+            self._refresh_wellbeing()
+        elif pid == "parental":
+            self._refresh_parental_ui()
         elif pid == "online-accounts":
             self._refresh_online_accounts()
 

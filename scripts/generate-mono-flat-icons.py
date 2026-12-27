@@ -4,6 +4,9 @@ Unity-Mono-Flat Icon Theme Generator
 Generates clean, flat, pure-white (#FFFFFF) monochrome SVG silhouettes modeled
 directly after Unity 7's Dash scope/lens navigation icons — zero gradients,
 zero multi-color skeuomorphism, crisp geometric legibility on Chameleon glass.
+Covers native MUA apps, system settings/tweaks/wellbeing/parental panels,
+browsers, LibreOffice suite, IDEs/editors, media/graphics/comms apps, utilities,
+places, devices, and mimetypes.
 """
 
 import os
@@ -12,9 +15,8 @@ import sys
 SVG_HEADER = '<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 24 24">'
 SVG_FOOTER = '</svg>\n'
 
-# Pure flat monochrome Dash-lens-style SVG shapes (viewBox 0 0 24 24, #ffffff)
 ICONS = {
-    # Core Apps
+    # ---------- Core Unity / MUA Apps ----------
     "system-file-manager": '<path d="M3 5.5C3 4.4 3.9 3.5 5 3.5H9.6L11.4 5.5H19C20.1 5.5 21 6.4 21 7.5V18.5C21 19.6 20.1 20.5 19 20.5H5C3.9 20.5 3 19.6 3 18.5V5.5Z" fill="#ffffff"/><rect x="6.5" y="10" width="11" height="1.8" rx="0.9" fill="#000000" fill-opacity="0.32"/><rect x="6.5" y="14" width="7.5" height="1.8" rx="0.9" fill="#000000" fill-opacity="0.32"/>',
     "utilities-terminal": '<rect x="2.5" y="4" width="19" height="16" rx="2.5" fill="none" stroke="#ffffff" stroke-width="2"/><path d="M6.8 9.2L10.5 12L6.8 14.8" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><line x1="12.2" y1="14.8" x2="17" y2="14.8" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/>',
     "accessories-text-editor": '<path d="M5 3.5H15L19 7.5V20.5H5V3.5Z" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linejoin="round"/><line x1="8" y1="10" x2="16" y2="10" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round"/><line x1="8" y1="13.5" x2="16" y2="13.5" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round"/><line x1="8" y1="17" x2="13" y2="17" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round"/>',
@@ -25,7 +27,72 @@ ICONS = {
     "preferences-system": '<circle cx="12" cy="12" r="3.4" fill="none" stroke="#ffffff" stroke-width="2"/><path d="M12 3V5.4M12 18.6V21M3 12H5.4M18.6 12H21M5.6 5.6L7.3 7.3M16.7 16.7L18.4 18.4M18.4 5.6L16.7 7.3M7.3 16.7L5.6 18.4" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round"/>',
     "preferences-desktop": '<line x1="4" y1="7" x2="20" y2="7" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round"/><circle cx="9" cy="7" r="2.2" fill="#ffffff"/><line x1="4" y1="12" x2="20" y2="12" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round"/><circle cx="15.5" cy="12" r="2.2" fill="#ffffff"/><line x1="4" y1="17" x2="20" y2="17" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round"/><circle cx="10.5" cy="17" r="2.2" fill="#ffffff"/>',
     "unity-online-accounts": '<path d="M6.8 18H17.5C19.7 18 21.5 16.3 21.5 14.2C21.5 12.2 20 10.6 18 10.4C17.4 7.4 14.8 5.2 11.7 5.2C8.3 5.2 5.6 7.8 5.4 11.1C3.7 11.5 2.5 13 2.5 14.8C2.5 16.6 4 18 6.8 18Z" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linejoin="round"/>',
-    # Places & Folders
+
+    # ---------- Power, Digital Wellbeing, Parental Controls & Settings Panels ----------
+    "preferences-system-power-management": '<rect x="3" y="6.5" width="15.5" height="11" rx="2" fill="none" stroke="#ffffff" stroke-width="1.9"/><rect x="19" y="10" width="2" height="4" rx="0.8" fill="#ffffff"/><path d="M11.6 8.5L8.8 12.4H11.2L10.2 15.6L13.5 11.4H11L11.6 8.5Z" fill="#ffffff"/>',
+    "unity-wellbeing": '<path d="M6.5 3.5H17.5M6.5 20.5H17.5M8 3.5V7.5L12 11.5L16 7.5V3.5M8 20.5V16.5L12 12.5L16 16.5V20.5" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M9.6 18.5H14.4L12 15.5Z" fill="#ffffff"/>',
+    "unity-parental-controls": '<path d="M12 3L19.5 6.2V11.8C19.5 16.3 16.3 19.8 12 21.2C7.7 19.8 4.5 16.3 4.5 11.8V6.2L12 3Z" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linejoin="round"/><circle cx="12" cy="10.2" r="2" fill="#ffffff"/><path d="M8.8 16C9.2 14.1 10.4 13.2 12 13.2C13.6 13.2 14.8 14.1 15.2 16" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round"/>',
+    "preferences-system-network": '<path d="M3.5 9.5C8.2 5.2 15.8 5.2 20.5 9.5M6.5 12.8C9.5 10 14.5 10 17.5 12.8M9.5 16C10.9 14.7 13.1 14.7 14.5 16" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="18.8" r="1.4" fill="#ffffff"/>',
+    "bluetooth": '<path d="M7.5 7.5L16.5 16.2L12 20.2V3.8L16.5 7.8L7.5 16.5" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>',
+    "preferences-desktop-display-randr": '<rect x="3" y="4" width="18" height="12.5" rx="1.8" fill="none" stroke="#ffffff" stroke-width="1.9"/><line x1="8" y1="20" x2="16" y2="20" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/><line x1="12" y1="16.5" x2="12" y2="20" stroke="#ffffff" stroke-width="1.9"/>',
+    "preferences-desktop-keyboard": '<rect x="2.5" y="6" width="19" height="12" rx="2" fill="none" stroke="#ffffff" stroke-width="1.9"/><rect x="5.5" y="9" width="2" height="2" rx="0.4" fill="#ffffff"/><rect x="9" y="9" width="2" height="2" rx="0.4" fill="#ffffff"/><rect x="12.5" y="9" width="2" height="2" rx="0.4" fill="#ffffff"/><rect x="16" y="9" width="2.5" height="2" rx="0.4" fill="#ffffff"/><rect x="7" y="13.5" width="10" height="2" rx="0.6" fill="#ffffff"/>',
+    "preferences-desktop-accessibility": '<circle cx="12" cy="5.5" r="2" fill="#ffffff"/><path d="M5 9.5H19M12 9.5V14.5M12 14.5L9 20.5M12 14.5L15 20.5" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>',
+    "preferences-desktop-locale": '<circle cx="12" cy="12" r="9" fill="none" stroke="#ffffff" stroke-width="1.8"/><ellipse cx="12" cy="12" rx="4.2" ry="9" fill="none" stroke="#ffffff" stroke-width="1.6"/><line x1="3.5" y1="9" x2="20.5" y2="9" stroke="#ffffff" stroke-width="1.5"/><line x1="3.5" y1="15" x2="20.5" y2="15" stroke="#ffffff" stroke-width="1.5"/>',
+    "preferences-system-users": '<circle cx="9.5" cy="8.2" r="3" fill="#ffffff"/><path d="M4 18.5C4.5 14.8 6.8 13 9.5 13C12.2 13 14.5 14.8 15 18.5" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/><circle cx="16.5" cy="9.5" r="2.2" fill="#ffffff" fill-opacity="0.8"/><path d="M15.8 13.5C18 13.8 19.6 15.4 20 18.2" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round"/>',
+    "preferences-system-sharing": '<circle cx="17.5" cy="6" r="2.3" fill="#ffffff"/><circle cx="6.5" cy="12" r="2.3" fill="#ffffff"/><circle cx="17.5" cy="18" r="2.3" fill="#ffffff"/><line x1="8.6" y1="10.9" x2="15.4" y2="7.1" stroke="#ffffff" stroke-width="1.8"/><line x1="8.6" y1="13.1" x2="15.4" y2="16.9" stroke="#ffffff" stroke-width="1.8"/>',
+    "unity-sound-panel": '<polygon points="4,9.5 8.5,9.5 13,5.5 13,18.5 8.5,14.5 4,14.5" fill="#ffffff"/><path d="M16 8.8C17.6 10.4 17.6 13.6 16 15.2M18.6 6.5C21.4 9.5 21.4 14.5 18.6 17.5" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round"/>',
+    "unity-color-panel": '<circle cx="12" cy="8.5" r="4.2" fill="none" stroke="#ffffff" stroke-width="1.8"/><circle cx="8.5" cy="14.5" r="4.2" fill="none" stroke="#ffffff" stroke-width="1.8"/><circle cx="15.5" cy="14.5" r="4.2" fill="none" stroke="#ffffff" stroke-width="1.8"/>',
+    "printer": '<path d="M7 8V4H17V8M6 17H4.5C3.7 17 3 16.3 3 15.5V10.5C3 9.7 3.7 9 4.5 9H19.5C20.3 9 21 9.7 21 10.5V15.5C21 16.3 20.3 17 19.5 17H18" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linejoin="round"/><rect x="7" y="13.5" width="10" height="6.5" fill="none" stroke="#ffffff" stroke-width="1.8"/>',
+    "system-lock-screen": '<rect x="5" y="10.5" width="14" height="10" rx="2" fill="none" stroke="#ffffff" stroke-width="1.9"/><path d="M8 10.5V7.5C8 5.3 9.8 3.5 12 3.5C14.2 3.5 16 5.3 16 7.5V10.5" fill="none" stroke="#ffffff" stroke-width="1.9"/><circle cx="12" cy="15.5" r="1.4" fill="#ffffff"/>',
+    "system-software-update": '<path d="M12 4V14.5M12 14.5L8 10.5M12 14.5L16 10.5" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><rect x="4" y="17.5" width="16" height="2.4" rx="1.2" fill="#ffffff"/>',
+    "org.gnome.Software": '<path d="M5 7.5H19L18 20H6L5 7.5Z" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linejoin="round"/><path d="M9 7.5V6C9 4.3 10.3 3 12 3C13.7 3 15 4.3 15 6V7.5" fill="none" stroke="#ffffff" stroke-width="1.9"/><circle cx="12" cy="13.8" r="2.1" fill="#ffffff"/>',
+
+    # ---------- Browsers & Communications ----------
+    "web-browser": '<circle cx="12" cy="12" r="9" fill="none" stroke="#ffffff" stroke-width="1.9"/><polygon points="15.8,8.2 13.6,13.6 8.2,15.8 10.4,10.4" fill="#ffffff"/>',
+    "firefox": '<circle cx="12" cy="12" r="9" fill="none" stroke="#ffffff" stroke-width="1.9"/><path d="M17.5 8.5C15.5 6.5 11.8 6.5 9.6 8.7C7.4 10.9 7.8 14.8 10.8 16.5C13.5 18 16.8 16.8 18.2 14.2" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/><circle cx="12.2" cy="12.2" r="2.2" fill="#ffffff"/>',
+    "chromium": '<circle cx="12" cy="12" r="9" fill="none" stroke="#ffffff" stroke-width="1.9"/><circle cx="12" cy="12" r="3.4" fill="#ffffff"/><line x1="12" y1="8.6" x2="20" y2="8.6" stroke="#ffffff" stroke-width="1.8"/><line x1="9" y1="13.7" x2="5" y2="6.8" stroke="#ffffff" stroke-width="1.8"/><line x1="15" y1="13.7" x2="11" y2="20.6" stroke="#ffffff" stroke-width="1.8"/>',
+    "thunderbird": '<rect x="3" y="5.5" width="18" height="13" rx="2" fill="none" stroke="#ffffff" stroke-width="1.9"/><path d="M3.8 6.8L12 13L20.2 6.8" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linejoin="round"/>',
+    "discord": '<path d="M5.5 7.2C7.4 6.2 9.5 5.8 12 5.8C14.5 5.8 16.6 6.2 18.5 7.2L20 16.5C18.2 17.8 16.2 18.4 14.2 18.6L13.2 17H10.8L9.8 18.6C7.8 18.4 5.8 17.8 4 16.5L5.5 7.2Z" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linejoin="round"/><circle cx="9.2" cy="12.2" r="1.4" fill="#ffffff"/><circle cx="14.8" cy="12.2" r="1.4" fill="#ffffff"/>',
+    "telegram": '<path d="M20.5 4.5L3.5 11.2L9.5 13.4L17.5 7.8L11.8 14.8L16.5 19.2L20.5 4.5Z" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linejoin="round"/>',
+    "slack": '<path d="M9.5 5.5V18.5M14.5 5.5V18.5M5.5 9.5H18.5M5.5 14.5H18.5" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/>',
+    "transmission-gtk": '<path d="M12 4V16M12 16L8 12M12 16L16 12M12 4L9 7M12 4L15 7" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/><rect x="5" y="18.2" width="14" height="2" rx="1" fill="#ffffff"/>',
+
+    # ---------- Office & Documents (LibreOffice + Viewers) ----------
+    "libreoffice-writer": '<path d="M5 3.5H14.5L19 8V20.5H5V3.5Z" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linejoin="round"/><line x1="8" y1="10.5" x2="16" y2="10.5" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round"/><line x1="8" y1="14" x2="16" y2="14" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round"/><line x1="8" y1="17.5" x2="13.5" y2="17.5" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round"/>',
+    "libreoffice-calc": '<rect x="4" y="4" width="16" height="16" rx="2" fill="none" stroke="#ffffff" stroke-width="1.9"/><line x1="4" y1="9.3" x2="20" y2="9.3" stroke="#ffffff" stroke-width="1.6"/><line x1="4" y1="14.7" x2="20" y2="14.7" stroke="#ffffff" stroke-width="1.6"/><line x1="10" y1="4" x2="10" y2="20" stroke="#ffffff" stroke-width="1.6"/>',
+    "libreoffice-impress": '<rect x="3.5" y="4.5" width="17" height="12" rx="1.8" fill="none" stroke="#ffffff" stroke-width="1.9"/><rect x="7" y="10.5" width="2.4" height="3.5" fill="#ffffff"/><rect x="10.8" y="8" width="2.4" height="6" fill="#ffffff"/><rect x="14.6" y="9.2" width="2.4" height="4.8" fill="#ffffff"/><line x1="12" y1="16.5" x2="12" y2="20" stroke="#ffffff" stroke-width="1.9"/><line x1="8.5" y1="20" x2="15.5" y2="20" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round"/>',
+    "libreoffice-draw": '<circle cx="9.2" cy="9.5" r="4" fill="none" stroke="#ffffff" stroke-width="1.9"/><polygon points="14.5,9.5 19.5,18.5 9.5,18.5" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linejoin="round"/>',
+    "libreoffice-math": '<path d="M5 13L8 17.5L11.5 7H19" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><line x1="13.5" y1="11.5" x2="18.5" y2="16.5" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round"/><line x1="18.5" y1="11.5" x2="13.5" y2="16.5" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round"/>',
+    "libreoffice-startcenter": '<path d="M5 3.5H14.5L19 8V20.5H5V3.5Z" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linejoin="round"/><path d="M14.5 3.5V8H19" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linejoin="round"/>',
+    "atril": '<path d="M4.5 5.5C4.5 4.7 5.2 4 6 4H11.5C12.3 4 12.8 4.4 12 5V19C11.2 18.4 10 18 8.5 18H4.5V5.5Z" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linejoin="round"/><path d="M19.5 5.5C19.5 4.7 18.8 4 18 4H12.5C11.7 4 11.2 4.4 12 5V19C12.8 18.4 14 18 15.5 18H19.5V5.5Z" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linejoin="round"/>',
+    "org.gnome.Yelp": '<circle cx="12" cy="12" r="9" fill="none" stroke="#ffffff" stroke-width="1.9"/><path d="M9.6 9.2C9.8 7.8 10.8 7 12.1 7C13.6 7 14.6 7.9 14.6 9.2C14.6 10.5 13.4 11.1 12.4 11.8C12 12.1 12 12.6 12 13.4" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round"/><circle cx="12" cy="16.5" r="1.2" fill="#ffffff"/>',
+    "accessories-character-map": '<rect x="4" y="4" width="16" height="16" rx="2.2" fill="none" stroke="#ffffff" stroke-width="1.9"/><path d="M8.5 16.5L12 7.5L15.5 16.5M9.7 13.8H14.3" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>',
+
+    # ---------- Development & Editors ----------
+    "code": '<path d="M8.5 7.5L3.8 12L8.5 16.5M15.5 7.5L20.2 12L15.5 16.5M13.2 5.5L10.8 18.5" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>',
+    "antigravity": '<path d="M12 3.5L19.5 19.5H15.6L14.1 16H9.9L8.4 19.5H4.5L12 3.5Z" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linejoin="round"/><circle cx="12" cy="11.5" r="1.6" fill="#ffffff"/>',
+    "gvim": '<polygon points="4.5,5 9.5,5 9.5,14.2 15.8,5 19.8,5 10.2,19.5 6.8,19.5 6.8,8.2 4.5,8.2" fill="#ffffff"/>',
+    "qemu": '<rect x="4" y="5" width="16" height="14" rx="2.2" fill="none" stroke="#ffffff" stroke-width="1.9"/><rect x="7.5" y="8.5" width="9" height="7" rx="1" fill="none" stroke="#ffffff" stroke-width="1.7"/><circle cx="12" cy="12" r="1.3" fill="#ffffff"/>',
+
+    # ---------- Media, Graphics & Creative ----------
+    "vlc": '<path d="M10.2 4.5H13.8L17.8 18.5H6.2L10.2 4.5Z" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linejoin="round"/><line x1="8.6" y1="10.5" x2="15.4" y2="10.5" stroke="#ffffff" stroke-width="1.8"/><line x1="7.4" y1="14.5" x2="16.6" y2="14.5" stroke="#ffffff" stroke-width="1.8"/><line x1="4" y1="19.5" x2="20" y2="19.5" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/>',
+    "spotify": '<circle cx="12" cy="12" r="9.2" fill="none" stroke="#ffffff" stroke-width="1.9"/><path d="M7.5 9.6C10.5 8.6 14 8.9 16.8 10.4M8.2 12.6C10.7 11.9 13.6 12.1 15.9 13.3M9 15.5C11 15 13.2 15.2 15 16.1" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round"/>',
+    "org.gnome.Rhythmbox3": '<rect x="5" y="3.5" width="14" height="17" rx="2.2" fill="none" stroke="#ffffff" stroke-width="1.9"/><circle cx="12" cy="13.5" r="4" fill="none" stroke="#ffffff" stroke-width="1.8"/><circle cx="12" cy="13.5" r="1.3" fill="#ffffff"/><circle cx="12" cy="7" r="1.1" fill="#ffffff"/>',
+    "gimp": '<path d="M4.5 18.5C6.5 18.5 8 17.3 8.5 15.5L16.8 6.8C17.6 6 18.9 6 19.6 6.8C20.3 7.5 20.3 8.8 19.5 9.5L11 17.8C9.2 19.4 6.5 19.8 4.5 18.5Z" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linejoin="round"/>',
+    "inkscape": '<polygon points="12,3.5 20,12 16,15 17.5,18.5 12,20.5 6.5,18.5 8,15 4,12" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linejoin="round"/><polygon points="12,6.2 15.2,9.8 12,11 8.8,9.8" fill="#ffffff"/>',
+    "obs": '<circle cx="12" cy="12" r="9" fill="none" stroke="#ffffff" stroke-width="1.9"/><circle cx="12" cy="8.2" r="2.6" fill="none" stroke="#ffffff" stroke-width="1.7"/><circle cx="8.8" cy="14.2" r="2.6" fill="none" stroke="#ffffff" stroke-width="1.7"/><circle cx="15.2" cy="14.2" r="2.6" fill="none" stroke="#ffffff" stroke-width="1.7"/>',
+    "blender": '<circle cx="13" cy="13" r="5.5" fill="none" stroke="#ffffff" stroke-width="1.9"/><circle cx="13" cy="13" r="2.2" fill="#ffffff"/><line x1="10.2" y1="8.4" x2="6.2" y2="5.2" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/><line x1="7.8" y1="12" x2="3.8" y2="12" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/><line x1="9" y1="16.5" x2="5.5" y2="19.2" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/>',
+    "org.gnome.Screenshot": '<rect x="3.5" y="6" width="17" height="13" rx="2.2" fill="none" stroke="#ffffff" stroke-width="1.9"/><path d="M8.5 6L10 4H14L15.5 6" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linejoin="round"/><circle cx="12" cy="12.5" r="3.4" fill="none" stroke="#ffffff" stroke-width="1.9"/>',
+    "org.gnome.SimpleScan": '<rect x="4" y="4" width="16" height="16" rx="2" fill="none" stroke="#ffffff" stroke-width="1.9"/><line x1="4" y1="12" x2="20" y2="12" stroke="#ffffff" stroke-width="2.2"/>',
+
+    # ---------- System Utilities & Games ----------
+    "org.gnome.SystemMonitor": '<rect x="3" y="4.5" width="18" height="15" rx="2" fill="none" stroke="#ffffff" stroke-width="1.9"/><path d="M5.5 13H8.5L10.5 8.5L13.5 16L15.5 11.5L18.5 13" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>',
+    "org.gnome.DiskUtility": '<circle cx="12" cy="12" r="8.8" fill="none" stroke="#ffffff" stroke-width="1.9"/><circle cx="12" cy="12" r="2.4" fill="#ffffff"/><line x1="12" y1="12" x2="17.8" y2="17.5" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round"/>',
+    "gparted": '<circle cx="12" cy="12" r="8.8" fill="none" stroke="#ffffff" stroke-width="1.9"/><path d="M12 12V3.2A8.8 8.8 0 0 1 20.5 14Z" fill="#ffffff" fill-opacity="0.85"/><circle cx="12" cy="12" r="2.2" fill="#000000"/>',
+    "steam": '<circle cx="12" cy="12" r="9" fill="none" stroke="#ffffff" stroke-width="1.9"/><circle cx="14.8" cy="9.5" r="2.2" fill="#ffffff"/><circle cx="8.5" cy="14.5" r="1.8" fill="#ffffff"/><line x1="13.2" y1="10.8" x2="9.8" y2="13.5" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round"/>',
+    "application-x-executable": '<rect x="4" y="4" width="16" height="16" rx="2.5" fill="none" stroke="#ffffff" stroke-width="1.9"/><circle cx="12" cy="12" r="3" fill="none" stroke="#ffffff" stroke-width="1.9"/><path d="M12 7V9M12 15V17M7 12H9M15 12H17" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round"/>',
+
+    # ---------- Places & Folders ----------
     "folder": '<path d="M3 6C3 4.9 3.9 4 5 4H9.4L11.2 6H19C20.1 6 21 6.9 21 8V18C21 19.1 20.1 20 19 20H5C3.9 20 3 19.1 3 18V6Z" fill="#ffffff"/>',
     "user-home": '<path d="M3.5 11.5L12 4L20.5 11.5V19.5H14.5V14H9.5V19.5H3.5V11.5Z" fill="#ffffff"/>',
     "user-desktop": '<rect x="3" y="4.5" width="18" height="12.5" rx="1.8" fill="none" stroke="#ffffff" stroke-width="1.9"/><line x1="8" y1="20" x2="16" y2="20" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/><line x1="12" y1="17" x2="12" y2="20" stroke="#ffffff" stroke-width="1.9"/>',
@@ -38,13 +105,18 @@ ICONS = {
     "user-trash": '<path d="M5 7H19M9 4H15M7 7L8 20H16L17 7" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>',
     "user-trash-full": '<path d="M5 7H19M9 4H15" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round"/><path d="M7 7L8 20H16L17 7Z" fill="#ffffff"/>',
     "drive-harddisk": '<rect x="4" y="5" width="16" height="14" rx="2.2" fill="none" stroke="#ffffff" stroke-width="1.9"/><line x1="4" y1="14.5" x2="20" y2="14.5" stroke="#ffffff" stroke-width="1.6"/><circle cx="16.5" cy="17" r="1" fill="#ffffff"/>',
-    # Mimetypes
+    "drive-removable-media": '<rect x="7" y="9" width="10" height="11" rx="2" fill="none" stroke="#ffffff" stroke-width="1.9"/><rect x="9" y="4" width="6" height="5" fill="none" stroke="#ffffff" stroke-width="1.8"/>',
+
+    # ---------- Mimetypes ----------
     "text-x-generic": '<path d="M6 3.5H14.5L18.5 7.5V20.5H6V3.5Z" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linejoin="round"/><line x1="8.8" y1="11" x2="15.2" y2="11" stroke="#ffffff" stroke-width="1.5" stroke-linecap="round"/><line x1="8.8" y1="14.5" x2="15.2" y2="14.5" stroke="#ffffff" stroke-width="1.5" stroke-linecap="round"/>',
     "audio-x-generic": '<path d="M9.5 17V6.8L18.5 5V15.2" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linejoin="round"/><circle cx="7.4" cy="17" r="2" fill="#ffffff"/><circle cx="16.4" cy="15.2" r="2" fill="#ffffff"/>',
     "video-x-generic": '<rect x="3.5" y="5" width="17" height="14" rx="2" fill="none" stroke="#ffffff" stroke-width="1.8"/><polygon points="10.2,9 15.6,12 10.2,15" fill="#ffffff"/>',
     "image-x-generic": '<rect x="3.5" y="4.5" width="17" height="15" rx="2" fill="none" stroke="#ffffff" stroke-width="1.8"/><circle cx="8.5" cy="9" r="1.4" fill="#ffffff"/><path d="M5 17.5L9.8 12.6L13.2 15.8L16.2 13L19.2 17.5" fill="none" stroke="#ffffff" stroke-width="1.7"/>',
     "package-x-generic": '<path d="M12 3.2L20 7.4V16.6L12 20.8L4 16.6V7.4L12 3.2Z" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linejoin="round"/><path d="M4 7.4L12 11.6L20 7.4M12 11.6V20.8" fill="none" stroke="#ffffff" stroke-width="1.7"/>',
-    # Tweak & Settings Categories (pure flat white silhouettes)
+    "application-pdf": '<path d="M5.5 3.5H14.5L18.5 7.5V20.5H5.5V3.5Z" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linejoin="round"/><rect x="8" y="12" width="8" height="4.2" rx="0.8" fill="#ffffff"/>',
+    "text-x-script": '<path d="M5.5 3.5H14.5L18.5 7.5V20.5H5.5V3.5Z" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linejoin="round"/><path d="M8.5 12L11 14L8.5 16M12.5 16H15.5" fill="none" stroke="#ffffff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>',
+
+    # ---------- Tweak & Settings Categories ----------
     "unity-tweak-launcher": '<rect x="3.5" y="4" width="17" height="16" rx="2" fill="none" stroke="#ffffff" stroke-width="1.9"/><rect x="5.5" y="6" width="3.2" height="12" rx="0.8" fill="#ffffff"/>',
     "unity-tweak-panel": '<rect x="3.5" y="4" width="17" height="16" rx="2" fill="none" stroke="#ffffff" stroke-width="1.9"/><rect x="5.5" y="6" width="13" height="2.8" rx="0.8" fill="#ffffff"/>',
     "unity-tweak-workspaces": '<rect x="4" y="4.5" width="7" height="6.5" rx="1.2" fill="#ffffff"/><rect x="13" y="4.5" width="7" height="6.5" rx="1.2" fill="none" stroke="#ffffff" stroke-width="1.7"/><rect x="4" y="13" width="7" height="6.5" rx="1.2" fill="none" stroke="#ffffff" stroke-width="1.7"/><rect x="13" y="13" width="7" height="6.5" rx="1.2" fill="none" stroke="#ffffff" stroke-width="1.7"/>',
@@ -60,14 +132,91 @@ ICONS = {
 }
 
 ALIASES = {
+    # Core apps & desktop aliases
     "folder-home": "user-home",
     "unity-files": "system-file-manager",
+    "lomiri-filemanager-app": "system-file-manager",
     "unity-notes": "accessories-text-editor",
     "unity-terminal": "utilities-terminal",
     "gnome-terminal": "utilities-terminal",
+    "org.gnome.Terminal": "utilities-terminal",
+    "org.gnome.Terminal.Preferences": "utilities-terminal",
+    "lomiri-terminal-app": "utilities-terminal",
+    "mini.xterm": "utilities-terminal",
     "unity-tweak-tool": "preferences-desktop",
     "unity-control-center": "preferences-system",
+    "applications-system": "preferences-system",
     "unity-calculator": "accessories-calculator",
+    "lomiri-calculator-app": "accessories-calculator",
+    "engrampa": "unity-archiver",
+    "org.gnome.FileRoller": "unity-archiver",
+    # Settings & panels
+    "unity-power-panel": "preferences-system-power-management",
+    "org.gnome.PowerStats": "preferences-system-power-management",
+    "unity-display-panel": "preferences-desktop-display-randr",
+    "unity-datetime-panel": "unity-clock",
+    "time-admin": "unity-clock",
+    "activity-log-manager": "unity-wellbeing",
+    "preferences-digital-wellbeing": "unity-wellbeing",
+    "security-medium": "unity-parental-controls",
+    "preferences-system-parental-controls": "unity-parental-controls",
+    "dialog-password": "system-lock-screen",
+    "preferences-desktop-screensaver": "system-lock-screen",
+    "preferences-desktop-user-password": "system-lock-screen",
+    "org.gnome.seahorse.Application": "system-lock-screen",
+    "kwalletmanager": "system-lock-screen",
+    "system-users": "preferences-system-users",
+    "config-users": "preferences-system-users",
+    "preferences-desktop-keyboard-shortcuts": "preferences-desktop-keyboard",
+    "input-keyboard": "preferences-desktop-keyboard",
+    "onboard": "preferences-desktop-keyboard",
+    "ibus": "preferences-desktop-locale",
+    "ibus-setup": "preferences-desktop-locale",
+    "fcitx": "preferences-desktop-locale",
+    "orca": "preferences-desktop-accessibility",
+    "input-mouse": "unity-tweak-scrolling",
+    "input-tablet": "gimp",
+    "preferences-desktop-theme-global": "unity-tweak-theme",
+    "kvantum": "unity-tweak-theme",
+    "org.xfce.workspaces": "unity-tweak-workspaces",
+    "org.xfce.xfwm4": "unity-tweak-panel",
+    "org.xfce.xfwm4-tweaks": "unity-tweak-animations",
+    "software-properties": "system-software-update",
+    "livepatch": "system-software-update",
+    "apport": "org.gnome.Yelp",
+    "jockey": "application-x-executable",
+    "system-run": "utilities-terminal",
+    # Browsers & Comms
+    "chromium-browser": "chromium",
+    "google-chrome": "chromium",
+    "brave-browser": "web-browser",
+    "epiphany": "web-browser",
+    "org.gnome.Evolution-alarm-notify": "thunderbird",
+    "network-workgroup": "folder-remote",
+    "map-globe": "preferences-desktop-locale",
+    # Media, Photos, Viewers
+    "eom": "folder-pictures",
+    "org.gnome.Shotwell": "folder-pictures",
+    "rhythmbox": "org.gnome.Rhythmbox3",
+    "audacity": "audio-x-generic",
+    "kdenlive": "folder-videos",
+    "evince": "atril",
+    "org.gnome.Evince": "atril",
+    "bookmarks-organize": "atril",
+    # Dev & System
+    "visual-studio-code": "code",
+    "sublime-text": "code",
+    "vim": "gvim",
+    "nvim": "gvim",
+    "antigravity-app": "antigravity",
+    "org.gnome.Resources": "org.gnome.SystemMonitor",
+    "synaptic": "org.gnome.Software",
+    # Mimetype aliases
+    "application-x-archive": "package-x-generic",
+    "x-office-document": "libreoffice-writer",
+    "x-office-spreadsheet": "libreoffice-calc",
+    "x-office-presentation": "libreoffice-impress",
+    "text-html": "web-browser",
 }
 
 INDEX_THEME = """[Icon Theme]
@@ -109,8 +258,14 @@ PLACES_KEYS = {
     "folder", "folder-home", "user-home", "user-desktop", "folder-documents",
     "folder-download", "folder-music", "folder-pictures", "folder-videos",
     "folder-remote", "user-trash", "user-trash-full", "drive-harddisk",
+    "drive-removable-media", "network-workgroup",
 }
-MIME_KEYS = {"text-x-generic", "audio-x-generic", "video-x-generic", "image-x-generic", "package-x-generic"}
+MIME_KEYS = {
+    "text-x-generic", "audio-x-generic", "video-x-generic", "image-x-generic",
+    "package-x-generic", "application-pdf", "text-x-script",
+    "application-x-archive", "x-office-document", "x-office-spreadsheet",
+    "x-office-presentation", "text-html",
+}
 
 
 def generate(out_root):
@@ -133,12 +288,12 @@ def generate(out_root):
         svg = SVG_HEADER + body + SVG_FOOTER
         with open(os.path.join(out_root, sub, f"{name}.svg"), "w", encoding="utf-8") as f:
             f.write(svg)
-        # Also provide -symbolic variant so GTK symbolic lookups match seamlessly
         with open(os.path.join(out_root, sub, f"{name}-symbolic.svg"), "w", encoding="utf-8") as f:
             f.write(svg)
+    return len(all_icons)
 
 
 if __name__ == "__main__":
     dest = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(__file__), "..", "themes", "icons", "Unity-Mono-Flat")
-    generate(dest)
-    print(f"Generated Unity-Mono-Flat icon theme in {dest}")
+    n = generate(dest)
+    print(f"Generated Unity-Mono-Flat icon theme ({n} icons + symbolic variants) in {dest}")

@@ -5,6 +5,7 @@ HUD, and Shutdown dialog, with full Unity Global Menu & HUD integration.
 """
 
 from .chameleon import ChameleonEngine, CHAMELEON_PRESETS
+from .os_logo import read_os_release, resolve_os_branding
 from .theme import install_mua_css, paint_mua_glass
 from .widgets import (
     MuaActionCircle,

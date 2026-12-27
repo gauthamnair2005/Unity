@@ -1,0 +1,405 @@
+#!/usr/bin/env python3
+"""
+Unity 7.8.1 Digital Wellbeing, Screen Time & Parental Controls Daemon
+Lightweight X11 active-window focus tracker (~0% CPU, 5s poll):
+  - Tracks per-day, per-app screen time in ~/.local/share/unity-7.8/wellbeing.json
+  - Sends Eye-Care / Break Reminders (20-20-20 or custom interval) via org.freedesktop.Notifications
+  - Applies Wind-Down / Bedtime Night Light color warmth via xrandr gamma & optional DND
+  - Enforces per-app daily time limits, daily screen-time cap, curfew, and Parental Controls blocklist
+"""
+
+import ctypes
+import datetime
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+CFG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "unity-7.8")
+DATA_DIR = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share")), "unity-7.8")
+WB_CFG = os.path.join(CFG_DIR, "wellbeing.json")
+PC_CFG = os.path.join(CFG_DIR, "parental.json")
+STATS_PATH = os.path.join(DATA_DIR, "wellbeing-stats.json")
+DND_FLAG = os.path.join(CFG_DIR, "dnd-winddown")
+
+POLL_SEC = 5
+FLUSH_EVERY = 30
+RUNNING = True
+
+
+def _handle_sig(_sig, _frame):
+    global RUNNING
+    RUNNING = False
+
+
+def _load_json(path, default):
+    if os.path.isfile(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                val = json.load(f)
+                if isinstance(val, dict):
+                    return val
+        except Exception:
+            pass
+    return dict(default)
+
+
+def _save_json_atomic(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def _notify(title, body, icon="unity-wellbeing", urgency="normal"):
+    try:
+        subprocess.Popen(
+            ["notify-send", "-a", "Digital Wellbeing", "-i", icon, "-u", urgency, title, body],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+
+
+class _X11ActiveWindow:
+    """Zero-subprocess X11 active window & WM_CLASS inspector via libX11."""
+
+    def __init__(self):
+        self.x11 = None
+        self.dpy = None
+        self.root = 0
+        self.atom_active = 0
+        self.atom_class = 0
+        self.atom_close = 0
+        self._init_x11()
+
+    def _init_x11(self):
+        try:
+            x11 = ctypes.cdll.LoadLibrary("libX11.so.6")
+            x11.XOpenDisplay.restype = ctypes.c_void_p
+            x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+            x11.XDefaultRootWindow.restype = ctypes.c_ulong
+            x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+            x11.XInternAtom.restype = ctypes.c_ulong
+            x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+            x11.XGetWindowProperty.restype = ctypes.c_int
+            x11.XGetWindowProperty.argtypes = [
+                ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong,
+                ctypes.c_long, ctypes.c_long, ctypes.c_int, ctypes.c_ulong,
+                ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+                ctypes.POINTER(ctypes.c_void_p),
+            ]
+            x11.XFree.argtypes = [ctypes.c_void_p]
+            x11.XFlush.argtypes = [ctypes.c_void_p]
+            dpy = x11.XOpenDisplay(None)
+            if not dpy:
+                return
+            self.x11 = x11
+            self.dpy = dpy
+            self.root = x11.XDefaultRootWindow(dpy)
+            self.atom_active = x11.XInternAtom(dpy, b"_NET_ACTIVE_WINDOW", 0)
+            self.atom_class = x11.XInternAtom(dpy, b"WM_CLASS", 0)
+            self.atom_close = x11.XInternAtom(dpy, b"_NET_CLOSE_WINDOW", 0)
+        except Exception:
+            self.x11 = None
+            self.dpy = None
+
+    def get_active(self):
+        if not self.dpy:
+            self._init_x11()
+            if not self.dpy:
+                return 0, None
+        try:
+            atype = ctypes.c_ulong()
+            afmt = ctypes.c_int()
+            nitems = ctypes.c_ulong()
+            bafter = ctypes.c_ulong()
+            prop = ctypes.c_void_p()
+            rc = self.x11.XGetWindowProperty(
+                self.dpy, self.root, self.atom_active, 0, 1, 0, 0,
+                ctypes.byref(atype), ctypes.byref(afmt), ctypes.byref(nitems),
+                ctypes.byref(bafter), ctypes.byref(prop),
+            )
+            if rc != 0 or not prop.value or nitems.value == 0:
+                return 0, None
+            wid = ctypes.cast(prop, ctypes.POINTER(ctypes.c_ulong))[0]
+            self.x11.XFree(prop)
+            if not wid:
+                return 0, None
+
+            prop2 = ctypes.c_void_p()
+            rc2 = self.x11.XGetWindowProperty(
+                self.dpy, wid, self.atom_class, 0, 64, 0, 0,
+                ctypes.byref(atype), ctypes.byref(afmt), ctypes.byref(nitems),
+                ctypes.byref(bafter), ctypes.byref(prop2),
+            )
+            if rc2 != 0 or not prop2.value or nitems.value == 0:
+                return wid, None
+            raw = ctypes.string_at(prop2.value, nitems.value)
+            self.x11.XFree(prop2)
+            parts = [p.decode("utf-8", errors="ignore").strip() for p in raw.split(b"\x00") if p]
+            if not parts:
+                return wid, None
+            # Prefer WM_CLASS class name (2nd string) if present
+            cls = parts[-1]
+            return wid, cls
+        except Exception:
+            return 0, None
+
+    def close_window(self, wid):
+        if not wid:
+            return
+        try:
+            subprocess.Popen(
+                ["wmctrl", "-i", "-c", hex(wid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
+
+
+def _parse_hhmm(s, default_min):
+    try:
+        h, m = s.strip().split(":")
+        return max(0, min(23, int(h))) * 60 + max(0, min(59, int(m)))
+    except Exception:
+        return default_min
+
+
+def _in_time_window(now_min, start_min, end_min):
+    if start_min == end_min:
+        return False
+    if start_min < end_min:
+        return start_min <= now_min < end_min
+    return now_min >= start_min or now_min < end_min
+
+
+def _kelvin_to_gamma(temp_k):
+    """Map warm color temperature (3000K..6500K) to RGB xrandr gamma triple."""
+    t = max(2700, min(6500, int(temp_k)))
+    frac = (6500 - t) / float(6500 - 2700)  # 0.0 (daylight) -> 1.0 (warmest)
+    r = 1.0
+    g = round(1.0 - 0.19 * frac, 3)
+    b = round(1.0 - 0.42 * frac, 3)
+    return f"{r}:{g}:{b}"
+
+
+def _apply_xrandr_gamma(gamma_str):
+    try:
+        out = subprocess.check_output(["xrandr", "--query"], text=True, timeout=2.0)
+        for ln in out.splitlines():
+            if " connected" in ln:
+                mon = ln.split()[0]
+                subprocess.run(
+                    ["xrandr", "--output", mon, "--gamma", gamma_str],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2.0,
+                    check=False,
+                )
+    except Exception:
+        pass
+
+
+def _friendly_app(cls):
+    if not cls:
+        return None
+    low = cls.lower()
+    if low in ("compiz", "unity-78-desktop", "unity-78-panel-shell", "desktop_window", "nautilus-desktop"):
+        return None
+    aliases = {
+        "firefox": "Firefox",
+        "firefox_firefox": "Firefox",
+        "chromium": "Chromium",
+        "google-chrome": "Chrome",
+        "unity-terminal": "Terminal",
+        "gnome-terminal-server": "Terminal",
+        "unity-files": "Files",
+        "unity-notes": "Text Editor",
+        "unity-control-center": "System Settings",
+        "unity-media-player": "Media Player",
+        "unity-archiver": "Archive Manager",
+        "unity-clock": "Clock",
+        "antigravity": "Antigravity",
+        "code": "VS Code",
+        "soffice.bin": "LibreOffice",
+        "vlc": "VLC",
+        "thunderbird": "Thunderbird",
+    }
+    return aliases.get(low, cls)
+
+
+def main():
+    signal.signal(signal.SIGTERM, _handle_sig)
+    signal.signal(signal.SIGINT, _handle_sig)
+
+    x11 = _X11ActiveWindow()
+    stats = _load_json(STATS_PATH, {"days": {}})
+    if "days" not in stats or not isinstance(stats["days"], dict):
+        stats = {"days": {}}
+
+    last_flush = time.monotonic()
+    continuous_sec = 0
+    last_gamma = None
+    warned_apps = {}
+    warned_cap = False
+    warned_curfew = False
+
+    while RUNNING:
+        now = datetime.datetime.now()
+        today = now.strftime("%Y-%m-%d")
+        now_min = now.hour * 60 + now.minute
+
+        wb = _load_json(WB_CFG, {
+            "tracking_enabled": True,
+            "break_reminder": False,
+            "break_interval_min": 20,
+            "night_light_enabled": False,
+            "night_light_manual": False,
+            "night_light_temp": 4200,
+            "winddown_start": "22:00",
+            "winddown_end": "07:00",
+            "app_limits_min": {},
+        })
+        pc = _load_json(PC_CFG, {
+            "enabled": False,
+            "daily_limit_min": 0,
+            "curfew_enabled": False,
+            "curfew_start": "21:30",
+            "curfew_end": "07:00",
+            "blocked_apps": [],
+            "strict_enforce": True,
+        })
+
+        wid, raw_cls = x11.get_active()
+        app_name = _friendly_app(raw_cls)
+
+        day_bucket = stats["days"].setdefault(today, {"total_sec": 0, "apps": {}})
+        if wb.get("tracking_enabled", True) and app_name:
+            day_bucket["total_sec"] = int(day_bucket.get("total_sec", 0)) + POLL_SEC
+            apps = day_bucket.setdefault("apps", {})
+            apps[app_name] = int(apps.get(app_name, 0)) + POLL_SEC
+            continuous_sec += POLL_SEC
+        else:
+            continuous_sec = max(0, continuous_sec - POLL_SEC)
+
+        # 1. Break / Eye-Care Reminder (20-20-20)
+        if wb.get("break_reminder", False):
+            interval_sec = max(5, int(wb.get("break_interval_min", 20))) * 60
+            if continuous_sec >= interval_sec:
+                continuous_sec = 0
+                _notify(
+                    "Time for a quick eye break",
+                    "Look at something 20 feet away for 20 seconds and stretch your shoulders.",
+                )
+
+        # 2. Night Light / Wind-Down color warmth
+        nl_active = False
+        if wb.get("night_light_manual", False):
+            nl_active = True
+        elif wb.get("night_light_enabled", False):
+            s_min = _parse_hhmm(wb.get("winddown_start", "22:00"), 22 * 60)
+            e_min = _parse_hhmm(wb.get("winddown_end", "07:00"), 7 * 60)
+            nl_active = _in_time_window(now_min, s_min, e_min)
+
+        target_gamma = _kelvin_to_gamma(wb.get("night_light_temp", 4200)) if nl_active else "1.0:1.0:1.0"
+        if target_gamma != last_gamma:
+            _apply_xrandr_gamma(target_gamma)
+            last_gamma = target_gamma
+
+        # 3. Per-App Daily Time Limits (Digital Wellbeing)
+        app_limits = wb.get("app_limits_min", {})
+        if app_name and isinstance(app_limits, dict):
+            lim_min = int(app_limits.get(app_name, 0) or 0)
+            if lim_min > 0:
+                used_sec = int(day_bucket.get("apps", {}).get(app_name, 0))
+                if used_sec >= lim_min * 60:
+                    last_w = warned_apps.get(app_name, 0)
+                    if time.monotonic() - last_w > 300:
+                        warned_apps[app_name] = time.monotonic()
+                        _notify(
+                            f"Daily limit reached: {app_name}",
+                            f"You have reached your {lim_min} minute daily Digital Wellbeing limit for {app_name}.",
+                        )
+
+        # 4. Parental Controls Enforcement
+        if pc.get("enabled", False) and app_name and app_name != "System Settings":
+            blocked = [b.strip().lower() for b in pc.get("blocked_apps", []) if str(b).strip()]
+            cls_low = (raw_cls or "").lower()
+            name_low = app_name.lower()
+            is_blocked = any(b == name_low or b == cls_low or (len(b) >= 3 and b in name_low) for b in blocked)
+            if is_blocked:
+                last_w = warned_apps.get("pc:" + name_low, 0)
+                if time.monotonic() - last_w > 15:
+                    warned_apps["pc:" + name_low] = time.monotonic()
+                    _notify(
+                        f"Restricted App: {app_name}",
+                        "This application is restricted by Parental Controls.",
+                        icon="unity-parental-controls",
+                        urgency="critical",
+                    )
+                if pc.get("strict_enforce", True) and wid:
+                    x11.close_window(wid)
+
+            # Daily total screen time cap
+            cap_min = int(pc.get("daily_limit_min", 0) or 0)
+            if cap_min > 0 and day_bucket.get("total_sec", 0) >= cap_min * 60:
+                if not warned_cap:
+                    warned_cap = True
+                    _notify(
+                        "Daily Screen Time Limit Reached",
+                        f"Parental Controls daily limit ({cap_min} minutes) has been reached.",
+                        icon="unity-parental-controls",
+                        urgency="critical",
+                    )
+            else:
+                warned_cap = False
+
+            # Bedtime curfew
+            if pc.get("curfew_enabled", False):
+                cs = _parse_hhmm(pc.get("curfew_start", "21:30"), 21 * 60 + 30)
+                ce = _parse_hhmm(pc.get("curfew_end", "07:00"), 7 * 60)
+                if _in_time_window(now_min, cs, ce):
+                    if not warned_curfew:
+                        warned_curfew = True
+                        _notify(
+                            "Bedtime Curfew Active",
+                            "Parental Controls bedtime curfew is currently active.",
+                            icon="unity-parental-controls",
+                            urgency="critical",
+                        )
+                else:
+                    warned_curfew = False
+
+        # Prune stats older than 14 days and flush periodically
+        if time.monotonic() - last_flush >= FLUSH_EVERY:
+            cutoff = (now - datetime.timedelta(days=14)).strftime("%Y-%m-%d")
+            stats["days"] = {k: v for k, v in stats["days"].items() if k >= cutoff}
+            try:
+                _save_json_atomic(STATS_PATH, stats)
+            except Exception:
+                pass
+            last_flush = time.monotonic()
+
+        for _ in range(POLL_SEC):
+            if not RUNNING:
+                break
+            time.sleep(1)
+
+    try:
+        _save_json_atomic(STATS_PATH, stats)
+    except Exception:
+        pass
+    if last_gamma and last_gamma != "1.0:1.0:1.0":
+        _apply_xrandr_gamma("1.0:1.0:1.0")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

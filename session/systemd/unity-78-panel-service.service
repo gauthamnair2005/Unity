@@ -11,6 +11,9 @@ Environment=LD_LIBRARY_PATH=/opt/unity-7.8/lib
 Environment=XDG_DATA_DIRS=/opt/unity-7.8/share:/usr/share/ubuntu:/usr/local/share:/usr/share:/var/lib/snapd/desktop:/var/lib/flatpak/exports/share
 ExecStartPre=-/usr/bin/pkill -f '/appmenu-registrar$'
 ExecStartPre=-/usr/bin/pkill -f '/unity-panel-service$'
+ExecStartPre=-/usr/bin/pkill -f 'a11y-profile-manager-indicator'
+ExecStartPre=-/usr/bin/pkill -x nm-applet
+ExecStartPre=-/usr/bin/pkill -f '/indicator-network-service$'
 ExecStart=/opt/unity-7.8/lib/unity/unity-panel-service
 Restart=on-failure
 RestartSec=1
