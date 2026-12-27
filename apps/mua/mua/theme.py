@@ -1,11 +1,12 @@
 """
 MUA Glass Theme & Cairo Surface Painter
-Draws the signature Unity 7 Dash & Shutdown Dialog translucent glass:
-  - Live Chameleon RGBA translucent base
-  - Subtle vertical depth gradient
-  - Authentic Unity Dash sheen reflection (dash_sheen.png)
+Replicates the signature Unity 7 Dash & Shutdown Dialog translucent Chameleon glass:
+  - Live Chameleon RGBA translucent base synced with the active desktop wallpaper
+  - Authentic Unity Dash vertical depth & velvet dark overlay
+  - Authentic Unity Dash top-left sheen reflection (dash_sheen.png)
   - Subtle frosted velvet grain (dash_noise.png)
-  - Crisp 1px bright white translucent inner hairline + outer dark rim
+  - Crisp 1px bright white translucent inner hairline + outer dark rim (windowed),
+    or seamless flush edge when maximized against Unity's Chameleon Glass Top Panel
 """
 
 import math
@@ -69,56 +70,69 @@ def paint_mua_glass(cr, width, height, chameleon, radius=0.0, draw_border=True):
     cr.set_source_rgba(0.0, 0.0, 0.0, 0.0)
     cr.paint()
 
-    _rounded_rect(cr, 0.5, 0.5, width - 1.0, height - 1.0, radius)
+    inset = 0.5 if draw_border else 0.0
+    _rounded_rect(cr, inset, inset, width - 2.0 * inset, height - 2.0 * inset, radius)
     cr.clip()
 
-    # 1. Translucent Chameleon vertical glass gradient (slightly luminous top, deeper velvet base)
+    # 1. Translucent Chameleon vertical glass gradient (exact Dash dark velvet glass)
     cr.set_operator(cairo.OPERATOR_OVER)
     grad = cairo.LinearGradient(0, 0, 0, height)
-    grad.add_color_stop_rgba(0.0, min(1.0, r * 1.24 + 0.03), min(1.0, g * 1.24 + 0.03), min(1.0, b * 1.24 + 0.03), min(0.98, alpha + 0.02))
-    grad.add_color_stop_rgba(0.55, r, g, b, alpha)
-    grad.add_color_stop_rgba(1.0, r * 0.78, g * 0.78, b * 0.78, min(0.98, alpha + 0.05))
+    grad.add_color_stop_rgba(
+        0.0,
+        min(1.0, r * 1.18 + 0.025),
+        min(1.0, g * 1.18 + 0.025),
+        min(1.0, b * 1.18 + 0.025),
+        min(0.98, alpha + 0.02),
+    )
+    grad.add_color_stop_rgba(0.48, r, g, b, alpha)
+    grad.add_color_stop_rgba(
+        1.0,
+        r * 0.72,
+        g * 0.72,
+        b * 0.72,
+        min(0.98, alpha + 0.06),
+    )
     cr.set_source(grad)
     cr.paint()
 
-    # 2. Subtle top-left Unity Dash glass sheen
+    # 2. Authentic Unity Dash top-left specular sheen (dash_sheen.png)
     if chameleon.show_sheen:
         if _SHEEN_SURFACE and _SHEEN_SURFACE is not False:
             cr.save()
             sw = _SHEEN_SURFACE.get_width()
             sh = _SHEEN_SURFACE.get_height()
             if sw > 0 and sh > 0:
-                cr.scale(width / float(sw), min(height * 0.65, 320.0) / float(sh))
+                cr.scale(width / float(sw), min(height * 0.65, 340.0) / float(sh))
                 cr.set_source_surface(_SHEEN_SURFACE, 0, 0)
-                cr.paint_with_alpha(0.32)
+                cr.paint_with_alpha(0.36)
             cr.restore()
         else:
-            sheen = cairo.RadialGradient(width * 0.18, 0.0, 10.0, width * 0.18, 0.0, max(width, height) * 0.72)
+            sheen = cairo.RadialGradient(width * 0.16, 0.0, 8.0, width * 0.16, 0.0, max(width, height) * 0.72)
             sheen.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.0)
-            sheen.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.13)
+            sheen.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.14)
             cr.set_source(sheen)
             cr.paint()
 
-    # 3. Authentic Unity Dash velvet noise grain
+    # 3. Authentic Unity Dash velvet noise micro-grain (dash_noise.png)
     if chameleon.show_noise and _NOISE_SURFACE and _NOISE_SURFACE is not False:
         pat = cairo.SurfacePattern(_NOISE_SURFACE)
         pat.set_extend(cairo.EXTEND_REPEAT)
         cr.set_source(pat)
-        cr.paint_with_alpha(0.09)
+        cr.paint_with_alpha(0.10)
 
     cr.restore()
 
-    # 4. Crisp Unity Shutdown-Dialog / Dash inner bright hairline + outer dark edge
+    # 4. Crisp Unity Dash / Shutdown-Dialog inner bright hairline + outer dark edge
     if draw_border:
         cr.save()
         cr.set_operator(cairo.OPERATOR_OVER)
         _rounded_rect(cr, 1.5, 1.5, width - 3.0, height - 3.0, max(0.0, radius - 1.0))
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.22)
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.24)
         cr.set_line_width(1.0)
         cr.stroke()
 
         _rounded_rect(cr, 0.5, 0.5, width - 1.0, height - 1.0, radius)
-        cr.set_source_rgba(0.0, 0.0, 0.0, 0.60)
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.68)
         cr.set_line_width(1.0)
         cr.stroke()
         cr.restore()
@@ -140,95 +154,97 @@ dialog.mua-dialog label {
 
 .mua-subtitle,
 .mua-dim {
-    color: rgba(255, 255, 255, 0.70);
+    color: rgba(255, 255, 255, 0.68);
 }
 
 .mua-title {
     font-size: 20px;
     font-weight: 300;
     color: #FFFFFF;
-    letter-spacing: 0.3px;
+    letter-spacing: 0.2px;
 }
 
 .mua-section-title {
     font-size: 14px;
+    font-weight: 400;
+    color: rgba(255, 255, 255, 0.94);
+}
+
+/* Authentic Unity 7 Dash Top Control Strip */
+.mua-header {
+    background-color: rgba(0, 0, 0, 0.14);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+    padding: 4px 10px;
+    min-height: 24px;
+}
+
+.mua-header-max {
+    background-color: transparent;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+    padding: 4px 10px;
+    min-height: 24px;
+}
+
+.mua-header-title {
+    font-size: 13px;
     font-weight: 500;
     color: rgba(255, 255, 255, 0.92);
 }
 
-/* Frameless Glass Header Bar */
-.mua-header {
-    background-color: rgba(0, 0, 0, 0.18);
-    border-bottom: 1px solid rgba(255, 255, 255, 0.12);
-    padding: 6px 12px;
+/* Authentic Unity 7 Dash Search Box */
+.mua-search-wrap {
+    background-color: rgba(0, 0, 0, 0.36);
+    border: 1px solid rgba(255, 255, 255, 0.50);
+    border-radius: 3px;
+    padding: 5px 10px;
+    box-shadow: inset 0 1px 4px rgba(0, 0, 0, 0.42);
 }
-
-.mua-win-btn {
-    min-width: 20px;
-    min-height: 20px;
-    padding: 0;
-    border-radius: 10px;
-    border: 1px solid rgba(255, 255, 255, 0.20);
-    background-image: none;
-    background-color: rgba(255, 255, 255, 0.10);
-    color: #FFFFFF;
-    box-shadow: none;
+.mua-search-wrap.mua-search-focused {
+    border-color: rgba(255, 255, 255, 0.85);
+    box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.22), inset 0 1px 4px rgba(0, 0, 0, 0.42);
 }
-.mua-win-btn:hover {
-    background-color: rgba(255, 255, 255, 0.24);
-}
-.mua-win-close {
-    background-color: rgba(221, 72, 20, 0.85);
-    border-color: rgba(255, 160, 120, 0.45);
-}
-.mua-win-close:hover {
-    background-color: #E95420;
-}
-
-/* Authentic Unity Dash Search Input */
 entry.mua-search {
     background-image: none;
-    background-color: rgba(0, 0, 0, 0.32);
+    background-color: transparent;
     color: #FFFFFF;
     caret-color: #FFFFFF;
-    border: 1px solid rgba(255, 255, 255, 0.34);
-    border-radius: 5px;
-    padding: 8px 12px;
-    font-size: 15px;
+    border: none;
+    padding: 2px 4px;
+    font-size: 16px;
     font-weight: 300;
-    box-shadow: inset 0 1px 4px rgba(0, 0, 0, 0.35);
+    box-shadow: none;
 }
 entry.mua-search:focus {
-    border-color: rgba(255, 255, 255, 0.78);
-    box-shadow: 0 0 0 2px rgba(221, 72, 20, 0.45), inset 0 1px 4px rgba(0, 0, 0, 0.35);
+    box-shadow: none;
+    border: none;
 }
 
 /* Glass Cards */
 .mua-card {
-    background-color: rgba(255, 255, 255, 0.06);
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    border-radius: 7px;
+    background-color: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.13);
+    border-radius: 4px;
     padding: 12px 14px;
 }
 
 /* Dash-style Glass Tiles */
 button.mua-tile {
     background-image: none;
-    background-color: rgba(255, 255, 255, 0.05);
-    border: 1px solid rgba(255, 255, 255, 0.10);
-    border-radius: 7px;
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 5px;
     padding: 10px 8px;
     color: #FFFFFF;
     box-shadow: none;
-    transition: all 140ms ease-out;
+    transition: all 130ms ease-out;
 }
 button.mua-tile:hover {
-    background-color: rgba(255, 255, 255, 0.16);
-    border-color: rgba(255, 255, 255, 0.42);
+    background-color: rgba(255, 255, 255, 0.14);
+    border-color: rgba(255, 255, 255, 0.36);
     box-shadow: 0 0 14px rgba(255, 255, 255, 0.14);
 }
 button.mua-tile:active {
-    background-color: rgba(221, 72, 20, 0.35);
+    background-color: rgba(221, 72, 20, 0.32);
     border-color: rgba(233, 84, 32, 0.85);
 }
 
@@ -236,19 +252,19 @@ button.mua-tile:active {
 button.mua-circle-btn {
     background-image: none;
     background-color: rgba(255, 255, 255, 0.06);
-    border: 1px solid rgba(255, 255, 255, 0.22);
+    border: 1px solid rgba(255, 255, 255, 0.24);
     border-radius: 999px;
     min-width: 68px;
     min-height: 68px;
     padding: 0;
     color: #FFFFFF;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
     transition: all 140ms ease-out;
 }
 button.mua-circle-btn:hover {
     background-color: rgba(255, 255, 255, 0.20);
-    border-color: rgba(255, 255, 255, 0.72);
-    box-shadow: 0 0 18px rgba(255, 255, 255, 0.24);
+    border-color: rgba(255, 255, 255, 0.75);
+    box-shadow: 0 0 18px rgba(255, 255, 255, 0.25);
 }
 button.mua-circle-btn:active {
     background-color: rgba(221, 72, 20, 0.55);
@@ -258,57 +274,60 @@ button.mua-circle-btn:active {
 /* Glass Pill Buttons */
 button.mua-btn {
     background-image: none;
-    background-color: rgba(255, 255, 255, 0.10);
-    border: 1px solid rgba(255, 255, 255, 0.24);
-    border-radius: 5px;
+    background-color: rgba(255, 255, 255, 0.09);
+    border: 1px solid rgba(255, 255, 255, 0.26);
+    border-radius: 3px;
     padding: 6px 14px;
     color: #FFFFFF;
     box-shadow: none;
 }
 button.mua-btn:hover {
     background-color: rgba(255, 255, 255, 0.20);
-    border-color: rgba(255, 255, 255, 0.50);
+    border-color: rgba(255, 255, 255, 0.56);
 }
 button.mua-btn-accent {
-    background-color: rgba(221, 72, 20, 0.82);
-    border-color: rgba(255, 165, 130, 0.45);
+    background-color: rgba(221, 72, 20, 0.86);
+    border-color: rgba(255, 175, 140, 0.45);
 }
 button.mua-btn-accent:hover {
     background-color: #E95420;
-    border-color: rgba(255, 200, 175, 0.75);
+    border-color: rgba(255, 205, 180, 0.80);
 }
 
-/* Dash Bottom Lens Navigation Bar */
+/* Authentic Unity 7 Dash Bottom Lens Navigation Bar */
 .mua-lens-bar {
-    background-color: rgba(0, 0, 0, 0.28);
-    border-top: 1px solid rgba(255, 255, 255, 0.12);
-    padding: 4px 12px;
+    background-color: rgba(0, 0, 0, 0.36);
+    border-top: 1px solid rgba(255, 255, 255, 0.11);
+    padding: 0 12px 4px 12px;
+    min-height: 44px;
 }
 button.mua-lens-btn {
     background-image: none;
     background-color: transparent;
     border: none;
-    border-radius: 5px;
-    padding: 6px 14px;
-    color: rgba(255, 255, 255, 0.55);
+    border-radius: 0;
+    padding: 2px 14px 4px 14px;
+    color: rgba(255, 255, 255, 0.50);
+    opacity: 0.48;
     box-shadow: none;
+    transition: opacity 120ms ease-out;
 }
 button.mua-lens-btn:hover {
-    background-color: rgba(255, 255, 255, 0.10);
+    background-color: transparent;
     color: #FFFFFF;
+    opacity: 0.85;
 }
 button.mua-lens-btn.mua-lens-active {
     color: #FFFFFF;
-    border-top: 2px solid #FFFFFF;
-    border-radius: 0;
-    background-color: rgba(255, 255, 255, 0.08);
+    opacity: 1.0;
+    background-color: transparent;
 }
 
-/* Sleek Glass Controls (Switch, Scale, Combo, ScrolledWindow, Code View) */
+/* Sleek Glass Controls (Switch, Scale, Code View, Scrollbars) */
 switch.mua-switch {
     background-image: none;
     background-color: rgba(255, 255, 255, 0.16);
-    border: 1px solid rgba(255, 255, 255, 0.25);
+    border: 1px solid rgba(255, 255, 255, 0.26);
     border-radius: 14px;
     color: transparent;
 }
@@ -342,9 +361,9 @@ scale.mua-slider slider {
 }
 
 .mua-toast {
-    background-color: rgba(0, 0, 0, 0.55);
-    border: 1px solid rgba(255, 255, 255, 0.22);
-    border-radius: 20px;
+    background-color: rgba(0, 0, 0, 0.62);
+    border: 1px solid rgba(255, 255, 255, 0.24);
+    border-radius: 18px;
     padding: 5px 14px;
     color: #FFFFFF;
 }

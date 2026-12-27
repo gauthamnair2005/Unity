@@ -1,31 +1,199 @@
 """
 MUA (Modern Unity App) Declarative Widget Library
-Components styled to match Unity 7's Dash & Shutdown Prompt Chameleon Glass.
+Components styled to match Unity 7's Dash & Shutdown Prompt Chameleon Glass:
+  - Authentic Unity 7 Dash SVG window buttons (close/minimize/maximize/unmaximize)
+  - Automatic X11 `_UNITY_MUA_GLASS = 1` property so Unity 7.8's Top Panel switches
+    into Chameleon blurred translucent glass when maximized/fullscreen
+  - Authentic Dash search bar (search_magnify.svg / search_close.svg)
+  - Authentic Dash bottom Lens bar with downward white triangle pip above active icon
 """
 
+import ctypes
 import os
+import subprocess
 import gi
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 gi.require_version("GdkPixbuf", "2.0")
+try:
+    gi.require_version("GdkX11", "3.0")
+    from gi.repository import GdkX11
+except Exception:
+    GdkX11 = None
+
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
 
 from .chameleon import ChameleonEngine
-from .theme import install_mua_css, paint_mua_glass
+from .theme import UNITY_ICON_DIR, install_mua_css, paint_mua_glass
+
+
+def _find_unity_asset(filename):
+    for d in (UNITY_ICON_DIR, "/usr/share/unity/icons"):
+        p = os.path.join(d, filename)
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def _load_pixbuf(path, size):
+    if path and os.path.isfile(path):
+        try:
+            return GdkPixbuf.Pixbuf.new_from_file_at_scale(path, size, size, True)
+        except Exception:
+            return None
+    return None
 
 
 def _load_icon_widget(icon_spec, size=32):
     """Loads either an SVG/PNG path or a themed icon cleanly."""
     if icon_spec and os.path.isfile(icon_spec):
-        try:
-            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(icon_spec, size, size, True)
+        pb = _load_pixbuf(icon_spec, size)
+        if pb is not None:
             return Gtk.Image.new_from_pixbuf(pb)
-        except Exception:
-            pass
     img = Gtk.Image.new_from_icon_name(icon_spec or "applications-system-symbolic", Gtk.IconSize.DIALOG)
     img.set_pixel_size(size)
     return img
+
+
+def _set_x11_mua_glass_property(gdk_window, value=1):
+    """
+    Sets `_UNITY_MUA_GLASS = 1` (XA_CARDINAL, 32-bit) on the X11 top-level window.
+    Unity 7.8's PanelView reads this property and automatically transforms the Top Panel
+    into Chameleon blurred translucent glass (identical to the Dash) whenever the window
+    is maximized or fullscreen.
+    """
+    if gdk_window is None or GdkX11 is None:
+        return False
+    try:
+        xid = int(gdk_window.get_xid())
+    except Exception:
+        return False
+    if xid <= 0:
+        return False
+
+    try:
+        x11 = ctypes.CDLL("libX11.so.6")
+        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        x11.XInternAtom.restype = ctypes.c_ulong
+        x11.XChangeProperty.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_int,
+        ]
+        x11.XChangeProperty.restype = ctypes.c_int
+        x11.XFlush.argtypes = [ctypes.c_void_p]
+        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+
+        dpy = x11.XOpenDisplay(None)
+        if dpy:
+            atom = x11.XInternAtom(dpy, b"_UNITY_MUA_GLASS", 0)
+            xa_cardinal = 6
+            prop_mode_replace = 0
+            data = ctypes.c_ulong(int(value))
+            x11.XChangeProperty(dpy, xid, atom, xa_cardinal, 32, prop_mode_replace, ctypes.byref(data), 1)
+            x11.XFlush(dpy)
+            x11.XCloseDisplay(dpy)
+            return True
+    except Exception:
+        pass
+
+    # Fallback via xprop CLI
+    try:
+        subprocess.run(
+            ["xprop", "-id", str(xid), "-f", "_UNITY_MUA_GLASS", "32c", "-set", "_UNITY_MUA_GLASS", str(int(value))],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+            check=False,
+        )
+        return True
+    except Exception:
+        return False
+
+
+class MuaDashButton(Gtk.EventBox):
+    """
+    Authentic Unity 7 Dash window control button rendered directly from Unity's
+    `{close,minimize,maximize,unmaximize}_dash{,_prelight,_pressed}.svg` assets.
+    """
+
+    def __init__(self, kind, on_click=None, tooltip="", size=19):
+        super().__init__()
+        self.set_visible_window(False)
+        self.set_above_child(True)
+        self._size = size
+        self._on_click = on_click
+        self._hovered = False
+        self._pressed = False
+        self._pixbufs = {}
+        self._img = Gtk.Image()
+        self.add(self._img)
+
+        self.set_kind(kind)
+        if tooltip:
+            self.set_tooltip_text(tooltip)
+
+        self.add_events(
+            Gdk.EventMask.ENTER_NOTIFY_MASK
+            | Gdk.EventMask.LEAVE_NOTIFY_MASK
+            | Gdk.EventMask.BUTTON_PRESS_MASK
+            | Gdk.EventMask.BUTTON_RELEASE_MASK
+        )
+        self.connect("enter-notify-event", self._on_enter)
+        self.connect("leave-notify-event", self._on_leave)
+        self.connect("button-press-event", self._on_press)
+        self.connect("button-release-event", self._on_release)
+
+    def set_kind(self, kind):
+        self._kind = kind
+        self._pixbufs = {
+            "normal": _load_pixbuf(_find_unity_asset(f"{kind}_dash.svg"), self._size),
+            "prelight": _load_pixbuf(_find_unity_asset(f"{kind}_dash_prelight.svg"), self._size),
+            "pressed": _load_pixbuf(_find_unity_asset(f"{kind}_dash_pressed.svg"), self._size),
+        }
+        self._refresh()
+
+    def _refresh(self):
+        state = "pressed" if self._pressed else ("prelight" if self._hovered else "normal")
+        pb = self._pixbufs.get(state) or self._pixbufs.get("normal")
+        if pb is not None:
+            self._img.set_from_pixbuf(pb)
+
+    def _on_enter(self, _w, _ev):
+        self._hovered = True
+        self._refresh()
+        return False
+
+    def _on_leave(self, _w, _ev):
+        self._hovered = False
+        self._pressed = False
+        self._refresh()
+        return False
+
+    def _on_press(self, _w, ev):
+        if ev.button == 1:
+            self._pressed = True
+            self._refresh()
+            return True
+        return False
+
+    def _on_release(self, _w, ev):
+        if ev.button == 1:
+            was_pressed = self._pressed
+            self._pressed = False
+            self._refresh()
+            if was_pressed and self._hovered and self._on_click:
+                self._on_click()
+            return True
+        return False
 
 
 class MuaApplication(Gtk.Application):
@@ -42,19 +210,22 @@ class MuaApplication(Gtk.Application):
 
 class MuaWindow(Gtk.ApplicationWindow):
     """
-    Chameleon-tinted translucent glass window (Unity Dash / Shutdown prompt aesthetic).
-    - Uses RGBA visual + custom Cairo Chameleon glass backdrop.
-    - Exports a real Gtk.MenuBar to Unity's top panel Global Menu & HUD.
-    - Supports both clean frameless glass chrome (Shutdown/Dash look, drag-to-move)
-      and standard Compiz-decorated glass mode.
+    Chameleon-tinted translucent glass window (exact Unity 7 Dash aesthetic):
+    - Uses RGBA visual + custom Cairo Chameleon glass backdrop (`dash_sheen.png` + `dash_noise.png`).
+    - Exports a real Gtk.MenuBar to Unity's top panel Global Menu & Alt HUD.
+    - Uses Unity's authentic Dash Close / Minimize / Maximize-Unmaximize SVG controls.
+    - Sets `_UNITY_MUA_GLASS = 1` on X11 so maximizing (or pressing F11) turns Unity's
+      Top Panel into matching Chameleon blurred translucent glass just like the Dash!
     """
 
     def __init__(self, app, title="MUA App", width=860, height=560, frameless=True, radius=8.0):
         super().__init__(application=app, title=title)
         self.app = app
         self.chameleon = app.chameleon
-        self._radius = radius if frameless else 0.0
+        self._base_radius = radius if frameless else 0.0
+        self._radius = self._base_radius
         self._frameless = frameless
+        self._is_maximized = False
         self._toast_timer = 0
 
         self.set_default_size(width, height)
@@ -71,7 +242,10 @@ class MuaWindow(Gtk.ApplicationWindow):
         if frameless:
             self.set_decorated(False)
 
+        self.connect("realize", self._on_realize)
         self.connect("draw", self._on_draw)
+        self.connect("window-state-event", self._on_window_state)
+        self.connect("key-press-event", self._on_key_press)
         self.chameleon.connect("changed", lambda *_: self.queue_draw())
 
         self._overlay = Gtk.Overlay()
@@ -84,40 +258,39 @@ class MuaWindow(Gtk.ApplicationWindow):
         self.menubar = Gtk.MenuBar()
         self._root_box.pack_start(self.menubar, False, False, 0)
 
-        # Optional frameless Dash/Shutdown glass header with Unity window controls & drag support
+        # Authentic Unity 7 Dash frameless glass control bar (exact Close/Minimize/Maximize SVGs)
         self.header_box = None
+        self.btn_close = None
+        self.btn_min = None
+        self.btn_max = None
         if frameless:
             ev = Gtk.EventBox()
             ev.set_visible_window(False)
             ev.connect("button-press-event", self._on_header_drag)
 
-            hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
             hdr.get_style_context().add_class("mua-header")
 
-            # Classic Unity left-side window controls (Close, Minimize, Maximize)
-            btn_close = Gtk.Button(label="×")
-            btn_close.get_style_context().add_class("mua-win-btn")
-            btn_close.get_style_context().add_class("mua-win-close")
-            btn_close.set_tooltip_text("Close")
-            btn_close.connect("clicked", lambda *_: self.close())
+            # Unity 7 Dash left-side window controls (3px exact Dash spacing)
+            btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3)
+            btn_row.set_valign(Gtk.Align.CENTER)
 
-            btn_min = Gtk.Button(label="−")
-            btn_min.get_style_context().add_class("mua-win-btn")
-            btn_min.set_tooltip_text("Minimize")
-            btn_min.connect("clicked", lambda *_: self.iconify())
+            self.btn_close = MuaDashButton("close", on_click=self.close, tooltip="Close")
+            self.btn_min = MuaDashButton("minimize", on_click=self.iconify, tooltip="Minimize")
+            self.btn_max = MuaDashButton(
+                "maximize",
+                on_click=self.toggle_maximize,
+                tooltip="Maximize / Chameleon Glass Fullscreen (F11)",
+            )
 
-            btn_max = Gtk.Button(label="+")
-            btn_max.get_style_context().add_class("mua-win-btn")
-            btn_max.set_tooltip_text("Maximize / Restore")
-            btn_max.connect("clicked", lambda *_: self._toggle_max())
-
-            hdr.pack_start(btn_close, False, False, 0)
-            hdr.pack_start(btn_min, False, False, 0)
-            hdr.pack_start(btn_max, False, False, 0)
+            btn_row.pack_start(self.btn_close, False, False, 0)
+            btn_row.pack_start(self.btn_min, False, False, 0)
+            btn_row.pack_start(self.btn_max, False, False, 0)
+            hdr.pack_start(btn_row, False, False, 0)
 
             self.title_label = Gtk.Label(label=title)
-            self.title_label.set_margin_start(8)
-            self.title_label.set_markup(f"<b>{GLib.markup_escape_text(title)}</b>")
+            self.title_label.set_margin_start(6)
+            self.title_label.get_style_context().add_class("mua-header-title")
             hdr.pack_start(self.title_label, False, False, 0)
 
             self.header_right = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
@@ -140,16 +313,52 @@ class MuaWindow(Gtk.ApplicationWindow):
         self._toast_lbl.set_no_show_all(True)
         self._overlay.add_overlay(self._toast_lbl)
 
-    def _toggle_max(self):
+    def _on_realize(self, _widget):
+        _set_x11_mua_glass_property(self.get_window(), 1)
+
+    def _on_window_state(self, _widget, event):
+        is_max = bool(event.new_window_state & (Gdk.WindowState.MAXIMIZED | Gdk.WindowState.FULLSCREEN))
+        if is_max != self._is_maximized:
+            self._is_maximized = is_max
+            self._radius = 0.0 if is_max else self._base_radius
+            if self.btn_max is not None:
+                self.btn_max.set_kind("unmaximize" if is_max else "maximize")
+                self.btn_max.set_tooltip_text(
+                    "Restore Windowed Glass (F11)" if is_max else "Maximize / Chameleon Glass Fullscreen (F11)"
+                )
+            if self.header_box is not None:
+                sc = self.header_box.get_style_context()
+                if is_max:
+                    sc.remove_class("mua-header")
+                    sc.add_class("mua-header-max")
+                else:
+                    sc.remove_class("mua-header-max")
+                    sc.add_class("mua-header")
+            self.queue_draw()
+        return False
+
+    def _on_key_press(self, _widget, event):
+        if event.keyval == Gdk.KEY_F11:
+            self.toggle_maximize()
+            return True
+        return False
+
+    def toggle_maximize(self):
+        """
+        Toggles maximized Dash-glass mode (flush against Unity's Top Panel & Launcher,
+        automatically turning Unity's Top Panel into Chameleon blurred translucent glass).
+        """
         st = self.get_window().get_state() if self.get_window() else 0
-        if st & Gdk.WindowState.MAXIMIZED:
+        if st & Gdk.WindowState.FULLSCREEN:
+            self.unfullscreen()
+        elif st & Gdk.WindowState.MAXIMIZED:
             self.unmaximize()
         else:
             self.maximize()
 
     def _on_header_drag(self, _widget, event):
         if event.type == Gdk.EventType._2BUTTON_PRESS and event.button == 1:
-            self._toggle_max()
+            self.toggle_maximize()
             return True
         if event.button == 1:
             self.begin_move_drag(event.button, int(event.x_root), int(event.y_root), event.time)
@@ -158,7 +367,8 @@ class MuaWindow(Gtk.ApplicationWindow):
 
     def _on_draw(self, widget, cr):
         alloc = widget.get_allocation()
-        paint_mua_glass(cr, alloc.width, alloc.height, self.chameleon, radius=self._radius, draw_border=self._frameless)
+        draw_border = self._frameless and not self._is_maximized
+        paint_mua_glass(cr, alloc.width, alloc.height, self.chameleon, radius=self._radius, draw_border=draw_border)
         return False
 
     def add_menu(self, label, items):
@@ -193,23 +403,43 @@ class MuaWindow(Gtk.ApplicationWindow):
 
 
 class MuaSearchBar(Gtk.Box):
-    """Authentic Unity Dash translucent search input pill."""
+    """Authentic Unity 7 Dash translucent search input with search_magnify & search_close SVGs."""
 
     def __init__(self, placeholder="Search…", on_changed=None):
         super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.get_style_context().add_class("mua-search-wrap")
+
+        mag_path = _find_unity_asset("search_magnify.svg")
+        mag_widget = _load_icon_widget(mag_path or "edit-find-symbolic", 20)
+        mag_widget.set_valign(Gtk.Align.CENTER)
+        self.pack_start(mag_widget, False, False, 2)
+
         self.entry = Gtk.Entry()
+        self.entry.set_has_frame(False)
         self.entry.set_placeholder_text(placeholder)
-        self.entry.set_icon_from_icon_name(Gtk.EntryIconPosition.PRIMARY, "edit-find-symbolic")
-        self.entry.set_icon_from_icon_name(Gtk.EntryIconPosition.SECONDARY, "edit-clear-symbolic")
         self.entry.get_style_context().add_class("mua-search")
-        self.entry.connect("icon-press", self._on_icon)
-        if on_changed:
-            self.entry.connect("changed", lambda e: on_changed(e.get_text()))
+        self.entry.connect("focus-in-event", lambda *_: (self.get_style_context().add_class("mua-search-focused"), False)[1])
+        self.entry.connect("focus-out-event", lambda *_: (self.get_style_context().remove_class("mua-search-focused"), False)[1])
         self.pack_start(self.entry, True, True, 0)
 
-    def _on_icon(self, entry, pos, _ev):
-        if pos == Gtk.EntryIconPosition.SECONDARY:
-            entry.set_text("")
+        clear_ev = Gtk.EventBox()
+        clear_ev.set_visible_window(False)
+        clear_path = _find_unity_asset("search_close.svg")
+        clear_img = _load_icon_widget(clear_path or "edit-clear-symbolic", 16)
+        clear_ev.add(clear_img)
+        clear_ev.set_valign(Gtk.Align.CENTER)
+        clear_ev.set_no_show_all(True)
+        clear_ev.connect("button-press-event", lambda *_: (self.entry.set_text(""), True)[1])
+        self.pack_end(clear_ev, False, False, 2)
+        self._clear_ev = clear_ev
+
+        def _changed(e):
+            txt = e.get_text()
+            self._clear_ev.set_visible(bool(txt))
+            if on_changed:
+                on_changed(txt)
+
+        self.entry.connect("changed", _changed)
 
 
 class MuaSectionHeader(Gtk.Box):
@@ -370,38 +600,83 @@ class MuaSliderRow(Gtk.Box):
         self.scale.connect("value-changed", _changed)
 
 
-class MuaLensBar(Gtk.Box):
-    """Authentic Unity Dash bottom lens navigation bar with flat white icons."""
+class _DashLensPip(Gtk.DrawingArea):
+    """Draws Unity 7 Dash's tiny crisp white downward triangle pip above the active lens icon."""
 
-    def __init__(self, lenses, on_select):
+    def __init__(self):
+        super().__init__()
+        self.active = False
+        self.set_size_request(12, 7)
+        self.connect("draw", self._on_draw)
+
+    def set_active(self, active):
+        self.active = bool(active)
+        self.queue_draw()
+
+    def _on_draw(self, widget, cr):
+        if not self.active:
+            return False
+        alloc = widget.get_allocation()
+        cx = alloc.width / 2.0
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.96)
+        cr.move_to(cx - 4.5, 1.0)
+        cr.line_to(cx + 4.5, 1.0)
+        cr.line_to(cx, 6.0)
+        cr.close_path()
+        cr.fill()
+        return False
+
+
+class MuaLensBar(Gtk.Box):
+    """
+    Authentic Unity 7 Dash bottom lens navigation bar:
+    pure white flat monochrome icons with the signature white triangle pip above the active lens.
+    """
+
+    def __init__(self, lenses, on_select, show_labels=True):
         super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         self.get_style_context().add_class("mua-lens-bar")
         self.set_halign(Gtk.Align.FILL)
-        inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
         inner.set_halign(Gtk.Align.CENTER)
         self.pack_start(inner, True, True, 0)
 
         self._buttons = {}
+        self._pips = {}
         self._on_select = on_select
         for lid, title, icon in lenses:
             btn = Gtk.Button()
             btn.get_style_context().add_class("mua-lens-btn")
             btn.set_tooltip_text(title)
+
+            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            col.set_halign(Gtk.Align.CENTER)
+            pip = _DashLensPip()
+            col.pack_start(pip, False, False, 0)
+
             hb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-            hb.pack_start(_load_icon_widget(icon, 18), False, False, 0)
-            hb.pack_start(Gtk.Label(label=title), False, False, 0)
-            btn.add(hb)
+            hb.set_halign(Gtk.Align.CENTER)
+            hb.pack_start(_load_icon_widget(icon, 20), False, False, 0)
+            if show_labels:
+                lbl = Gtk.Label(label=title)
+                hb.pack_start(lbl, False, False, 0)
+            col.pack_start(hb, False, False, 0)
+
+            btn.add(col)
             btn.connect("clicked", lambda _b, k=lid: self.select(k))
             inner.pack_start(btn, False, False, 0)
             self._buttons[lid] = btn
+            self._pips[lid] = pip
 
     def select(self, lid):
         for k, b in self._buttons.items():
             sc = b.get_style_context()
-            if k == lid:
+            is_sel = k == lid
+            if is_sel:
                 sc.add_class("mua-lens-active")
             else:
                 sc.remove_class("mua-lens-active")
+            self._pips[k].set_active(is_sel)
         if self._on_select:
             self._on_select(lid)
 

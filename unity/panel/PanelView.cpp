@@ -18,6 +18,8 @@
  *              Marco Trevisan (Treviño) <3v1n0@ubuntu.com>
  */
 
+#include <X11/Xlib.h>
+#include <X11/Xatom.h>
 #include <Nux/Nux.h>
 #include <Nux/HLayout.h>
 
@@ -44,6 +46,35 @@ namespace
 const RawPixel TRIANGLE_THRESHOLD = 5_em;
 const double SCRUB_VELOCITY_THRESHOLD = 0.05;
 const RawPixel REFINE_GRADIENT_MIDPOINT = 959;
+
+bool HasMuaGlassProperty(Window xid)
+{
+  if (!xid)
+    return false;
+  Display* dpy = nux::GetGraphicsDisplay()->GetX11Display();
+  if (!dpy)
+    return false;
+  static Atom mua_atom = None;
+  if (mua_atom == None)
+    mua_atom = XInternAtom(dpy, "_UNITY_MUA_GLASS", False);
+  Atom actual_type = None;
+  int actual_format = 0;
+  unsigned long nitems = 0;
+  unsigned long bytes_after = 0;
+  unsigned char* prop = nullptr;
+  bool result = false;
+  if (XGetWindowProperty(dpy, xid, mua_atom, 0, 1, False, XA_CARDINAL,
+                         &actual_type, &actual_format, &nitems, &bytes_after, &prop) == Success && prop)
+  {
+    if (actual_type == XA_CARDINAL && actual_format == 32 && nitems >= 1)
+    {
+      unsigned long val = *reinterpret_cast<unsigned long*>(prop);
+      result = (val != 0);
+    }
+    XFree(prop);
+  }
+  return result;
+}
 }
 
 
@@ -58,6 +89,7 @@ PanelView::PanelView(MockableBaseWindow* parent, menu::Manager::Ptr const& menus
   , opacity_maximized_toggle_(false)
   , needs_geo_sync_(false)
   , overlay_is_open_(false)
+  , mua_glass_active_(false)
   , opacity_(1.0f)
   , monitor_(0)
   , stored_dash_width_(0)
@@ -71,6 +103,17 @@ PanelView::PanelView(MockableBaseWindow* parent, menu::Manager::Ptr const& menus
   wm.average_color.changed.connect(sigc::mem_fun(this, &PanelView::OnBackgroundUpdate));
   wm.initiate_spread.connect(sigc::mem_fun(this, &PanelView::OnSpreadInitiate));
   wm.terminate_spread.connect(sigc::mem_fun(this, &PanelView::OnSpreadTerminate));
+
+  // Modern Unity App (MUA): when a MUA window is maximized/fullscreen, tint Unity's Top Panel
+  // with the exact same Chameleon blurred translucent glass as the Dash!
+  auto mua_update = [this](Window) { UpdateMuaGlassMode(); };
+  mua_glass_connections_.Add(wm.window_focus_changed.connect(mua_update));
+  mua_glass_connections_.Add(wm.window_maximized.connect(mua_update));
+  mua_glass_connections_.Add(wm.window_restored.connect(mua_update));
+  mua_glass_connections_.Add(wm.window_minimized.connect(mua_update));
+  mua_glass_connections_.Add(wm.window_unmapped.connect(mua_update));
+  mua_glass_connections_.Add(wm.window_fullscreen.connect(mua_update));
+  mua_glass_connections_.Add(wm.window_unfullscreen.connect(mua_update));
 
   bg_layer_.reset(new nux::ColorLayer(nux::Color(0xff595853), true));
 
@@ -173,8 +216,28 @@ bool PanelView::IsMouseInsideIndicator(nux::Point const& mouse_position) const
 
 void PanelView::OnBackgroundUpdate(nux::Color const&)
 {
-  if (InOverlayMode())
+  if (InOverlayMode() || mua_glass_active_)
     ForceUpdateBackground();
+}
+
+void PanelView::UpdateMuaGlassMode()
+{
+  auto& wm = WindowManager::Default();
+  Window active = wm.GetActiveWindow();
+  Window max_win = menu_view_ ? menu_view_->maximized_window() : 0;
+  bool next_mua = false;
+
+  if (active != 0 && (wm.IsWindowMaximized(active) || wm.IsWindowFullscreen(active) || active == max_win) && HasMuaGlassProperty(active))
+    next_mua = true;
+  else if (max_win != 0 && active == max_win && HasMuaGlassProperty(max_win))
+    next_mua = true;
+
+  if (next_mua != mua_glass_active_)
+  {
+    mua_glass_active_ = next_mua;
+    bg_effect_helper_.enabled = IsTransparent();
+    ForceUpdateBackground();
+  }
 }
 
 bool PanelView::InOverlayMode() const
@@ -193,7 +256,7 @@ void PanelView::EnableOverlayMode(bool overlay_mode)
   }
   else
   {
-    if (opacity_ >= 1.0f)
+    if (!IsTransparent())
       bg_effect_helper_.enabled = false;
 
     menu_view_->OverlayHidden();
@@ -311,6 +374,7 @@ PanelView::Draw(nux::GraphicsEngine& GfxContext, bool force_draw)
   UpdateBackground();
 
   bool overlay_mode = InOverlayMode();
+  bool glass_mode = overlay_mode || mua_glass_active_;
   GfxContext.PushClippingRectangle(isect);
 
   if (IsTransparent())
@@ -368,31 +432,34 @@ PanelView::Draw(nux::GraphicsEngine& GfxContext, bool force_draw)
       GfxContext.PopClippingRectangle();
     }
 
-    if (overlay_mode && !Settings::Instance().low_gfx())
+    if (glass_mode && !Settings::Instance().low_gfx())
     {
       nux::GetPainter().RenderSinglePaintLayer(GfxContext, geo, bg_darken_layer_.get());
 
-      GfxContext.GetRenderStates().SetBlend(true, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-      nux::TexCoordXForm refine_texxform;
+      if (overlay_mode)
+      {
+        GfxContext.GetRenderStates().SetBlend(true, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        nux::TexCoordXForm refine_texxform;
 
-      int refine_x_pos = geo.x + (stored_dash_width_ - REFINE_GRADIENT_MIDPOINT.CP(Settings::Instance().em(monitor_)));
+        int refine_x_pos = geo.x + (stored_dash_width_ - REFINE_GRADIENT_MIDPOINT.CP(Settings::Instance().em(monitor_)));
 
-      if (Settings::Instance().launcher_position() == LauncherPosition::LEFT)
-        refine_x_pos += unity::Settings::Instance().LauncherSize(monitor_);
-      GfxContext.QRP_1Tex(refine_x_pos, geo.y,
-                          bg_refine_tex_->GetWidth(),
-                          bg_refine_tex_->GetHeight(),
-                          bg_refine_tex_->GetDeviceTexture(),
-                          refine_texxform, nux::color::White);
+        if (Settings::Instance().launcher_position() == LauncherPosition::LEFT)
+          refine_x_pos += unity::Settings::Instance().LauncherSize(monitor_);
+        GfxContext.QRP_1Tex(refine_x_pos, geo.y,
+                            bg_refine_tex_->GetWidth(),
+                            bg_refine_tex_->GetHeight(),
+                            bg_refine_tex_->GetDeviceTexture(),
+                            refine_texxform, nux::color::White);
 
-      GfxContext.QRP_1Tex(refine_x_pos + bg_refine_tex_->GetWidth(),
-                          geo.y, geo.width, geo.height,
-                          bg_refine_single_column_tex_->GetDeviceTexture(),
-                          refine_texxform, nux::color::White);
+        GfxContext.QRP_1Tex(refine_x_pos + bg_refine_tex_->GetWidth(),
+                            geo.y, geo.width, geo.height,
+                            bg_refine_single_column_tex_->GetDeviceTexture(),
+                            refine_texxform, nux::color::White);
+      }
     }
   }
 
-  if (!overlay_mode || !GfxContext.UsingGLSLCodePath())
+  if (!glass_mode || !GfxContext.UsingGLSLCodePath())
     nux::GetPainter().RenderSinglePaintLayer(GfxContext, geo, bg_layer_.get());
 
   GfxContext.PopClippingRectangle();
@@ -409,6 +476,7 @@ PanelView::DrawContent(nux::GraphicsEngine& GfxContext, bool force_draw)
 {
   nux::Geometry const& geo = GetGeometry();
   bool overlay_mode = InOverlayMode();
+  bool glass_mode = overlay_mode || mua_glass_active_;
   int bgs = 1;
 
   GfxContext.PushClippingRectangle(geo);
@@ -460,7 +528,7 @@ PanelView::DrawContent(nux::GraphicsEngine& GfxContext, bool force_draw)
 #endif
     bgs++;
 
-    if (overlay_mode)
+    if (glass_mode)
     {
       if (Settings::Instance().low_gfx())
       {
@@ -472,17 +540,17 @@ PanelView::DrawContent(nux::GraphicsEngine& GfxContext, bool force_draw)
       nux::GetPainter().PushLayer(GfxContext, geo, bg_darken_layer_.get());
       bgs++;
 
-      nux::Geometry refine_geo = geo;
-
-      int refine_x_pos = geo.x + (stored_dash_width_ - REFINE_GRADIENT_MIDPOINT.CP(Settings::Instance().em(monitor_)));
-      if (Settings::Instance().launcher_position() == LauncherPosition::LEFT)
-        refine_x_pos += unity::Settings::Instance().LauncherSize(monitor_);
-
-      refine_geo.x = refine_x_pos;
-      refine_geo.width = bg_refine_tex_->GetWidth();
-
-      if (!Settings::Instance().low_gfx())
+      if (overlay_mode && !Settings::Instance().low_gfx())
       {
+        nux::Geometry refine_geo = geo;
+
+        int refine_x_pos = geo.x + (stored_dash_width_ - REFINE_GRADIENT_MIDPOINT.CP(Settings::Instance().em(monitor_)));
+        if (Settings::Instance().launcher_position() == LauncherPosition::LEFT)
+          refine_x_pos += unity::Settings::Instance().LauncherSize(monitor_);
+
+        refine_geo.x = refine_x_pos;
+        refine_geo.width = bg_refine_tex_->GetWidth();
+
         nux::GetPainter().PushLayer(GfxContext, refine_geo, bg_refine_layer_.get());
         bgs++;
 
@@ -494,10 +562,10 @@ PanelView::DrawContent(nux::GraphicsEngine& GfxContext, bool force_draw)
     }
   }
 
-  if (!overlay_mode || !GfxContext.UsingGLSLCodePath())
+  if (!glass_mode || !GfxContext.UsingGLSLCodePath())
     gPainter.PushLayer(GfxContext, geo, bg_layer_.get());
 
-  if (overlay_mode && !Settings::Instance().low_gfx())
+  if (glass_mode && !Settings::Instance().low_gfx())
   {
     // apply the shine
     nux::TexCoordXForm texxform;
@@ -537,7 +605,7 @@ PanelView::UpdateBackground()
   rop.SrcBlend = GL_ONE;
   rop.DstBlend = GL_ONE_MINUS_SRC_ALPHA;
 
-  if (overlay_is_open_ || wm.IsScaleActive())
+  if (overlay_is_open_ || wm.IsScaleActive() || mua_glass_active_)
   {
     bg_layer_.reset(new nux::ColorLayer(wm.average_color(), true, rop));
   }
@@ -698,7 +766,7 @@ void PanelView::SetOpacity(float opacity)
 
 bool PanelView::IsTransparent()
 {
-  return (opacity_ < 1.0f || InOverlayMode());
+  return (opacity_ < 1.0f || InOverlayMode() || mua_glass_active_);
 }
 
 void PanelView::SetOpacityMaximizedToggle(bool enabled)

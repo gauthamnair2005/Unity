@@ -96,6 +96,7 @@ private:
   void OnSpreadInitiate();
   void OnSpreadTerminate();
   void OnLowGfxChanged();
+  void UpdateMuaGlassMode();
   void OnMenuPointerMoved(int x, int y, double speed);
   void OnActiveEntryEvent(XEvent const&);
   void EnableOverlayMode(bool);
@@ -135,6 +136,7 @@ private:
   bool opacity_maximized_toggle_;
   bool needs_geo_sync_;
   bool overlay_is_open_;
+  bool mua_glass_active_;
   float opacity_;
   int monitor_;
   int stored_dash_width_;
@@ -142,6 +144,7 @@ private:
 
   connection::Manager on_indicator_updated_connections_;
   connection::Manager maximized_opacity_toggle_connections_;
+  connection::Manager mua_glass_connections_;
   BackgroundEffectHelper bg_effect_helper_;
   nux::ObjectPtr<nux::IOpenGLBaseTexture> bg_blur_texture_;
   UBusManager ubus_manager_;

@@ -104,6 +104,8 @@ class MuaDemoApp(MuaApplication):
             ("_Quick Actions", lambda: self.lens_bar.select("actions")),
             ("_Chameleon Glass Lab", lambda: self.lens_bar.select("chameleon")),
             ("_MUA Developer SDK", lambda: self.lens_bar.select("sdk")),
+            None,
+            ("_Toggle Fullscreen Glass (F11)", win.toggle_maximize),
         ])
         win.add_menu("_Glass", [
             ("More _Translucent (72%)", lambda: setattr(self.chameleon, "opacity", 0.72)),
@@ -153,7 +155,7 @@ class MuaDemoApp(MuaApplication):
         t = Gtk.Label(label="Welcome to MUA — Modern Unity App", xalign=0)
         t.get_style_context().add_class("mua-title")
         s = Gtk.Label(
-            label="Chameleon wallpaper-tinted translucent glass with Dash search, Shutdown-style circular actions, and native HUD/Global Menu.",
+            label="Authentic Unity 7 Dash glass, Close/Minimize/Maximize SVG controls, Chameleon Top Panel sync when maximized (F11), and native HUD/Global Menu.",
             xalign=0,
         )
         s.set_line_wrap(True)
@@ -162,12 +164,20 @@ class MuaDemoApp(MuaApplication):
         title_box.pack_start(s, False, False, 0)
         h_top.pack_start(title_box, True, True, 0)
 
-        btn_dlg = Gtk.Button(label="Preview Glass Dialog")
+        btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btn_box.set_valign(Gtk.Align.CENTER)
+
+        btn_fs = Gtk.Button(label="Fullscreen Glass (F11)")
+        btn_fs.get_style_context().add_class("mua-btn")
+        btn_fs.connect("clicked", lambda *_: self.win.toggle_maximize())
+        btn_box.pack_start(btn_fs, False, False, 0)
+
+        btn_dlg = Gtk.Button(label="Glass Dialog")
         btn_dlg.get_style_context().add_class("mua-btn")
         btn_dlg.get_style_context().add_class("mua-btn-accent")
-        btn_dlg.set_valign(Gtk.Align.CENTER)
         btn_dlg.connect("clicked", lambda *_: self.open_sample_dialog())
-        h_top.pack_end(btn_dlg, False, False, 0)
+        btn_box.pack_start(btn_dlg, False, False, 0)
+        h_top.pack_end(btn_box, False, False, 0)
         hero.pack_start(h_top, False, False, 0)
         vb.pack_start(hero, False, False, 0)
 

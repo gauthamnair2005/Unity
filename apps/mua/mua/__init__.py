@@ -9,6 +9,7 @@ from .theme import install_mua_css, paint_mua_glass
 from .widgets import (
     MuaActionCircle,
     MuaApplication,
+    MuaDashButton,
     MuaDialog,
     MuaGlassCard,
     MuaLensBar,
@@ -21,7 +22,7 @@ from .widgets import (
     MuaWindow,
 )
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 __all__ = [
     "__version__",
     "ChameleonEngine",
@@ -29,6 +30,7 @@ __all__ = [
     "install_mua_css",
     "paint_mua_glass",
     "MuaApplication",
+    "MuaDashButton",
     "MuaWindow",
     "MuaSearchBar",
     "MuaSectionHeader",
