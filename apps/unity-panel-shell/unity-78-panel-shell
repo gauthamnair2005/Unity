@@ -38,6 +38,7 @@ gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
 
 from mua.chameleon import ChameleonEngine
+from mua.snap_layouts import SnapDragMonitor
 from mua.theme import install_mua_css, paint_mua_glass, update_mua_accent_css
 from mua.widgets import MuaActionCircle, _set_x11_cardinal_property, _set_x11_mua_glass_property
 
@@ -2575,6 +2576,7 @@ class UnityPanelShell:
         self.cc_popup = ControlCenterPopup(self)
         self.notif_popup = NotificationCalendarPopup(self)
         self.osd_bubble = ClassicOsdBubble()
+        self.snap_drag_monitor = SnapDragMonitor(self.chameleon)
         def _on_chameleon_changed(*_):
             update_mua_accent_css(self.chameleon.accent_hex)
             self.refresh_async()

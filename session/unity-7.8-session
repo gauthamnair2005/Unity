@@ -115,6 +115,20 @@ gsettings set com.canonical.Unity.Lenses home-lens-default-view "$ORDER" 2>/dev/
 gsettings set com.canonical.Unity.Lenses home-lens-priority "$ORDER" 2>/dev/null || true
 gsettings set com.canonical.Unity.Dash scopes "['home.scope', 'applications.scope', 'files.scope', 'chat.scope', 'music.scope', 'video.scope', 'photos.scope', 'books.scope', 'reference.scope', 'weather.scope', 'news.scope', 'recipes.scope', 'more_suggestions.scope']" 2>/dev/null || true
 
+# Bind native Super+R (Run Dialog), Super+V (Clipboard), and Super+. / Super+; (Emoji) via Compiz commands plugin
+# (Compiz owns the root Super passive grab, so binding inside org.compiz.commands avoids XGrabKey BadAccess conflicts)
+for _prof in unity unity-lowgfx; do
+  _cp="org.compiz.commands:/org/compiz/profiles/${_prof}/plugins/commands/"
+  gsettings set "$_cp" command0 '/opt/unity-7.8/bin/unity-run' 2>/dev/null || true
+  gsettings set "$_cp" run-command0-key '<Super>r' 2>/dev/null || true
+  gsettings set "$_cp" command1 '/usr/bin/python3 /opt/unity-7.8/libexec/unity-78-clipboard-emoji --clipboard' 2>/dev/null || true
+  gsettings set "$_cp" run-command1-key '<Super>v' 2>/dev/null || true
+  gsettings set "$_cp" command2 '/usr/bin/python3 /opt/unity-7.8/libexec/unity-78-clipboard-emoji --emoji' 2>/dev/null || true
+  gsettings set "$_cp" run-command2-key '<Super>period' 2>/dev/null || true
+  gsettings set "$_cp" command3 '/usr/bin/python3 /opt/unity-7.8/libexec/unity-78-clipboard-emoji --emoji' 2>/dev/null || true
+  gsettings set "$_cp" run-command3-key '<Super>semicolon' 2>/dev/null || true
+done
+
 # Start isolated Unity 7.8 session target
 systemctl --user start --wait unity-78-session.target
 

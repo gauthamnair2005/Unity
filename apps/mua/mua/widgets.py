@@ -25,6 +25,7 @@ except Exception:
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
 
 from .chameleon import ChameleonEngine
+from .snap_layouts import MuaSnapLayoutsPopup, snap_gtk_window
 from .theme import UNITY_ICON_DIR, install_mua_css, paint_mua_glass, update_mua_accent_css
 
 
@@ -253,6 +254,8 @@ class MuaWindow(Gtk.ApplicationWindow):
         self._frameless = frameless
         self._is_maximized = False
         self._toast_timer = 0
+        self._snap_hover_timer = 0
+        self._snap_popup = None
 
         self.set_default_size(width, height)
         self.set_position(Gtk.WindowPosition.CENTER)
@@ -310,8 +313,13 @@ class MuaWindow(Gtk.ApplicationWindow):
             self.btn_max = MuaDashButton(
                 "maximize",
                 on_click=self.toggle_maximize,
-                tooltip="Maximize & Merge into Chameleon Top Panel (F11)",
+                tooltip="Maximize (Hover for Snap Layouts • F11)",
             )
+            self.btn_max.connect("enter-notify-event", self._on_max_enter)
+            self.btn_max.connect("leave-notify-event", self._on_max_leave)
+            self.btn_max.connect("button-press-event", self._on_max_press)
+            self.connect("unmap", lambda *_: self._hide_snap_popup())
+            self.connect("destroy", lambda *_: self._destroy_snap_popup())
 
             btn_row.pack_start(self.btn_close, False, False, 0)
             btn_row.pack_start(self.btn_min, False, False, 0)
@@ -390,6 +398,57 @@ class MuaWindow(Gtk.ApplicationWindow):
             self.toggle_maximize()
             return True
         return False
+
+    def _on_max_enter(self, *_args):
+        if self._snap_hover_timer:
+            GLib.source_remove(self._snap_hover_timer)
+        if self._snap_popup is not None:
+            self._snap_popup.cancel_hide()
+        self._snap_hover_timer = GLib.timeout_add(360, self._show_snap_popup)
+        return False
+
+    def _on_max_leave(self, *_args):
+        if self._snap_hover_timer:
+            GLib.source_remove(self._snap_hover_timer)
+            self._snap_hover_timer = 0
+        if self._snap_popup is not None and self._snap_popup.get_visible():
+            self._snap_popup.schedule_hide(240)
+        return False
+
+    def _on_max_press(self, *_args):
+        self._hide_snap_popup()
+        return False
+
+    def _show_snap_popup(self):
+        self._snap_hover_timer = 0
+        if not self.get_visible() or self.btn_max is None or not self.btn_max.get_visible():
+            return False
+        if self._snap_popup is None:
+            self._snap_popup = MuaSnapLayoutsPopup(
+                self.chameleon,
+                mode="hover",
+                on_select=lambda zone: snap_gtk_window(self, zone),
+            )
+        win_x, win_y = self.get_position()
+        alloc = self.btn_max.get_allocation()
+        self._snap_popup.show_at(win_x + alloc.x - 10, win_y + alloc.y + alloc.height + 6)
+        return False
+
+    def _hide_snap_popup(self):
+        if self._snap_hover_timer:
+            GLib.source_remove(self._snap_hover_timer)
+            self._snap_hover_timer = 0
+        if self._snap_popup is not None:
+            self._snap_popup.hide_now()
+
+    def _destroy_snap_popup(self):
+        self._hide_snap_popup()
+        if self._snap_popup is not None:
+            try:
+                self._snap_popup.destroy()
+            except Exception:
+                pass
+            self._snap_popup = None
 
     def toggle_maximize(self):
         """
