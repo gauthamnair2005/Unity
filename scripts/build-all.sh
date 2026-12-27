@@ -248,6 +248,12 @@ install -m 755 "$ROOT/apps/unity-tweak-tool/unity-tweak-tool" "$STAGE/bin/unity-
 install -m 755 "$ROOT/apps/unity-clock/unity-clock" "$STAGE/bin/unity-clock"
 install -m 755 "$ROOT/apps/unity-terminal/unity-terminal" "$STAGE/bin/unity-terminal"
 ln -sf "$PREFIX/bin/unity-terminal" "$STAGE/bin/gnome-terminal"
+install -d "$STAGE/lib/unity-auth"
+install -m 644 "$ROOT/apps/unity-auth/auth_dialog.py" "$STAGE/lib/unity-auth/auth_dialog.py"
+install -m 755 "$ROOT/apps/unity-auth/unity-polkit-agent" "$STAGE/libexec/unity-polkit-agent"
+install -m 755 "$ROOT/apps/unity-auth/unity-askpass" "$STAGE/bin/unity-askpass"
+install -m 755 "$ROOT/apps/unity-auth/unity-sudo" "$STAGE/bin/unity-sudo"
+ln -sf "$PREFIX/bin/unity-sudo" "$STAGE/bin/gksudo"
 ln -sf "$PREFIX/bin/unity-terminal" "$STAGE/bin/x-terminal-emulator"
 
 valac -X -w --pkg gtk+-3.0 --pkg gio-2.0 --pkg gio-unix-2.0 --pkg gdk-3.0 --pkg cairo --pkg gtk-layer-shell-0 \

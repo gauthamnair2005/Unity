@@ -55,7 +55,7 @@ install_apt() {
     pipewire pipewire-pulse wireplumber libspa-0.2-bluetooth
     network-manager bluez upower power-profiles-daemon udisks2
     gvfs gvfs-backends gvfs-fuse rclone
-    polkitd mate-polkit
+    polkitd
     dmz-cursor-theme fonts-ubuntu fonts-dejavu-core
     python3 python3-gi python3-gi-cairo python3-yaml python3-requests python3-bs4
     gir1.2-gtk-3.0 gir1.2-nm-1.0 gir1.2-appindicator3-0.1 gir1.2-vte-2.91
@@ -108,7 +108,7 @@ install_dnf() {
     compiz compiz-devel compiz-plugins-main compiz-plugins-extra \
     dbus-x11 dconf desktop-file-utils xdg-utils \
     pipewire pipewire-pulseaudio wireplumber NetworkManager bluez upower power-profiles-daemon \
-    udisks2 gvfs gvfs-fuse rclone polkit mate-polkit \
+    udisks2 gvfs gvfs-fuse rclone polkit \
     dejavu-sans-fonts python3-gobject python3-cairo python3-pyyaml python3-requests python3-beautifulsoup4 \
     vte291 gstreamer1-plugins-good \
     rust cargo libdrm-devel mesa-libgbm-devel libinput-devel libseat-devel systemd-devel wayland-devel libxkbcommon-devel || true
@@ -131,7 +131,7 @@ install_pacman() {
     gstreamer libgudev xorg-server xorg-xwayland xorg-xrandr xorg-xrdb xorg-xsetroot \
     xorg-xhost xorg-xprop xsettingsd dbus dconf desktop-file-utils xdg-utils \
     pipewire pipewire-pulse wireplumber networkmanager bluez bluez-utils upower \
-    power-profiles-daemon udisks2 gvfs rclone mate-polkit ttf-dejavu \
+    power-profiles-daemon udisks2 gvfs rclone ttf-dejavu \
     python-gobject python-cairo python-yaml python-requests python-beautifulsoup4 \
     vte3 gst-plugins-good rust libdrm libinput seatd wayland libxkbcommon || true
   if [ "$INSTALL_DM" = "1" ]; then
@@ -156,7 +156,7 @@ install_zypper() {
     xorg-x11-server xorg-x11-server-wayland xrandr xrdb xsetroot xhost xprop xsettingsd \
     dbus-1-x11 dconf desktop-file-utils xdg-utils \
     pipewire pipewire-pulseaudio wireplumber NetworkManager bluez upower power-profiles-daemon \
-    udisks2 gvfs gvfs-backends rclone polkit mate-polkit dejavu-fonts \
+    udisks2 gvfs gvfs-backends rclone polkit dejavu-fonts \
     python3-gobject python3-gobject-cairo python3-PyYAML python3-requests python3-beautifulsoup4 \
     typelib-1_0-Vte-2_91 rust cargo libdrm-devel libgbm-devel libinput-devel libseat-devel wayland-devel libxkbcommon-devel || true
   if [ "$INSTALL_DM" = "1" ]; then

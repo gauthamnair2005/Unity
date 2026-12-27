@@ -1,0 +1,540 @@
+#!/usr/bin/env python3
+"""
+Unity 7.8 Native MUA Polkit Authentication Agent (unity-polkit-agent)
+Implements org.freedesktop.PolicyKit1.AuthenticationAgent over System D-Bus
+and authenticates via polkit-agent-helper-1 (PAM), using the Chameleon-glass
+MuaAuthDialog. Zero dependency on mate-polkit, polkit-gnome, or lxpolkit.
+"""
+
+import grp
+import os
+import pwd
+import signal
+import subprocess
+import sys
+import threading
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+for _p in (
+    os.path.join(os.environ.get("UNITY_78_PREFIX", "/opt/unity-7.8"), "lib", "unity-auth"),
+    _HERE,
+):
+    if os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gio, GLib, Gtk
+
+from auth_dialog import MuaAuthDialog
+
+AGENT_OBJECT_PATH = "/org/unity78/PolicyKit1/AuthenticationAgent"
+AUTHORITY_BUS = "org.freedesktop.PolicyKit1"
+AUTHORITY_PATH = "/org/freedesktop/PolicyKit1/Authority"
+AUTHORITY_IFACE = "org.freedesktop.PolicyKit1.Authority"
+
+AGENT_INTROSPECTION_XML = """
+<node>
+  <interface name="org.freedesktop.PolicyKit1.AuthenticationAgent">
+    <method name="BeginAuthentication">
+      <arg name="action_id" type="s" direction="in"/>
+      <arg name="message" type="s" direction="in"/>
+      <arg name="icon_name" type="s" direction="in"/>
+      <arg name="details" type="a{ss}" direction="in"/>
+      <arg name="cookie" type="s" direction="in"/>
+      <arg name="identities" type="a(sa{sv})" direction="in"/>
+    </method>
+    <method name="CancelAuthentication">
+      <arg name="cookie" type="s" direction="in"/>
+    </method>
+  </interface>
+</node>
+"""
+
+HELPER_CANDIDATES = (
+    "/usr/lib/polkit-1/polkit-agent-helper-1",
+    "/usr/libexec/polkit-agent-helper-1",
+    "/usr/lib/x86_64-linux-gnu/polkit-1/polkit-agent-helper-1",
+    "/usr/lib/aarch64-linux-gnu/polkit-1/polkit-agent-helper-1",
+    "/usr/lib64/polkit-1/polkit-agent-helper-1",
+    "/usr/lib/policykit-1/polkit-agent-helper-1",
+)
+
+MAX_ATTEMPTS = 3
+
+
+def find_polkit_helper() -> str | None:
+    for p in HELPER_CANDIDATES:
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return None
+
+
+def resolve_session_subject(bus: Gio.DBusConnection):
+    """Return Polkit Subject tuple (kind, details_dict) for the current session."""
+    sid = os.environ.get("XDG_SESSION_ID", "").strip()
+    if not sid:
+        try:
+            proxy = Gio.DBusProxy.new_sync(
+                bus,
+                Gio.DBusProxyFlags.NONE,
+                None,
+                "org.freedesktop.login1",
+                "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager",
+                None,
+            )
+            res = proxy.call_sync(
+                "GetSessionByPID",
+                GLib.Variant("(u)", (os.getpid(),)),
+                Gio.DBusCallFlags.NONE,
+                2000,
+                None,
+            )
+            sess_path = res.unpack()[0]
+            if sess_path:
+                sproxy = Gio.DBusProxy.new_sync(
+                    bus,
+                    Gio.DBusProxyFlags.NONE,
+                    None,
+                    "org.freedesktop.login1",
+                    sess_path,
+                    "org.freedesktop.login1.Session",
+                    None,
+                )
+                id_var = sproxy.get_cached_property("Id")
+                if id_var:
+                    sid = id_var.unpack()
+        except Exception:
+            sid = ""
+
+    if sid:
+        return ("unix-session", {"session-id": GLib.Variant("s", sid)})
+
+    # Fallback: unix-process subject (works on minimal non-logind setups)
+    start_time = 0
+    try:
+        with open(f"/proc/{os.getpid()}/stat", "r", encoding="utf-8") as f:
+            fields = f.read().rsplit(")", 1)[1].split()
+            start_time = int(fields[19])
+    except Exception:
+        start_time = 0
+    return (
+        "unix-process",
+        {
+            "pid": GLib.Variant("u", os.getpid()),
+            "start-time": GLib.Variant("t", start_time),
+            "uid": GLib.Variant("i", os.getuid()),
+        },
+    )
+
+
+def extract_usernames(identities) -> list[str]:
+    users = []
+    seen = set()
+    for kind, props in identities:
+        if kind == "unix-user" and "uid" in props:
+            uid = int(props["uid"])
+            try:
+                name = pwd.getpwuid(uid).pw_name
+                if name not in seen:
+                    seen.add(name)
+                    users.append(name)
+            except KeyError:
+                pass
+        elif kind == "unix-group" and "gid" in props:
+            gid = int(props["gid"])
+            try:
+                g = grp.getgrgid(gid)
+                for name in g.gr_mem:
+                    if name not in seen:
+                        seen.add(name)
+                        users.append(name)
+            except KeyError:
+                pass
+
+    # Prefer current user at top of selector if eligible
+    try:
+        cur = pwd.getpwuid(os.getuid()).pw_name
+        if cur in users:
+            users.remove(cur)
+            users.insert(0, cur)
+    except Exception:
+        pass
+
+    if not users:
+        users.append(os.environ.get("USER") or "root")
+    return users
+
+
+class ActiveAuthSession:
+    """Manages one active BeginAuthentication request + polkit-agent-helper-1 PAM session."""
+
+    def __init__(self, agent, action_id, message, icon_name, details, cookie, identities, invocation):
+        self.agent = agent
+        self.action_id = action_id
+        self.cookie = cookie
+        self.invocation = invocation
+        self.users = extract_usernames(identities)
+        self.helper_path = find_polkit_helper()
+        self.proc: subprocess.Popen | None = None
+        self.finished = False
+        self.attempts = 0
+        self.awaiting_response = False
+        self.queued_secret: str | None = None
+        self.last_pam_error: str | None = None
+
+        # Build human-readable details for the expandable panel
+        ui_details = {"Action": action_id}
+        for k, v in (details or {}).items():
+            label = k.replace("polkit.", "").replace("_", " ").replace("-", " ").title()
+            ui_details[label] = v
+
+        self.dialog = MuaAuthDialog(
+            title="Authentication Required",
+            message=message or "Authentication is required to perform this action.",
+            users=self.users,
+            icon_name=icon_name or "system-lock-screen",
+            details=ui_details,
+            on_submit=self._on_user_submit,
+            on_cancel=self._on_user_cancel,
+            on_user_changed=self._on_user_changed,
+        )
+
+        if not self.helper_path:
+            self.dialog.set_error("polkit-agent-helper-1 not found on this system.")
+            return
+
+        self._start_helper(self.dialog.get_selected_user())
+
+    def _kill_helper(self):
+        p = self.proc
+        self.proc = None
+        if p is not None and p.poll() is None:
+            try:
+                p.terminate()
+                p.wait(timeout=1.0)
+            except Exception:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+
+    def _start_helper(self, username: str):
+        self._kill_helper()
+        self.awaiting_response = False
+        self.queued_secret = None
+        self.last_pam_error = None
+        try:
+            proc = subprocess.Popen(
+                [self.helper_path, username],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+            )
+            self.proc = proc
+            assert proc.stdin is not None
+            proc.stdin.write(f"{self.cookie}\n")
+            proc.stdin.flush()
+            t = threading.Thread(target=self._reader_thread, args=(proc,), daemon=True)
+            t.start()
+        except Exception as exc:
+            GLib.idle_add(self.dialog.set_error, f"Failed to start Polkit helper: {exc}")
+
+    def _reader_thread(self, proc: subprocess.Popen):
+        assert proc.stdout is not None
+        try:
+            for raw in proc.stdout:
+                line = raw.rstrip("\r\n")
+                if not line:
+                    continue
+                GLib.idle_add(self._handle_helper_line, proc, line)
+        except Exception:
+            pass
+        rc = proc.wait()
+        GLib.idle_add(self._handle_helper_exit, proc, rc)
+
+    def _handle_helper_line(self, proc: subprocess.Popen, line: str):
+        if self.finished or proc is not self.proc:
+            return False
+
+        if line.startswith("PAM_PROMPT_ECHO_OFF"):
+            prompt = line[len("PAM_PROMPT_ECHO_OFF"):].strip() or "Password:"
+            self.awaiting_response = True
+            if self.queued_secret is not None:
+                sec = self.queued_secret
+                self.queued_secret = None
+                self._write_secret(sec)
+            else:
+                self.dialog.set_prompt(prompt, echo_on=False)
+
+        elif line.startswith("PAM_PROMPT_ECHO_ON"):
+            prompt = line[len("PAM_PROMPT_ECHO_ON"):].strip() or "Response:"
+            self.awaiting_response = True
+            if self.queued_secret is not None:
+                sec = self.queued_secret
+                self.queued_secret = None
+                self._write_secret(sec)
+            else:
+                self.dialog.set_prompt(prompt, echo_on=True)
+
+        elif line.startswith("PAM_ERROR_MSG"):
+            msg = line[len("PAM_ERROR_MSG"):].strip()
+            self.last_pam_error = msg
+            self.dialog.set_error(msg)
+
+        elif line.startswith("PAM_TEXT_INFO"):
+            msg = line[len("PAM_TEXT_INFO"):].strip()
+            self.dialog.set_info(msg)
+
+        elif line == "SUCCESS":
+            self._finish_success()
+
+        elif line == "FAILURE":
+            self._handle_failure()
+
+        return False
+
+    def _handle_helper_exit(self, proc: subprocess.Popen, rc: int):
+        if self.finished or proc is not self.proc:
+            return False
+        if rc == 0:
+            self._finish_success()
+        else:
+            self._handle_failure()
+        return False
+
+    def _write_secret(self, secret: str):
+        p = self.proc
+        if p is None or p.stdin is None or p.poll() is not None:
+            return
+        self.awaiting_response = False
+        try:
+            p.stdin.write(f"{secret}\n")
+            p.stdin.flush()
+        except Exception as exc:
+            self.dialog.set_error(f"Authentication error: {exc}")
+
+    def _on_user_submit(self, username: str, secret: str):
+        if self.finished:
+            return
+        if self.proc is None or self.proc.poll() is not None:
+            self.queued_secret = secret
+            self._start_helper(username)
+        elif self.awaiting_response:
+            self._write_secret(secret)
+        else:
+            self.queued_secret = secret
+
+    def _on_user_changed(self, username: str):
+        if not self.finished:
+            self.dialog.set_error("")
+            self.dialog.set_info("")
+            self._start_helper(username)
+
+    def _handle_failure(self):
+        self._kill_helper()
+        self.attempts += 1
+        if self.attempts >= MAX_ATTEMPTS:
+            self._finish_error(
+                "org.freedesktop.PolicyKit1.Error.Failed",
+                "Maximum authentication attempts exceeded.",
+            )
+            return
+        msg = self.last_pam_error or "Authentication failed. Please try again."
+        self.dialog.set_error(msg)
+        self._start_helper(self.dialog.get_selected_user())
+
+    def _on_user_cancel(self):
+        self._finish_error(
+            "org.freedesktop.PolicyKit1.Error.Cancelled",
+            "Authentication dialog was dismissed by the user.",
+        )
+
+    def cancel_by_polkit(self):
+        if self.finished:
+            return
+        self.finished = True
+        self._kill_helper()
+        self.dialog.close_success()
+        self.agent.sessions.pop(self.cookie, None)
+        try:
+            self.invocation.return_dbus_error(
+                "org.freedesktop.PolicyKit1.Error.Cancelled",
+                "Authentication was cancelled by Polkit.",
+            )
+        except Exception:
+            pass
+
+    def _finish_success(self):
+        if self.finished:
+            return
+        self.finished = True
+        self._kill_helper()
+        self.dialog.close_success()
+        self.agent.sessions.pop(self.cookie, None)
+        try:
+            self.invocation.return_value(None)
+        except Exception:
+            pass
+
+    def _finish_error(self, err_name: str, err_msg: str):
+        if self.finished:
+            return
+        self.finished = True
+        self._kill_helper()
+        self.dialog.close_success()
+        self.agent.sessions.pop(self.cookie, None)
+        try:
+            self.invocation.return_dbus_error(err_name, err_msg)
+        except Exception:
+            pass
+
+
+class UnityPolkitAgent:
+    def __init__(self):
+        self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        self.reg_id = 0
+        self.registered_authority = False
+        self.subject = resolve_session_subject(self.bus)
+        self.locale = os.environ.get("LC_MESSAGES") or os.environ.get("LANG") or "en_US.UTF-8"
+        self.sessions: dict[str, ActiveAuthSession] = {}
+
+    def start(self):
+        node = Gio.DBusNodeInfo.new_for_xml(AGENT_INTROSPECTION_XML)
+        self.reg_id = self.bus.register_object(
+            AGENT_OBJECT_PATH,
+            node.interfaces[0],
+            self._on_method_call,
+            None,
+            None,
+        )
+        self._register_with_authority()
+
+    def _register_with_authority(self):
+        proxy = Gio.DBusProxy.new_sync(
+            self.bus,
+            Gio.DBusProxyFlags.NONE,
+            None,
+            AUTHORITY_BUS,
+            AUTHORITY_PATH,
+            AUTHORITY_IFACE,
+            None,
+        )
+        proxy.call_sync(
+            "RegisterAuthenticationAgent",
+            GLib.Variant(
+                "((sa{sv})ss)",
+                (self.subject, self.locale, AGENT_OBJECT_PATH),
+            ),
+            Gio.DBusCallFlags.NONE,
+            5000,
+            None,
+        )
+        self.registered_authority = True
+
+    def stop(self):
+        for sess in list(self.sessions.values()):
+            sess.cancel_by_polkit()
+        if self.registered_authority:
+            try:
+                proxy = Gio.DBusProxy.new_sync(
+                    self.bus,
+                    Gio.DBusProxyFlags.NONE,
+                    None,
+                    AUTHORITY_BUS,
+                    AUTHORITY_PATH,
+                    AUTHORITY_IFACE,
+                    None,
+                )
+                proxy.call_sync(
+                    "UnregisterAuthenticationAgent",
+                    GLib.Variant("((sa{sv})s)", (self.subject, AGENT_OBJECT_PATH)),
+                    Gio.DBusCallFlags.NONE,
+                    2000,
+                    None,
+                )
+            except Exception:
+                pass
+            self.registered_authority = False
+        if self.reg_id:
+            try:
+                self.bus.unregister_object(self.reg_id)
+            except Exception:
+                pass
+            self.reg_id = 0
+
+    def _on_method_call(self, _conn, _sender, _path, _iface, method, params, invocation):
+        if method == "BeginAuthentication":
+            action_id, message, icon_name, details, cookie, identities = params.unpack()
+            sess = ActiveAuthSession(
+                self, action_id, message, icon_name, details, cookie, identities, invocation
+            )
+            self.sessions[cookie] = sess
+        elif method == "CancelAuthentication":
+            (cookie,) = params.unpack()
+            sess = self.sessions.get(cookie)
+            if sess is not None:
+                sess.cancel_by_polkit()
+            invocation.return_value(None)
+        else:
+            invocation.return_dbus_error(
+                "org.freedesktop.DBus.Error.UnknownMethod", f"Unknown method {method}"
+            )
+
+
+def _run_test_dialog():
+    """Visual self-test mode (--test) for verifying the MUA Polkit dialog UI."""
+    def _submit(user, secret):
+        if secret == "ok":
+            dlg.close_success()
+            Gtk.main_quit()
+        else:
+            GLib.timeout_add(350, lambda: (dlg.set_error("Incorrect password. Please try again."), False)[1])
+
+    dlg = MuaAuthDialog(
+        title="Authentication Required",
+        message="Authentication is required to install system packages and update software repositories.",
+        users=[os.environ.get("USER") or "gauthamnair2005", "root"],
+        icon_name="system-lock-screen",
+        details={
+            "Action": "org.freedesktop.packagekit.package-install",
+            "Vendor": "Unity 7.8 Software Center",
+            "Command": "/usr/bin/apt-get install",
+        },
+        on_submit=_submit,
+        on_cancel=Gtk.main_quit,
+    )
+    Gtk.main()
+
+
+def main():
+    if "--test" in sys.argv:
+        _run_test_dialog()
+        return 0
+
+    agent = UnityPolkitAgent()
+    try:
+        agent.start()
+    except Exception as exc:
+        sys.stderr.write(f"unity-polkit-agent: failed to register with PolicyKit1: {exc}\n")
+        return 1
+
+    def _shutdown(*_args):
+        agent.stop()
+        Gtk.main_quit()
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, _shutdown)
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, _shutdown)
+
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

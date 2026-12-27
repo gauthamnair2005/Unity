@@ -36,6 +36,10 @@ for pyf in \
   "$ROOT/apps/unity-files/unity-files" \
   "$ROOT/apps/unity-software/unity-software" \
   "$ROOT/apps/unity-software/backends.py" \
+  "$ROOT/apps/unity-auth/auth_dialog.py" \
+  "$ROOT/apps/unity-auth/unity-polkit-agent" \
+  "$ROOT/apps/unity-auth/unity-askpass" \
+  "$ROOT/apps/unity-auth/unity-sudo" \
   "$ROOT/apps/unity-panel-shell/unity-78-panel-shell" \
   "$ROOT/apps/mua/mua/chameleon.py" \
   "$ROOT/apps/mua/mua/theme.py" \

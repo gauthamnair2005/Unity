@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""
+Unity 7.8 MUA Askpass (unity-askpass)
+Drop-in SUDO_ASKPASS and SSH_ASKPASS graphical password prompt using the
+Chameleon-glass MuaAuthDialog.
+
+Exit codes:
+  0 — Password written to stdout (single line, no extra noise)
+  1 — User cancelled or dismissed the dialog
+"""
+
+import os
+import pwd
+import sys
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+for _p in (
+    os.path.join(os.environ.get("UNITY_78_PREFIX", "/opt/unity-7.8"), "lib", "unity-auth"),
+    _HERE,
+):
+    if os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk
+
+from auth_dialog import MuaAuthDialog
+
+
+def main() -> int:
+    raw_prompt = " ".join(sys.argv[1:]).strip() if len(sys.argv) > 1 else ""
+    cur_user = os.environ.get("USER") or pwd.getpwuid(os.getuid()).pw_name
+
+    # Clean up standard sudo/ssh prompt text into a crisp MUA title + message
+    title = "Authentication Required"
+    message = raw_prompt or "Enter your password to continue with elevated privileges."
+    icon_name = "system-lock-screen"
+
+    if "ssh" in raw_prompt.lower() or "passphrase" in raw_prompt.lower():
+        title = "SSH Authentication"
+        icon_name = "preferences-system-network"
+    elif "sudo" in raw_prompt.lower():
+        title = "Administrator Privileges Required"
+
+    result = {"secret": None}
+
+    def _on_submit(_user, secret):
+        result["secret"] = secret
+        dlg.close_success()
+        Gtk.main_quit()
+
+    def _on_cancel():
+        result["secret"] = None
+        Gtk.main_quit()
+
+    dlg = MuaAuthDialog(
+        title=title,
+        message=message,
+        users=[cur_user],
+        icon_name=icon_name,
+        prompt_label="Password:",
+        submit_label="Authenticate",
+        on_submit=_on_submit,
+        on_cancel=_on_cancel,
+    )
+    Gtk.main()
+
+    if result["secret"] is None:
+        return 1
+    sys.stdout.write(result["secret"] + "\n")
+    sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

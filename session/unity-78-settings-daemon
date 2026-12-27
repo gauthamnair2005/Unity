@@ -24,6 +24,7 @@ XSETTINGSD_CFG = os.path.join(
 )
 
 POLKIT_AGENTS = [
+    os.path.join(PREFIX, "libexec", "unity-polkit-agent"),
     "/usr/libexec/polkit-mate-authentication-agent-1",
     "/usr/lib/x86_64-linux-gnu/polkit-mate/polkit-mate-authentication-agent-1",
     "/usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1",
