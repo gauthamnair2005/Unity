@@ -1496,6 +1496,31 @@ class SettingsWindow(MuaWindow):
         self._accent_info_lbl = Gtk.Label(xalign=0)
         self._accent_info_lbl.get_style_context().add_class("mua-dim")
 
+        def _sync_accent_icons_async(accent_hex):
+            script = "/opt/unity-7.8/libexec/unity-78-sync-icons"
+            if not os.path.isfile(script):
+                return
+            user_icons = os.path.expanduser("~/.local/share/icons/Unity-Mono-Flat")
+            def _worker():
+                try:
+                    subprocess.run(
+                        ["/usr/bin/python3", script, "--accent", accent_hex, user_icons],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=8,
+                        check=False,
+                    )
+                    subprocess.run(
+                        ["gtk-update-icon-cache", "-f", "-t", user_icons],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=6,
+                        check=False,
+                    )
+                except Exception:
+                    pass
+            threading.Thread(target=_worker, daemon=True).start()
+
         def _apply_accent(mode, hex_col=None, toast=True):
             use_mode = "chameleon" if mode == "chameleon" else "custom"
             self._save_tweak("accent_mode", use_mode)
@@ -1504,6 +1529,7 @@ class SettingsWindow(MuaWindow):
             self.chameleon.set_accent(use_mode, hex_col)
             eff = self.chameleon.accent_hex
             update_mua_accent_css(eff, sync_gtk3=True)
+            _sync_accent_icons_async(eff)
             if use_mode == "chameleon":
                 self._accent_info_lbl.set_text(
                     f"Active Accent: Chameleon Adaptive ({eff}) — sliders, switches & buttons follow your wallpaper"
