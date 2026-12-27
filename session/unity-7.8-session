@@ -72,11 +72,8 @@ fi
 # Stop any lingering graphical units from Host Unity 7.7 or Bleeding Edge Legacy
 systemctl --user stop graphical-session.target graphical-session-pre.target   unity-session.target unity-legacy-session.target unity7.service unity-panel-service.service   hud.service indicator-application.service indicator-bluetooth.service   indicator-datetime.service indicator-keyboard.service indicator-power.service   indicator-printers.service indicator-session.service indicator-sound.service   2>/dev/null || true
 
-for unit in $(systemctl --user --no-legend --state=failed list-units | awk '{print $1}'); do
-  if [[ "$(systemctl --user show -p PartOf --value "$unit" 2>/dev/null)" == "graphical-session.target" ]]; then
-    systemctl --user reset-failed "$unit" 2>/dev/null || true
-  fi
-done
+# Clear any start-limit-hit / failed unit state left over from a fast Ctrl+Alt+Backspace logout
+systemctl --user reset-failed 2>/dev/null || true
 
 systemctl --user daemon-reload
 
@@ -91,7 +88,7 @@ if [[ -z "$CUR_WM_THEME" ]] || [[ "$CUR_WM_THEME" == Yaru* ]] || [[ "$CUR_WM_THE
 fi
 CUR_ICON="$(gsettings get org.gnome.desktop.interface icon-theme 2>/dev/null | tr -d "'")"
 if [[ -z "$CUR_ICON" ]] || [[ "$CUR_ICON" == Yaru* ]] || [[ "$CUR_ICON" == "Adwaita" ]]; then
-  gsettings set org.gnome.desktop.interface icon-theme 'Humanity' 2>/dev/null || true
+  gsettings set org.gnome.desktop.interface icon-theme 'ubuntu-mono-dark' 2>/dev/null || true
 fi
 
 # Register native generic apps (Files, Text Editor, Archive Manager, Media Player, Terminal) as defaults

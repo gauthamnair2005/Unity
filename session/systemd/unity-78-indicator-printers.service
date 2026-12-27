@@ -1,4 +1,5 @@
 [Unit]
+StartLimitIntervalSec=0
 Description=Unity 7.8 Indicator (printers)
 PartOf=graphical-session.target
 Before=unity-78-panel-service.service

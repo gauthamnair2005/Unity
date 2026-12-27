@@ -1,4 +1,5 @@
 [Unit]
+StartLimitIntervalSec=0
 Description=Unity 7.8 Native Network Indicator (AppIndicator3 + libnm)
 PartOf=graphical-session.target
 After=unity-78-panel-service.service unity-78-indicator-application.service

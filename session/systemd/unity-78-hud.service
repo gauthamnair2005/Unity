@@ -1,4 +1,5 @@
 [Unit]
+StartLimitIntervalSec=0
 Description=Unity 7.8 HUD Service
 PartOf=graphical-session.target
 After=unity-78-panel-service.service bamfdaemon.service unity-78-window-stack-bridge.service

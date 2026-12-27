@@ -608,6 +608,11 @@ pub fn run_drm(host_unity: bool) -> anyhow::Result<()> {
     }
 
     prefs_running.store(false, Ordering::SeqCst);
+    // Stop unity-78-session.target cleanly BEFORE killing Xwayland so X11 services
+    // (unity-settings-daemon, panel-service, indicators) don't crash-loop into start-limit-hit!
+    let _ = Command::new("systemctl")
+        .args(["--user", "stop", "unity-78-session.target", "graphical-session.target"])
+        .status();
     if let Some(mut ch) = unity_session_child {
         let _ = ch.kill();
     }
