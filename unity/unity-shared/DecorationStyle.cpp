@@ -34,7 +34,6 @@
 
 #include "GtkUtils.h"
 #include "ThemeSettings.h"
-#include "WindowManager.h"
 
 namespace unity
 {
@@ -192,22 +191,11 @@ bool ReadRootWallpaperRGB(double& out_r, double& out_g, double& out_b)
 
 bool IsLightChameleonSurface()
 {
-  nux::Color const& avg = WindowManager::Default().average_color();
-  double avg_lum = 0.2126 * avg.red + 0.7152 * avg.green + 0.0722 * avg.blue;
-  if (avg_lum > 0.50)
-    return true;
-
   double rr = 0.0, rg = 0.0, rb = 0.0;
   if (ReadRootWallpaperRGB(rr, rg, rb))
   {
-    auto ov = [](double base, double blend) {
-      return (base < 0.5) ? (2.0 * base * blend) : (1.0 - 2.0 * (1.0 - base) * (1.0 - blend));
-    };
-    double er = ov(rr, avg.red) * 0.90;
-    double eg = ov(rg, avg.green) * 0.90;
-    double eb = ov(rb, avg.blue) * 0.90;
-    double eff_lum = 0.2126 * er + 0.7152 * eg + 0.0722 * eb;
-    if (eff_lum > 0.54)
+    double raw_lum = 0.2126 * rr + 0.7152 * rg + 0.0722 * rb;
+    if (raw_lum > 0.70)
       return true;
   }
   return false;
@@ -295,16 +283,6 @@ struct Style::Impl
     signals_.Add<void, GSettings*, const gchar*>(usettings_, "changed::" + GRAB_WAIT_KEY, [this] (GSettings*, const gchar*) {
       parent_->grab_wait = g_settings_get_uint(usettings_, GRAB_WAIT_KEY.c_str());
     });
-
-    light_surface_ = IsLightChameleonSurface();
-    connections_.Add(WindowManager::Default().average_color.changed.connect([this] (nux::Color const&) {
-      bool now_light = IsLightChameleonSurface();
-      if (now_light != light_surface_)
-      {
-        light_surface_ = now_light;
-        parent_->theme.changed.emit(parent_->theme());
-      }
-    }));
   }
 
   void UpdateThemedValues()
@@ -843,7 +821,6 @@ struct Style::Impl
   unsigned title_indent_;
   unsigned title_fade_;
   unsigned glow_size_;
-  bool light_surface_;
 };
 
 Style::Ptr const& Style::Get()
