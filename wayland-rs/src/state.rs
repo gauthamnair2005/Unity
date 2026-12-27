@@ -131,6 +131,7 @@ pub struct UnityState {
     pub hosted_x_auth: Option<String>,
     pub host_xwl_has_pointer: bool,
     pub host_pointer_reenter: bool,
+    pub last_pointer_reenter_try: Instant,
     pub cursor_status: CursorImageStatus,
     pub led_caps: bool,
     pub led_num: bool,
@@ -239,6 +240,7 @@ impl UnityState {
             hosted_x_auth: None,
             host_xwl_has_pointer: false,
             host_pointer_reenter: true,
+            last_pointer_reenter_try: Instant::now() - Duration::from_secs(2),
             cursor_status: CursorImageStatus::default_named(),
             led_caps: false,
             led_num: false,
@@ -335,13 +337,19 @@ impl UnityState {
             }
         }
 
-        if self.host_unity_mode && !self.host_xwl_has_pointer && self.start_time.elapsed() >= Duration::from_millis(800) {
-            if !self.space.elements().next().is_none() {
-                self.host_xwl_has_pointer = true;
-                self.host_pointer_reenter = true;
-                let t = self.start_time.elapsed().as_millis() as u32;
-                self.update_pointer(self.pointer_pos.x, self.pointer_pos.y, t);
-            }
+        // Closed-loop Xwayland pointer handshake:
+        // Never assume Xwayland bound wl_pointer after an arbitrary fixed timeout (cold boots vary!).
+        // Keep sending a clean leave+enter every 350ms until Xwayland acknowledges wl_pointer.enter
+        // by calling wl_pointer.set_cursor (which flips host_xwl_has_pointer = true in cursor_image).
+        if self.host_unity_mode
+            && !self.host_xwl_has_pointer
+            && self.last_pointer_reenter_try.elapsed() >= Duration::from_millis(350)
+            && self.space.elements().next().is_some()
+        {
+            self.last_pointer_reenter_try = Instant::now();
+            self.host_pointer_reenter = true;
+            let t = self.start_time.elapsed().as_millis() as u32;
+            self.update_pointer(self.pointer_pos.x, self.pointer_pos.y, t);
         }
 
         if self.last_status_tick.elapsed() >= Duration::from_secs(2) {
@@ -1079,13 +1087,15 @@ impl UnityState {
 
                 if self.host_unity_mode {
                     // Ensure Xwayland has received a real wl_pointer.enter BEFORE forwarding clicks!
-                    let need_focus = self.host_pointer_reenter
+                    let need_focus = !self.host_xwl_has_pointer
+                        || self.host_pointer_reenter
                         || self
                             .seat
                             .get_pointer()
                             .map(|p| p.current_focus().is_none())
                             .unwrap_or(false);
                     if need_focus {
+                        self.host_pointer_reenter = true;
                         self.update_pointer(self.pointer_pos.x, self.pointer_pos.y, time);
                     }
                 }
@@ -1683,11 +1693,10 @@ impl SeatHandler for UnityState {
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
         self.cursor_status = image;
-        // Xwayland calls wl_pointer.set_cursor immediately after binding wl_pointer;
-        // trigger a fresh wl_pointer.enter on the next motion/click so xwl_seat->focus_window is set!
-        if self.host_unity_mode && !self.host_xwl_has_pointer {
+        // Xwayland only calls wl_pointer.set_cursor AFTER binding wl_pointer and receiving
+        // wl_pointer.enter — once this fires, the pointer handshake is confirmed complete!
+        if self.host_unity_mode {
             self.host_xwl_has_pointer = true;
-            self.host_pointer_reenter = true;
         }
     }
 }

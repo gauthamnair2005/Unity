@@ -556,6 +556,8 @@ pub fn run_drm(host_unity: bool) -> anyhow::Result<()> {
             let _ = libinput_handle.resume();
             pending_vblank = false;
             state.leds_dirty = true;
+            state.host_xwl_has_pointer = false;
+            state.host_pointer_reenter = true;
         }
 
         if vblank_arrived.swap(false, Ordering::SeqCst) {
