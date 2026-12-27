@@ -26,6 +26,7 @@
 #include <NuxGraphics/CairoGraphics.h>
 #include <NuxGraphics/GraphicsEngine.h>
 
+#include <UnityCore/ConnectionManager.h>
 #include <UnityCore/IndicatorEntry.h>
 #include <UnityCore/GLibWrapper.h>
 
@@ -131,7 +132,7 @@ private:
   int padding_;
 
   EMConverter::Ptr cv_;
-  sigc::connection avg_color_conn_;
+  connection::Wrapper avg_color_conn_;
 };
 
 }

@@ -125,6 +125,18 @@ class SessionManagerBridge:
 
 
 def main():
+    if len(sys.argv) > 1:
+        arg = sys.argv[1]
+        if arg in ("--logout", "logout"):
+            _do_logout()
+            return
+        if arg in ("--reboot", "reboot"):
+            _do_reboot()
+            return
+        if arg in ("--shutdown", "--poweroff", "shutdown", "poweroff"):
+            _do_shutdown()
+            return
+
     loop = GLib.MainLoop()
     bridge = SessionManagerBridge()
     node_info = Gio.DBusNodeInfo.new_for_xml(INTROSPECTION_XML)

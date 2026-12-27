@@ -9,6 +9,7 @@ Environment=LD_LIBRARY_PATH=/opt/unity-7.8/lib
 Environment=XDG_DATA_DIRS=/opt/unity-7.8/share:/usr/share/ubuntu:/usr/local/share:/usr/share:/var/lib/snapd/desktop:/var/lib/flatpak/exports/share
 ExecStartPre=-/usr/bin/pkill -x nemo-desktop
 ExecStart=/opt/unity-7.8/libexec/unity-desktop
+ExecStartPost=-/bin/sh -c 'sleep 3 && /usr/bin/pkill -x nemo-desktop || true'
 Restart=on-failure
 RestartSec=2
 
