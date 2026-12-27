@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
 """
-Unity 7.8.1 Multi-Finger Touchpad Gestures Daemon (3-Finger & 4-Finger, Windows-style)
-Works across BOTH Native Wayland (via Unity 7.8.1 Wayland IPC socket) and X11 (Compiz D-Bus / xdotool).
-Also supports `--trigger <action>` for direct invocation from labwc rc.xml / Unity Tweak Tool!
+Unity 7.8.1 Multi-Finger Touchpad Gestures Daemon (3-Finger & 4-Finger)
+- Primary X11/XWayland backend: Native XInput2 2.4 (`XI_GestureSwipe*` & `XI_GesturePinch*`)
+  via `libXi.so.6` — requires ZERO `input` group membership and ZERO `libinput-tools` CLI!
+- Native X11/Compiz action dispatcher via `libXtst.so.6` (`XTestFakeKeyEvent`) — requires ZERO
+  `xdotool` and ZERO Compiz D-Bus plugin!
+- Fallback backend: `libinput debug-events` (if XInput2 2.4 is unavailable).
+- Native Wayland backend: Unity 7.8.1 Wayland IPC socket (`unity-78-wl.sock`).
+- Also supports `--trigger <action>` for direct invocation from Settings / scripts.
 """
 
+import ctypes
 import json
 import os
 import re
@@ -33,12 +39,15 @@ DEFAULTS = {
 }
 
 config = dict(DEFAULTS)
+_cfg_mtime = 0.0
 
 
 def load_config(*_):
-    global config
+    global config, _cfg_mtime
     config = dict(DEFAULTS)
     try:
+        st = os.stat(CFG_PATH)
+        _cfg_mtime = st.st_mtime
         with open(CFG_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
             if isinstance(data, dict):
@@ -46,6 +55,78 @@ def load_config(*_):
                     config[k] = str(v)
     except Exception:
         pass
+
+
+def _maybe_reload_config():
+    try:
+        mt = os.stat(CFG_PATH).st_mtime
+        if mt != _cfg_mtime:
+            load_config()
+    except Exception:
+        pass
+
+
+# ---------- Native X11 XTest Key Synthesis (zero xdotool / compiz-dbus deps) ----------
+
+XK_Tab = 0xFF09
+XK_Left = 0xFF51
+XK_Right = 0xFF53
+XK_Shift_L = 0xFFE1
+XK_Control_L = 0xFFE3
+XK_Alt_L = 0xFFE9
+XK_Super_L = 0xFFEB
+XK_d = 0x0064
+XK_s = 0x0073
+XK_w = 0x0077
+
+_X11_SEND = None
+_XTST_SEND = None
+_DPY_SEND = None
+
+
+def _get_xtest():
+    global _X11_SEND, _XTST_SEND, _DPY_SEND
+    if _DPY_SEND:
+        return _X11_SEND, _XTST_SEND, _DPY_SEND
+    try:
+        x11 = ctypes.CDLL("libX11.so.6")
+        xtst = ctypes.CDLL("libXtst.so.6")
+        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        x11.XKeysymToKeycode.restype = ctypes.c_uint
+        x11.XFlush.argtypes = [ctypes.c_void_p]
+        x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        xtst.XTestFakeKeyEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+        xtst.XTestFakeKeyEvent.restype = ctypes.c_int
+        dpy = x11.XOpenDisplay(None)
+        if dpy:
+            _X11_SEND, _XTST_SEND, _DPY_SEND = x11, xtst, dpy
+            return x11, xtst, dpy
+    except Exception:
+        pass
+    return None, None, None
+
+
+def _send_x11_keys(keysyms):
+    """Press all keysyms in order, hold briefly, then release in reverse order via XTest."""
+    x11, xtst, dpy = _get_xtest()
+    if not dpy:
+        return False
+    codes = []
+    for ks in keysyms:
+        kc = x11.XKeysymToKeycode(dpy, ks)
+        if not kc:
+            return False
+        codes.append(kc)
+    for kc in codes:
+        xtst.XTestFakeKeyEvent(dpy, kc, 1, 0)
+    x11.XFlush(dpy)
+    time.sleep(0.03)
+    for kc in reversed(codes):
+        xtst.XTestFakeKeyEvent(dpy, kc, 0, 0)
+    x11.XSync(dpy, 0)
+    return True
 
 
 def send_wl_ipc(cmd: str) -> bool:
@@ -61,84 +142,304 @@ def send_wl_ipc(cmd: str) -> bool:
         return False
 
 
+ACTION_KEY_MAP = {
+    "toggle-dash": [XK_Super_L],
+    "toggle-hud": [XK_Alt_L],
+    "expo": [XK_Super_L, XK_s],
+    "overview": [XK_Super_L, XK_w],
+    "show-desktop": [XK_Control_L, XK_Super_L, XK_d],
+    "desktop-next": [XK_Control_L, XK_Alt_L, XK_Right],
+    "desktop-prev": [XK_Control_L, XK_Alt_L, XK_Left],
+    "next-window": [XK_Alt_L, XK_Tab],
+    "prev-window": [XK_Alt_L, XK_Shift_L, XK_Tab],
+}
+
+
 def dispatch_action(action: str):
     if not action or action == "none":
         return
 
-    is_wayland = os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland" or bool(os.environ.get("WAYLAND_DISPLAY"))
+    is_wayland = (
+        os.environ.get("UNITY_78_WAYLAND_HOSTED") == "1"
+        or (os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland" and not os.environ.get("DISPLAY"))
+    )
 
     if is_wayland:
-        if action == "toggle-dash":
-            send_wl_ipc("toggle-dash")
-            return
-        if action == "toggle-hud":
-            send_wl_ipc("toggle-hud")
-            return
         if action in ("expo", "overview"):
             send_wl_ipc("toggle-overview")
             return
-        if action in ("desktop-next", "desktop-prev", "show-desktop", "next-window", "prev-window"):
+        if action in ("toggle-dash", "toggle-hud", "desktop-next", "desktop-prev", "show-desktop", "next-window", "prev-window"):
             send_wl_ipc(action)
             return
 
-    # X11 / Compiz dispatch via D-Bus + xdotool fallback
+    # Native X11 / Compiz dispatch via XTest (instant, zero external CLI/dbus plugin deps)
+    combo = ACTION_KEY_MAP.get(action)
+    if combo and _send_x11_keys(combo):
+        return
+
+    # Fallback D-Bus for Dash/HUD if XTest unavailable
     if action == "toggle-dash":
         subprocess.Popen(["gdbus", "call", "--session", "--dest", "com.canonical.Unity",
                           "--object-path", "/com/canonical/Unity/Dash",
                           "--method", "com.canonical.Unity.Dash.Toggle"],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return
-    if action == "toggle-hud":
+    elif action == "toggle-hud":
         subprocess.Popen(["gdbus", "call", "--session", "--dest", "com.canonical.Unity",
                           "--object-path", "/com/canonical/Unity/Hud",
                           "--method", "com.canonical.Unity.Hud.Toggle"],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return
-    if action == "expo":
-        subprocess.Popen(["gdbus", "call", "--session", "--dest", "org.freedesktop.compiz",
-                          "--object-path", "/org/freedesktop/compiz/expo/screen0/expo_key",
-                          "--method", "org.freedesktop.compiz.activate", "root", "int32:0"],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return
-    if action == "overview":
-        subprocess.Popen(["gdbus", "call", "--session", "--dest", "org.freedesktop.compiz",
-                          "--object-path", "/org/freedesktop/compiz/scale/screen0/initiate_key",
-                          "--method", "org.freedesktop.compiz.activate", "root", "int32:0"],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return
-    if action == "show-desktop":
-        subprocess.Popen(["gdbus", "call", "--session", "--dest", "org.freedesktop.compiz",
-                          "--object-path", "/org/freedesktop/compiz/core/screen0/show_desktop_key",
-                          "--method", "org.freedesktop.compiz.activate", "root", "int32:0"],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return
-    if action == "desktop-next":
-        subprocess.Popen(["gdbus", "call", "--session", "--dest", "org.freedesktop.compiz",
-                          "--object-path", "/org/freedesktop/compiz/wall/screen0/right_key",
-                          "--method", "org.freedesktop.compiz.activate", "root", "int32:0"],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return
-    if action == "desktop-prev":
-        subprocess.Popen(["gdbus", "call", "--session", "--dest", "org.freedesktop.compiz",
-                          "--object-path", "/org/freedesktop/compiz/wall/screen0/left_key",
-                          "--method", "org.freedesktop.compiz.activate", "root", "int32:0"],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return
-    if action == "next-window" and shutil.which("xdotool"):
-        subprocess.Popen(["xdotool", "key", "Alt+Tab"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return
-    if action == "prev-window" and shutil.which("xdotool"):
-        subprocess.Popen(["xdotool", "key", "Alt+Shift+Tab"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return
 
 
-def run_daemon():
-    signal.signal(signal.SIGHUP, load_config)
-    load_config()
+# ---------- Native XInput2 2.4 Gesture Listener ----------
 
+XI_GesturePinchBegin = 27
+XI_GesturePinchUpdate = 28
+XI_GesturePinchEnd = 29
+XI_GestureSwipeBegin = 30
+XI_GestureSwipeUpdate = 31
+XI_GestureSwipeEnd = 32
+XIGestureEventCancelled = 1 << 0
+GenericEvent = 35
+XIAllMasterDevices = 1
+
+
+class _XIEventMask(ctypes.Structure):
+    _fields_ = [
+        ("deviceid", ctypes.c_int),
+        ("mask_len", ctypes.c_int),
+        ("mask", ctypes.POINTER(ctypes.c_ubyte)),
+    ]
+
+
+class _XGenericEventCookie(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("extension", ctypes.c_int),
+        ("evtype", ctypes.c_int),
+        ("cookie", ctypes.c_uint),
+        ("data", ctypes.c_void_p),
+    ]
+
+
+class _XEvent(ctypes.Union):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("xcookie", _XGenericEventCookie),
+        ("pad", ctypes.c_long * 24),
+    ]
+
+
+class _XIModifierState(ctypes.Structure):
+    _fields_ = [
+        ("base", ctypes.c_int),
+        ("latched", ctypes.c_int),
+        ("locked", ctypes.c_int),
+        ("effective", ctypes.c_int),
+    ]
+
+
+class _XIGroupState(ctypes.Structure):
+    _fields_ = [
+        ("base", ctypes.c_int),
+        ("latched", ctypes.c_int),
+        ("locked", ctypes.c_int),
+        ("effective", ctypes.c_int),
+    ]
+
+
+class _XIGestureSwipeEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("extension", ctypes.c_int),
+        ("evtype", ctypes.c_int),
+        ("time", ctypes.c_ulong),
+        ("deviceid", ctypes.c_int),
+        ("sourceid", ctypes.c_int),
+        ("detail", ctypes.c_int),
+        ("root", ctypes.c_ulong),
+        ("event", ctypes.c_ulong),
+        ("child", ctypes.c_ulong),
+        ("root_x", ctypes.c_double),
+        ("root_y", ctypes.c_double),
+        ("event_x", ctypes.c_double),
+        ("event_y", ctypes.c_double),
+        ("delta_x", ctypes.c_double),
+        ("delta_y", ctypes.c_double),
+        ("delta_unaccel_x", ctypes.c_double),
+        ("delta_unaccel_y", ctypes.c_double),
+        ("flags", ctypes.c_int),
+        ("mods", _XIModifierState),
+        ("group", _XIGroupState),
+    ]
+
+
+class _XIGesturePinchEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("extension", ctypes.c_int),
+        ("evtype", ctypes.c_int),
+        ("time", ctypes.c_ulong),
+        ("deviceid", ctypes.c_int),
+        ("sourceid", ctypes.c_int),
+        ("detail", ctypes.c_int),
+        ("root", ctypes.c_ulong),
+        ("event", ctypes.c_ulong),
+        ("child", ctypes.c_ulong),
+        ("root_x", ctypes.c_double),
+        ("root_y", ctypes.c_double),
+        ("event_x", ctypes.c_double),
+        ("event_y", ctypes.c_double),
+        ("delta_x", ctypes.c_double),
+        ("delta_y", ctypes.c_double),
+        ("delta_unaccel_x", ctypes.c_double),
+        ("delta_unaccel_y", ctypes.c_double),
+        ("scale", ctypes.c_double),
+        ("delta_angle", ctypes.c_double),
+        ("flags", ctypes.c_int),
+        ("mods", _XIModifierState),
+        ("group", _XIGroupState),
+    ]
+
+
+def run_xinput2_daemon() -> bool:
+    """Listen for native XInput2 2.4 multi-finger touchpad gestures on root window."""
+    if not os.environ.get("DISPLAY"):
+        return False
+    try:
+        x11 = ctypes.CDLL("libX11.so.6")
+        xi = ctypes.CDLL("libXi.so.6")
+    except Exception:
+        return False
+
+    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+    x11.XDefaultRootWindow.restype = ctypes.c_ulong
+    x11.XQueryExtension.argtypes = [
+        ctypes.c_void_p, ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+    ]
+    x11.XQueryExtension.restype = ctypes.c_int
+    x11.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.POINTER(_XEvent)]
+    x11.XGetEventData.argtypes = [ctypes.c_void_p, ctypes.POINTER(_XGenericEventCookie)]
+    x11.XGetEventData.restype = ctypes.c_int
+    x11.XFreeEventData.argtypes = [ctypes.c_void_p, ctypes.POINTER(_XGenericEventCookie)]
+    x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+
+    xi.XIQueryVersion.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
+    xi.XIQueryVersion.restype = ctypes.c_int
+    xi.XISelectEvents.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(_XIEventMask), ctypes.c_int]
+    xi.XISelectEvents.restype = ctypes.c_int
+
+    dpy = x11.XOpenDisplay(None)
+    if not dpy:
+        return False
+
+    opcode = ctypes.c_int(0)
+    first_ev = ctypes.c_int(0)
+    first_err = ctypes.c_int(0)
+    if not x11.XQueryExtension(dpy, b"XInputExtension", ctypes.byref(opcode), ctypes.byref(first_ev), ctypes.byref(first_err)):
+        return False
+
+    maj = ctypes.c_int(2)
+    minv = ctypes.c_int(4)
+    if xi.XIQueryVersion(dpy, ctypes.byref(maj), ctypes.byref(minv)) != 0:
+        return False
+    if (maj.value, minv.value) < (2, 4):
+        return False
+
+    root = x11.XDefaultRootWindow(dpy)
+    mask_buf = (ctypes.c_ubyte * 8)()
+    for ev_id in (
+        XI_GesturePinchBegin, XI_GesturePinchUpdate, XI_GesturePinchEnd,
+        XI_GestureSwipeBegin, XI_GestureSwipeUpdate, XI_GestureSwipeEnd,
+    ):
+        mask_buf[ev_id >> 3] |= (1 << (ev_id & 7))
+    em = _XIEventMask(XIAllMasterDevices, 8, mask_buf)
+    if xi.XISelectEvents(dpy, root, ctypes.byref(em), 1) != 0:
+        return False
+    x11.XSync(dpy, 0)
+
+    print(f"unity-78-gestures: active on XInput2 {maj.value}.{minv.value} (3/4-finger swipe & pinch ready)", flush=True)
+
+    swipe_fingers = 0
+    dx_sum = 0.0
+    dy_sum = 0.0
+    pinch_scale = 1.0
+    pinch_fingers = 0
+    ev = _XEvent()
+
+    while True:
+        x11.XNextEvent(dpy, ctypes.byref(ev))
+        if ev.type != GenericEvent or ev.xcookie.extension != opcode.value:
+            continue
+        if not x11.XGetEventData(dpy, ctypes.byref(ev.xcookie)):
+            continue
+        try:
+            _maybe_reload_config()
+            if config.get("enabled", "true").lower() == "false":
+                continue
+
+            evtype = ev.xcookie.evtype
+            if evtype == XI_GestureSwipeBegin:
+                ge = ctypes.cast(ev.xcookie.data, ctypes.POINTER(_XIGestureSwipeEvent)).contents
+                swipe_fingers = int(ge.detail)
+                dx_sum = 0.0
+                dy_sum = 0.0
+            elif evtype == XI_GestureSwipeUpdate:
+                ge = ctypes.cast(ev.xcookie.data, ctypes.POINTER(_XIGestureSwipeEvent)).contents
+                swipe_fingers = int(ge.detail)
+                dx_sum += float(ge.delta_x)
+                dy_sum += float(ge.delta_y)
+            elif evtype == XI_GestureSwipeEnd:
+                ge = ctypes.cast(ev.xcookie.data, ctypes.POINTER(_XIGestureSwipeEvent)).contents
+                cancelled = bool(ge.flags & XIGestureEventCancelled)
+                fingers = swipe_fingers or int(ge.detail)
+                if not cancelled and fingers in (3, 4):
+                    if abs(dx_sum) >= 28.0 or abs(dy_sum) >= 28.0:
+                        if abs(dx_sum) > abs(dy_sum):
+                            direction = "right" if dx_sum > 0 else "left"
+                        else:
+                            direction = "down" if dy_sum > 0 else "up"
+                        key = f"swipe_{fingers}_{direction}"
+                        dispatch_action(config.get(key, "none"))
+                swipe_fingers = 0
+                dx_sum = 0.0
+                dy_sum = 0.0
+            elif evtype == XI_GesturePinchBegin:
+                ge = ctypes.cast(ev.xcookie.data, ctypes.POINTER(_XIGesturePinchEvent)).contents
+                pinch_fingers = int(ge.detail)
+                pinch_scale = 1.0
+            elif evtype == XI_GesturePinchUpdate:
+                ge = ctypes.cast(ev.xcookie.data, ctypes.POINTER(_XIGesturePinchEvent)).contents
+                pinch_scale = float(ge.scale)
+            elif evtype == XI_GesturePinchEnd:
+                ge = ctypes.cast(ev.xcookie.data, ctypes.POINTER(_XIGesturePinchEvent)).contents
+                cancelled = bool(ge.flags & XIGestureEventCancelled)
+                if not cancelled and pinch_fingers >= 3:
+                    if pinch_scale < 0.78:
+                        dispatch_action(config.get("pinch_in", "none"))
+                    elif pinch_scale > 1.28:
+                        dispatch_action(config.get("pinch_out", "none"))
+                pinch_scale = 1.0
+                pinch_fingers = 0
+        finally:
+            x11.XFreeEventData(dpy, ctypes.byref(ev.xcookie))
+
+
+def run_libinput_fallback():
     libinput = shutil.which("libinput")
     if not libinput:
-        print("unity-78-gestures: 'libinput' CLI not installed; standing by for --trigger calls.", flush=True)
+        print("unity-78-gestures: neither XInput2 2.4 nor 'libinput' CLI available; standing by for --trigger calls.", flush=True)
         while True:
             time.sleep(3600)
 
@@ -159,7 +460,8 @@ def run_daemon():
     re_pinch_upd = re.compile(r"GESTURE_PINCH_UPDATE\s+\S+\s+\d+\s+[-\d.]+/[-\d.]+\s+\([^)]+\)\s+([-\d.]+)")
 
     for line in proc.stdout:
-        if config.get("enabled", "true") == "false":
+        _maybe_reload_config()
+        if config.get("enabled", "true").lower() == "false":
             continue
         if "GESTURE_SWIPE_BEGIN" in line:
             m = re_swipe_begin.search(line)
@@ -199,13 +501,18 @@ def run_daemon():
             pinch_scale = 1.0
 
 
+def run_daemon():
+    signal.signal(signal.SIGHUP, load_config)
+    load_config()
+    if not run_xinput2_daemon():
+        run_libinput_fallback()
+
+
 if __name__ == "__main__":
     if len(sys.argv) >= 3 and sys.argv[1] == "--trigger":
         load_config()
         dispatch_action(sys.argv[2])
     elif os.environ.get("UNITY_78_WAYLAND_HOSTED") == "1":
-        # Native Rust Wayland compositor handles libinput 3/4-finger gestures directly;
-        # idle quietly so gestures are never double-fired.
         while True:
             time.sleep(3600)
     else:
