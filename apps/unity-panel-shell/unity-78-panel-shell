@@ -1654,7 +1654,7 @@ class ControlCenterPopup(BaseGlassPopup):
             ("Lock", "system-lock-screen-symbolic", lambda: self._session_action("lock")),
             ("Suspend", "media-playback-pause-symbolic", lambda: self._session_action("suspend")),
             ("Log Out", "system-log-out-symbolic", lambda: self._session_action("logout")),
-            ("Restart", "view-refresh-symbolic", lambda: self._session_action("reboot")),
+            ("Restart", "system-reboot-symbolic", lambda: self._session_action("reboot")),
             ("Shut Down", "system-shutdown-symbolic", lambda: self._session_action("poweroff")),
         ]
         for idx, (lbl, ic, cb) in enumerate(actions):
