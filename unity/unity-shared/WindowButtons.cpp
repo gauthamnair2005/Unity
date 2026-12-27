@@ -253,6 +253,7 @@ WindowButtons::WindowButtons()
   , controlled_window(0)
   , opacity(1.0f, sigc::mem_fun(this, &WindowButtons::OpacitySetter))
   , focused(true)
+  , mua_dash_style_(false)
 {
   controlled_window.changed.connect(sigc::mem_fun(this, &WindowButtons::OnControlledWindowChanged));
   focused.changed.connect(sigc::hide(sigc::mem_fun(this, &WindowButtons::QueueDraw)));
@@ -561,6 +562,21 @@ void WindowButtons::OnSpreadTerminate()
   ResetNormalButtonState();
 }
 
+void WindowButtons::SetMuaDashStyle(bool enabled)
+{
+  if (mua_dash_style_ == enabled)
+    return;
+
+  mua_dash_style_ = enabled;
+
+  if (active_overlay_.empty() && !WindowManager::Default().IsScaleActive())
+  {
+    ResetNormalButtonState();
+    QueueRelayout();
+    QueueDraw();
+  }
+}
+
 void WindowButtons::ResetNormalButtonState()
 {
   WindowManager& wm = WindowManager::Default();
@@ -586,7 +602,7 @@ void WindowButtons::ResetNormalButtonState()
     if (button->GetType() == panel::WindowButtonType::MAXIMIZE)
       maximize_button = button;
 
-    button->overlay_mode = false;
+    button->overlay_mode = mua_dash_style_;
   }
 
   if (restore_button && maximize_button)

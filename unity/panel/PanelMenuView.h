@@ -61,6 +61,7 @@ public:
 
   virtual void OverlayShown();
   virtual void OverlayHidden();
+  void SetMuaGlassMode(bool active);
 
 protected:
   std::string GetName() const;
@@ -191,6 +192,7 @@ private:
   bool ignore_menu_visibility_;
   bool integrated_menus_;
   bool always_show_menus_;
+  bool mua_glass_active_;
 
   nux::Geometry monitor_geo_;
   const std::string desktop_name_;

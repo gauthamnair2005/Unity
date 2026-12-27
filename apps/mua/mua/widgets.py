@@ -258,7 +258,8 @@ class MuaWindow(Gtk.ApplicationWindow):
         self.menubar = Gtk.MenuBar()
         self._root_box.pack_start(self.menubar, False, False, 0)
 
-        # Authentic Unity 7 Dash frameless glass control bar (exact Close/Minimize/Maximize SVGs)
+        # Authentic Unity 7 Dash frameless glass control bar (windowed only; merges into Unity Top Panel when maximized!)
+        self._header_ev = None
         self.header_box = None
         self.btn_close = None
         self.btn_min = None
@@ -280,7 +281,7 @@ class MuaWindow(Gtk.ApplicationWindow):
             self.btn_max = MuaDashButton(
                 "maximize",
                 on_click=self.toggle_maximize,
-                tooltip="Maximize / Chameleon Glass Fullscreen (F11)",
+                tooltip="Maximize & Merge into Chameleon Top Panel (F11)",
             )
 
             btn_row.pack_start(self.btn_close, False, False, 0)
@@ -298,6 +299,7 @@ class MuaWindow(Gtk.ApplicationWindow):
 
             ev.add(hdr)
             self._root_box.pack_start(ev, False, False, 0)
+            self._header_ev = ev
             self.header_box = hdr
 
         # Main content area
@@ -321,19 +323,15 @@ class MuaWindow(Gtk.ApplicationWindow):
         if is_max != self._is_maximized:
             self._is_maximized = is_max
             self._radius = 0.0 if is_max else self._base_radius
+            # Native Unity 7 panel-merge: hide in-window titlebar & controls when maximized
+            # because Unity's Chameleon Glass Top Panel takes over title + Dash buttons + Global Menu!
+            if self._header_ev is not None:
+                if is_max:
+                    self._header_ev.hide()
+                else:
+                    self._header_ev.show_all()
             if self.btn_max is not None:
                 self.btn_max.set_kind("unmaximize" if is_max else "maximize")
-                self.btn_max.set_tooltip_text(
-                    "Restore Windowed Glass (F11)" if is_max else "Maximize / Chameleon Glass Fullscreen (F11)"
-                )
-            if self.header_box is not None:
-                sc = self.header_box.get_style_context()
-                if is_max:
-                    sc.remove_class("mua-header")
-                    sc.add_class("mua-header-max")
-                else:
-                    sc.remove_class("mua-header-max")
-                    sc.add_class("mua-header")
             self.queue_draw()
         return False
 

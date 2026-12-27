@@ -46,6 +46,7 @@ public:
 
   bool IsMouseOwner();
   void UpdateDPIChanged();
+  void SetMuaDashStyle(bool enabled);
   virtual nux::Area* FindAreaUnderMouse(const nux::Point& mouse_pos, nux::NuxEventType event_type);
 
   sigc::signal<void> close_clicked;
@@ -75,6 +76,7 @@ private:
   bool OpacitySetter(double& target, double new_value);
   void OnMonitorChanged(int monitor);
 
+  bool mua_dash_style_;
   std::string active_overlay_;
   UBusManager ubus_manager_;
 };

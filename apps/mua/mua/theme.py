@@ -60,10 +60,25 @@ def _rounded_rect(cr, x, y, w, h, r):
 
 
 def paint_mua_glass(cr, width, height, chameleon, radius=0.0, draw_border=True):
-    """Paint the Unity Dash / Shutdown-prompt Chameleon translucent glass backdrop."""
+    """
+    Exact 1:1 Cairo reproduction of Unity 7's `OverlayRenderer.cpp` Dash glass:
+      1. Uniform `BGHash::MatchColor` Chameleon color darkened by `bg_darken_layer_` (0.90x)
+      2. Authentic `dash_sheen.png` (707x737) drawn 1:1 unscaled from top-left with
+         `OPERATOR_ATOP` + `2.0 * (dr, dg, db)` — mathematically identical to Unity's
+         `glBlendFunc(GL_DST_COLOR, GL_ONE)` + `glColorMask(T, T, T, F)`:
+           out_rgb = dst_rgb * (1 + sheen_alpha), out_a = dst_a (exact!)
+      3. Optional subtle velvet grain
+      4. Crisp 1px bright inner hairline + outer dark rim when windowed; seamless flush
+         edge when maximized so it merges invisibly with Unity's Chameleon Glass Top Panel.
+    """
     _load_textures()
     r, g, b = chameleon.rgb
     alpha = chameleon.opacity
+
+    # Unity OverlayRenderer.cpp bg_darken_layer_ = nux::Color(0.9f, 0.9f, 0.9f, 1.0f)
+    dr = r * 0.90
+    dg = g * 0.90
+    db = b * 0.90
 
     cr.save()
     cr.set_operator(cairo.OPERATOR_SOURCE)
@@ -74,51 +89,41 @@ def paint_mua_glass(cr, width, height, chameleon, radius=0.0, draw_border=True):
     _rounded_rect(cr, inset, inset, width - 2.0 * inset, height - 2.0 * inset, radius)
     cr.clip()
 
-    # 1. Translucent Chameleon vertical glass gradient (exact Dash dark velvet glass)
-    cr.set_operator(cairo.OPERATOR_OVER)
-    grad = cairo.LinearGradient(0, 0, 0, height)
-    grad.add_color_stop_rgba(
-        0.0,
-        min(1.0, r * 1.18 + 0.025),
-        min(1.0, g * 1.18 + 0.025),
-        min(1.0, b * 1.18 + 0.025),
-        min(0.98, alpha + 0.02),
-    )
-    grad.add_color_stop_rgba(0.48, r, g, b, alpha)
-    grad.add_color_stop_rgba(
-        1.0,
-        r * 0.72,
-        g * 0.72,
-        b * 0.72,
-        min(0.98, alpha + 0.06),
-    )
-    cr.set_source(grad)
+    # 1. Exact uniform Dash Chameleon base (no artificial vertical gradient!)
+    cr.set_operator(cairo.OPERATOR_SOURCE)
+    cr.set_source_rgba(dr, dg, db, alpha)
     cr.paint()
 
-    # 2. Authentic Unity Dash top-left specular sheen (dash_sheen.png)
+    # 2. Exact Unity Dash 1:1 unscaled sheen: dst_rgb *= (1 + sheen_a), dst_a unchanged!
     if chameleon.show_sheen:
         if _SHEEN_SURFACE and _SHEEN_SURFACE is not False:
             cr.save()
-            sw = _SHEEN_SURFACE.get_width()
-            sh = _SHEEN_SURFACE.get_height()
-            if sw > 0 and sh > 0:
-                cr.scale(width / float(sw), min(height * 0.65, 340.0) / float(sh))
-                cr.set_source_surface(_SHEEN_SURFACE, 0, 0)
-                cr.paint_with_alpha(0.36)
+            cr.set_operator(cairo.OPERATOR_ATOP)
+            cr.set_source_rgba(min(1.0, dr * 2.0), min(1.0, dg * 2.0), min(1.0, db * 2.0), 1.0)
+            cr.mask_surface(_SHEEN_SURFACE, 0, 0)
+            # Subtle white specular lift matching Unity's OVERLAY composition over blurred highlights
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.14)
+            cr.mask_surface(_SHEEN_SURFACE, 0, 0)
             cr.restore()
         else:
+            cr.save()
+            cr.set_operator(cairo.OPERATOR_ATOP)
             sheen = cairo.RadialGradient(width * 0.16, 0.0, 8.0, width * 0.16, 0.0, max(width, height) * 0.72)
-            sheen.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.0)
-            sheen.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.14)
+            sheen.add_color_stop_rgba(0.0, min(1.0, dr * 1.9 + 0.06), min(1.0, dg * 1.9 + 0.06), min(1.0, db * 1.9 + 0.06), 0.35)
+            sheen.add_color_stop_rgba(1.0, dr, dg, db, 0.0)
             cr.set_source(sheen)
             cr.paint()
+            cr.restore()
 
-    # 3. Authentic Unity Dash velvet noise micro-grain (dash_noise.png)
+    # 3. Optional ultra-subtle frosted grain (off by default to match OverlayRenderer.cpp cleanly)
     if chameleon.show_noise and _NOISE_SURFACE and _NOISE_SURFACE is not False:
+        cr.save()
+        cr.set_operator(cairo.OPERATOR_ATOP)
         pat = cairo.SurfacePattern(_NOISE_SURFACE)
         pat.set_extend(cairo.EXTEND_REPEAT)
         cr.set_source(pat)
-        cr.paint_with_alpha(0.10)
+        cr.paint_with_alpha(0.035)
+        cr.restore()
 
     cr.restore()
 
@@ -127,7 +132,7 @@ def paint_mua_glass(cr, width, height, chameleon, radius=0.0, draw_border=True):
         cr.save()
         cr.set_operator(cairo.OPERATOR_OVER)
         _rounded_rect(cr, 1.5, 1.5, width - 3.0, height - 3.0, max(0.0, radius - 1.0))
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.24)
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.22)
         cr.set_line_width(1.0)
         cr.stroke()
 

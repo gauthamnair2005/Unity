@@ -1,8 +1,8 @@
 """
 MUA Chameleon Color Engine
 Tracks the active desktop wallpaper and Unity's _GNOME_BACKGROUND_REPRESENTATIVE_COLORS
-root property, tuning the extracted color using Unity 7's Dash/Shutdown dark-velvet
-Chameleon formula so MUA apps automatically match the Dash, HUD, and Launcher.
+root property, computing the EXACT same Chameleon color as Unity 7's `BGHash::MatchColor`
+(unity/unity-shared/BGHash.cpp) so MUA apps match the Dash, HUD, and Launcher 1:1.
 """
 
 import colorsys
@@ -15,34 +15,63 @@ import gi
 gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import GdkPixbuf, Gio, GLib, GObject
 
-# Fallback classic Ubuntu Unity Aubergine glass base
-DEFAULT_CHAMELEON_RGB = (0x2E / 255.0, 0x0C / 255.0, 0x24 / 255.0)
+# Exact 12-color Unity 7 BGHash Chameleon palette (unity/unity-shared/BGHash.cpp)
+UNITY_BGHASH_PALETTE = [
+    (0x54 / 255.0, 0x0E / 255.0, 0x44 / 255.0),
+    (0x6E / 255.0, 0x0B / 255.0, 0x2A / 255.0),
+    (0x84 / 255.0, 0x16 / 255.0, 0x17 / 255.0),
+    (0x84 / 255.0, 0x37 / 255.0, 0x1B / 255.0),
+    (0x86 / 255.0, 0x4D / 255.0, 0x20 / 255.0),
+    (0x85 / 255.0, 0x7F / 255.0, 0x31 / 255.0),
+    (0x1D / 255.0, 0x63 / 255.0, 0x31 / 255.0),
+    (0x11 / 255.0, 0x58 / 255.0, 0x2E / 255.0),
+    (0x0E / 255.0, 0x59 / 255.0, 0x55 / 255.0),
+    (0x19 / 255.0, 0x2B / 255.0, 0x59 / 255.0),
+    (0x1B / 255.0, 0x13 / 255.0, 0x4C / 255.0),
+    (0x2C / 255.0, 0x0D / 255.0, 0x46 / 255.0),
+]
+
+# Fallback classic Ubuntu Unity Aubergine glass base (unity::colors::Aubergine)
+DEFAULT_CHAMELEON_RGB = (0x2C / 255.0, 0x00 / 255.0, 0x1E / 255.0)
+DEFAULT_DASH_OPACITY = 0.78
 
 CHAMELEON_PRESETS = {
     "Live Wallpaper (Auto)": None,
-    "Unity Aubergine": (0.20, 0.06, 0.16),
-    "Ambiance Charcoal": (0.14, 0.13, 0.12),
-    "Midnight Slate": (0.09, 0.13, 0.20),
-    "Deep Ocean": (0.06, 0.16, 0.22),
-    "Forest Velvet": (0.07, 0.17, 0.12),
-    "Warm Espresso": (0.20, 0.11, 0.08),
+    "Unity Aubergine": (0x3D / 255.0, 0x07 / 255.0, 0x31 / 255.0),
+    "Ambiance Charcoal": (46 / 255.0, 52 / 255.0, 54 / 255.0),
+    "Midnight Slate": (0x0C / 255.0, 0x16 / 255.0, 0x30 / 255.0),
+    "Deep Ocean": (0x06 / 255.0, 0x2A / 255.0, 0x28 / 255.0),
+    "Forest Velvet": (0x08 / 255.0, 0x2B / 255.0, 0x16 / 255.0),
+    "Warm Espresso": (0x3F / 255.0, 0x19 / 255.0, 0x0B / 255.0),
 }
 
 
-def _tune_unity_chameleon(r, g, b):
+def _bghash_match_color(r, g, b):
     """
-    Replicates Unity 7's BGHash Dash/Shutdown glass toning:
-    preserves hue, keeps saturation tasteful (0.18..0.62), and locks value/brightness
-    into the signature deep translucent velvet range (0.13..0.24) so pure white
-    foreground text & silhouettes always remain razor-sharp and legible.
+    Exact 1:1 Python port of `unity::BGHash::MatchColor` (unity/unity-shared/BGHash.cpp):
+      - Grayscale (saturation < 0.08) -> rgb(46, 52, 54)
+      - Color -> snaps to closest hue in Unity's 12-color palette, then:
+          sat = min(base_sat, pal_sat); sat *= (2.0 - sat)
+          val = min(base_val, pal_val, 0.26)
     """
-    h, s, v = colorsys.rgb_to_hsv(r, g, b)
-    if s > 0.06:
-        s = max(0.22, min(0.66, s * 0.95 + 0.10))
-    else:
-        s = min(0.14, s)
-    v = max(0.13, min(0.24, 0.14 + v * 0.10))
-    return colorsys.hsv_to_rgb(h, s, v)
+    base_h, base_s, base_v = colorsys.rgb_to_hsv(r, g, b)
+    if base_s < 0.08:
+        return (46.0 / 255.0, 52.0 / 255.0, 54.0 / 255.0)
+
+    chosen = UNITY_BGHASH_PALETTE[0]
+    closest_diff = 200.0
+    for pal in UNITY_BGHASH_PALETTE:
+        pal_h, _, _ = colorsys.rgb_to_hsv(*pal)
+        diff = abs(base_h - pal_h)
+        if diff < closest_diff:
+            chosen = pal
+            closest_diff = diff
+
+    ch_h, ch_s, ch_v = colorsys.rgb_to_hsv(*chosen)
+    ch_s = min(base_s, ch_s)
+    ch_s *= (2.0 - ch_s)
+    ch_v = min(base_v, ch_v, 0.26)
+    return colorsys.hsv_to_rgb(ch_h, ch_s, ch_v)
 
 
 def _read_root_representative_color():
@@ -54,7 +83,6 @@ def _read_root_representative_color():
             text=True,
             timeout=1.0,
         )
-        # Format: _GNOME_BACKGROUND_REPRESENTATIVE_COLORS(STRING) = "rgb(119,33,111)"
         if "rgb(" in out:
             inner = out.split("rgb(", 1)[1].split(")", 1)[0]
             parts = [int(p.strip()) for p in inner.split(",")[:3]]
@@ -105,9 +133,9 @@ class ChameleonEngine(GObject.Object):
         self._rgb = DEFAULT_CHAMELEON_RGB
         self._target_rgb = DEFAULT_CHAMELEON_RGB
         self._raw_rgb = DEFAULT_CHAMELEON_RGB
-        self._opacity = 0.84
+        self._opacity = DEFAULT_DASH_OPACITY
         self._show_sheen = True
-        self._show_noise = True
+        self._show_noise = False
         self._preset = "Live Wallpaper (Auto)"
         self._anim_id = 0
 
@@ -182,7 +210,7 @@ class ChameleonEngine(GObject.Object):
             raw = _sample_wallpaper_rgb(self._bg)
         if raw is not None:
             self._raw_rgb = raw
-            tuned = _tune_unity_chameleon(*raw)
+            tuned = _bghash_match_color(*raw)
         else:
             tuned = DEFAULT_CHAMELEON_RGB
         self._set_target(tuned, animate=animate)

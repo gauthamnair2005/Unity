@@ -102,6 +102,7 @@ PanelMenuView::PanelMenuView(menu::Manager::Ptr const& menus)
   , ignore_menu_visibility_(false)
   , integrated_menus_(menu_manager_->integrated_menus())
   , always_show_menus_(menu_manager_->always_show_menus())
+  , mua_glass_active_(false)
   , desktop_name_(get_current_desktop())
 {
   if (ApplicationWindowPtr const& win = ApplicationManager::Default().GetActiveWindow())
@@ -255,6 +256,37 @@ void PanelMenuView::OverlayHidden()
 {
   overlay_showing_ = false;
   QueueDraw();
+}
+
+void PanelMenuView::SetMuaGlassMode(bool active)
+{
+  if (mua_glass_active_ == active)
+    return;
+
+  mua_glass_active_ = active;
+  if (window_buttons_)
+    window_buttons_->SetMuaDashStyle(active);
+
+  if (active)
+  {
+    Window active_xid = WindowManager::Default().GetActiveWindow();
+    if (active_xid != 0)
+    {
+      is_maximized_ = true;
+      we_control_active_ = IsWindowUnderOurControl(active_xid);
+      if (maximized_window() != active_xid)
+      {
+        maximized_wins_.erase(std::remove(maximized_wins_.begin(), maximized_wins_.end(), active_xid), maximized_wins_.end());
+        maximized_wins_.push_front(active_xid);
+        UpdateMaximizedWindow();
+      }
+      if (window_buttons_->controlled_window() != active_xid)
+        window_buttons_->controlled_window = active_xid;
+    }
+  }
+
+  Refresh(true);
+  FullRedraw();
 }
 
 void PanelMenuView::AddIndicator(indicator::Indicator::Ptr const& indicator)
@@ -461,6 +493,12 @@ bool PanelMenuView::ShouldDrawButtons() const
     return false;
   }
 
+  if (mua_glass_active_ && we_control_active_ && is_maximized_ && !launcher_keynav_ && !switcher_showing_)
+  {
+    if (!WindowManager::Default().IsExpoActive())
+      return true;
+  }
+
   if (we_control_active_ && is_maximized_ && !launcher_keynav_ && !switcher_showing_)
   {
     if (!WindowManager::Default().IsExpoActive())
@@ -478,7 +516,7 @@ bool PanelMenuView::ShouldDrawButtons() const
 
 bool PanelMenuView::ShouldDrawFadingTitle() const
 {
-  if (integrated_menus_)
+  if (integrated_menus_ || mua_glass_active_)
     return false;
 
   bool draw_buttons = ShouldDrawButtons();
@@ -501,8 +539,9 @@ double PanelMenuView::GetTitleOpacity() const
   double title_opacity = 1.0f;
   bool is_title_soild;
   bool has_menu = HasVisibleMenus();
+  bool always_buttons = integrated_menus_ || mua_glass_active_;
 
-  if (!integrated_menus_)
+  if (!always_buttons)
   {
     is_title_soild = we_control_active_ && (!has_menu || opacity() == 0.0) &&
                      window_buttons_->opacity() == 0.0;
@@ -514,7 +553,7 @@ double PanelMenuView::GetTitleOpacity() const
 
   if (!is_title_soild)
   {
-    if (integrated_menus_)
+    if (always_buttons)
       title_opacity -= has_menu ? opacity() : 0;
     else if (has_menu)
       title_opacity -= std::max<double>(opacity(), window_buttons_->opacity());
@@ -831,11 +870,11 @@ void PanelMenuView::UpdateTitleTexture(nux::Geometry const& geo, std::string con
   auto state = WidgetState::NORMAL;
   double dpi_scale = Settings::Instance().em(monitor_)->DPIScale();
 
-  if (integrated_menus_ && !is_desktop_focused_ && !WindowManager::Default().IsExpoActive())
+  if ((integrated_menus_ || mua_glass_active_) && !is_desktop_focused_ && !WindowManager::Default().IsExpoActive())
   {
     title_geo_.x = geo.x + window_buttons_->GetBaseWidth() + (style->TitleIndent() * dpi_scale);
 
-    if (!focused())
+    if (integrated_menus_ && !focused())
       state = WidgetState::BACKDROP;
   }
   else

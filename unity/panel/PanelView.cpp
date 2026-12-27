@@ -111,6 +111,7 @@ PanelView::PanelView(MockableBaseWindow* parent, menu::Manager::Ptr const& menus
   mua_glass_connections_.Add(wm.window_maximized.connect(mua_update));
   mua_glass_connections_.Add(wm.window_restored.connect(mua_update));
   mua_glass_connections_.Add(wm.window_minimized.connect(mua_update));
+  mua_glass_connections_.Add(wm.window_unminimized.connect(mua_update));
   mua_glass_connections_.Add(wm.window_unmapped.connect(mua_update));
   mua_glass_connections_.Add(wm.window_fullscreen.connect(mua_update));
   mua_glass_connections_.Add(wm.window_unfullscreen.connect(mua_update));
@@ -236,6 +237,8 @@ void PanelView::UpdateMuaGlassMode()
   {
     mua_glass_active_ = next_mua;
     bg_effect_helper_.enabled = IsTransparent();
+    if (menu_view_)
+      menu_view_->SetMuaGlassMode(mua_glass_active_);
     ForceUpdateBackground();
   }
 }
