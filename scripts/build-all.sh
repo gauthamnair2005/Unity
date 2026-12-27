@@ -206,10 +206,24 @@ install -d "$STAGE/share/icons/hicolor/scalable/apps"
 install -m 644 "$ROOT/apps/icons"/*.svg "$STAGE/share/icons/hicolor/scalable/apps/"
 install -m 644 "$ROOT/scopes/applications/unity-dash-music.desktop" "$STAGE/share/applications/unity-dash-music.desktop"
 
-echo "=== [6/7] Building Native Unity 7.8.1 Apps (Files, Desktop, Notes, Archiver, Clock, Calculator, Tweak Tool) ==="
-valac -X -w --pkg gtk+-3.0 --pkg gio-2.0 --pkg gio-unix-2.0 --pkg gdk-3.0 \
-  -o "$STAGE/bin/unity-files" \
-  "$ROOT/apps/unity-files/unity-files.vala"
+echo "=== [6/7] Building & Installing Native Unity 7.8.1 MUA Apps (Files, Notes, Archiver, Media Player, Tweak Tool, Settings) ==="
+install -d "$STAGE/lib/mua/mua"
+install -m 644 "$ROOT/apps/mua/mua"/*.py "$STAGE/lib/mua/mua/"
+install -m 755 "$ROOT/apps/mua/mua-demo" "$STAGE/bin/mua-demo"
+
+# Preserve compiled C classic control center as optional fallback, install MUA Settings as primary
+if [ -f "$STAGE/bin/unity-control-center" ] && file "$STAGE/bin/unity-control-center" | grep -q ELF; then
+  mv "$STAGE/bin/unity-control-center" "$STAGE/libexec/unity-control-center-classic"
+fi
+install -m 755 "$ROOT/apps/unity-settings/unity-control-center" "$STAGE/bin/unity-control-center"
+install -m 755 "$ROOT/apps/unity-files/unity-files" "$STAGE/bin/unity-files"
+install -m 755 "$ROOT/apps/unity-notes/unity-notes" "$STAGE/bin/unity-notes"
+install -m 755 "$ROOT/apps/unity-archiver/unity-archiver" "$STAGE/bin/unity-archiver"
+install -m 755 "$ROOT/apps/unity-media-player/unity-media-player" "$STAGE/bin/unity-media-player"
+install -m 755 "$ROOT/apps/unity-tweak-tool/unity-tweak-tool" "$STAGE/bin/unity-tweak-tool"
+install -m 755 "$ROOT/apps/unity-terminal/unity-terminal" "$STAGE/bin/unity-terminal"
+ln -sf "$PREFIX/bin/unity-terminal" "$STAGE/bin/gnome-terminal"
+ln -sf "$PREFIX/bin/unity-terminal" "$STAGE/bin/x-terminal-emulator"
 
 valac -X -w --pkg gtk+-3.0 --pkg gio-2.0 --pkg gdk-3.0 \
   -o "$STAGE/bin/unity-file-dialog" \
@@ -218,22 +232,6 @@ valac -X -w --pkg gtk+-3.0 --pkg gio-2.0 --pkg gdk-3.0 \
 valac -X -w --pkg gtk+-3.0 --pkg gio-2.0 --pkg gio-unix-2.0 --pkg gdk-3.0 --pkg cairo --pkg gtk-layer-shell-0 \
   -o "$STAGE/libexec/unity-desktop" \
   "$ROOT/apps/unity-files/unity-desktop.vala"
-
-valac -X -w --pkg gtk+-3.0 --pkg gio-2.0 --pkg gdk-3.0 \
-  -o "$STAGE/bin/unity-notes" \
-  "$ROOT/apps/unity-notes/unity-notes.vala"
-
-valac -X -w --pkg gtk+-3.0 --pkg gio-2.0 --pkg gdk-3.0 \
-  -o "$STAGE/bin/unity-archiver" \
-  "$ROOT/apps/unity-archiver/unity-archiver.vala"
-
-install -m 755 "$ROOT/apps/unity-media-player/unity-media-player" "$STAGE/bin/unity-media-player"
-install -m 755 "$ROOT/apps/unity-terminal/unity-terminal" "$STAGE/bin/unity-terminal"
-ln -sf "$PREFIX/bin/unity-terminal" "$STAGE/bin/gnome-terminal"
-ln -sf "$PREFIX/bin/unity-terminal" "$STAGE/bin/x-terminal-emulator"
-install -d "$STAGE/lib/mua/mua"
-install -m 644 "$ROOT/apps/mua/mua"/*.py "$STAGE/lib/mua/mua/"
-install -m 755 "$ROOT/apps/mua/mua-demo" "$STAGE/bin/mua-demo"
 
 valac -X -w --pkg gtk+-3.0 --pkg gio-2.0 --pkg gdk-3.0 --pkg cairo --pkg json-glib-1.0 --pkg libnotify --pkg libcanberra --pkg libcanberra-gtk \
   -X -lcanberra-gtk3 -X -lm \
@@ -244,11 +242,6 @@ valac -X -w --pkg gtk+-3.0 --pkg gio-2.0 --pkg gdk-3.0 \
   -X -lm \
   -o "$STAGE/bin/unity-calculator" \
   "$ROOT/apps/unity-calculator/unity-calculator.vala"
-
-valac -X -w --pkg gtk+-3.0 --pkg gio-2.0 --pkg gdk-3.0 --pkg json-glib-1.0 \
-  -X -lm \
-  -o "$STAGE/bin/unity-tweak-tool" \
-  "$ROOT/apps/unity-tweak-tool/unity-tweak-tool.vala"
 
 install -m 755 "$ROOT/apps/unity-gestures/unity-78-gestures" "$STAGE/libexec/unity-78-gestures"
 install -m 755 "$ROOT/session/unity-78-session-manager" "$STAGE/libexec/unity-78-session-manager"

@@ -1,0 +1,481 @@
+#!/usr/bin/env python3
+"""
+Archive Manager — Modern Unity App (MUA)
+Supports .zip, .tar, .tar.gz/.tgz, .tar.bz2, .tar.xz, .tar.zst, .7z, .rar
+CLI modes for Files & Desktop integration:
+  unity-archiver <archive>
+  unity-archiver --extract-here <archive>
+  unity-archiver --compress <file1> [file2...]
+"""
+
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+import zipfile
+
+for _p in ("/opt/unity-7.8/lib/mua", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mua")):
+    if os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, Gio, GLib, Gtk
+
+from mua import MuaApplication, MuaDialog, MuaSearchBar, MuaWindow
+
+
+def _fmt_size(n):
+    try:
+        n = int(n)
+    except Exception:
+        return ""
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024.0:.1f} KB"
+    if n < 1024 ** 3:
+        return f"{n / (1024.0 ** 2):.1f} MB"
+    return f"{n / (1024.0 ** 3):.2f} GB"
+
+
+def _run_native_dialog(args):
+    picker = "/opt/unity-7.8/bin/unity-file-dialog"
+    if os.path.isfile(picker) and os.access(picker, os.X_OK):
+        try:
+            out = subprocess.check_output([picker] + args, text=True)
+            return [ln.strip() for ln in out.splitlines() if ln.strip()]
+        except subprocess.CalledProcessError:
+            return []
+        except Exception:
+            pass
+    return None
+
+
+def list_archive_entries(path):
+    """Returns list of (icon_name, entry_name, size_str, mtime_str)."""
+    low = path.lower()
+    entries = []
+    if low.endswith(".zip"):
+        with zipfile.ZipFile(path, "r") as zf:
+            for zi in zf.infolist():
+                is_dir = zi.is_dir()
+                dt = f"{zi.date_time[0]:04d}-{zi.date_time[1]:02d}-{zi.date_time[2]:02d} {zi.date_time[3]:02d}:{zi.date_time[4]:02d}"
+                entries.append(("folder-symbolic" if is_dir else "text-x-generic-symbolic", zi.filename, "" if is_dir else _fmt_size(zi.file_size), dt))
+    elif any(low.endswith(ext) for ext in (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz")):
+        with tarfile.open(path, "r:*") as tf:
+            for m in tf.getmembers():
+                is_dir = m.isdir()
+                dt = time.strftime("%Y-%m-%d %H:%M", time.localtime(m.mtime))
+                entries.append(("folder-symbolic" if is_dir else "text-x-generic-symbolic", m.name, "" if is_dir else _fmt_size(m.size), dt))
+    elif low.endswith(".tar.zst") and shutil.which("tar"):
+        out = subprocess.check_output(["tar", "--zstd", "-tvf", path], text=True, errors="replace")
+        for ln in out.splitlines():
+            parts = ln.split(None, 5)
+            if len(parts) >= 6:
+                is_dir = parts[0].startswith("d")
+                entries.append(("folder-symbolic" if is_dir else "text-x-generic-symbolic", parts[5], "" if is_dir else _fmt_size(parts[2]), f"{parts[3]} {parts[4]}"))
+    elif low.endswith((".7z", ".rar")) and shutil.which("7z"):
+        out = subprocess.check_output(["7z", "l", "-slt", path], text=True, errors="replace")
+        cur = {}
+        for ln in out.splitlines():
+            if not ln.strip():
+                if cur.get("Path") and cur["Path"] != path:
+                    is_dir = "D" in cur.get("Attributes", "")
+                    entries.append(("folder-symbolic" if is_dir else "text-x-generic-symbolic", cur["Path"], "" if is_dir else _fmt_size(cur.get("Size", 0)), cur.get("Modified", "")[:16]))
+                cur = {}
+            elif " = " in ln:
+                k, v = ln.split(" = ", 1)
+                cur[k.strip()] = v.strip()
+    return entries
+
+
+def extract_archive(path, dest_dir):
+    os.makedirs(dest_dir, exist_ok=True)
+    low = path.lower()
+    if low.endswith(".zip"):
+        with zipfile.ZipFile(path, "r") as zf:
+            zf.extractall(dest_dir)
+    elif any(low.endswith(ext) for ext in (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz")):
+        with tarfile.open(path, "r:*") as tf:
+            tf.extractall(dest_dir, filter="data")
+    elif low.endswith(".tar.zst") and shutil.which("tar"):
+        subprocess.check_call(["tar", "--zstd", "-xf", path, "-C", dest_dir])
+    elif shutil.which("7z"):
+        subprocess.check_call(["7z", "x", "-y", f"-o{dest_dir}", path], stdout=subprocess.DEVNULL)
+    else:
+        raise RuntimeError("Unsupported archive format or missing 7z/tar tool")
+
+
+def create_archive(dest_path, sources):
+    low = dest_path.lower()
+    if low.endswith(".zip"):
+        with zipfile.ZipFile(dest_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for src in sources:
+                base_dir = os.path.dirname(os.path.abspath(src))
+                if os.path.isdir(src):
+                    for root, _dirs, files in os.walk(src):
+                        for fn in files:
+                            full = os.path.join(root, fn)
+                            zf.write(full, os.path.relpath(full, base_dir))
+                elif os.path.isfile(src):
+                    zf.write(src, os.path.basename(src))
+    elif any(low.endswith(ext) for ext in (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz")):
+        mode = "w:gz" if low.endswith((".tar.gz", ".tgz")) else ("w:bz2" if low.endswith(".tar.bz2") else ("w:xz" if low.endswith(".tar.xz") else "w"))
+        with tarfile.open(dest_path, mode) as tf:
+            for src in sources:
+                tf.add(src, arcname=os.path.basename(os.path.abspath(src)))
+    elif low.endswith(".tar.zst") and shutil.which("tar"):
+        base_dir = os.path.dirname(os.path.abspath(sources[0]))
+        rels = [os.path.relpath(os.path.abspath(s), base_dir) for s in sources]
+        subprocess.check_call(["tar", "--zstd", "-cf", dest_path, "-C", base_dir] + rels)
+    elif low.endswith(".7z") and shutil.which("7z"):
+        subprocess.check_call(["7z", "a", "-y", dest_path] + list(sources), stdout=subprocess.DEVNULL)
+    else:
+        with zipfile.ZipFile(dest_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for src in sources:
+                if os.path.isfile(src):
+                    zf.write(src, os.path.basename(src))
+
+
+def add_to_archive(archive_path, sources):
+    low = archive_path.lower()
+    if low.endswith(".zip"):
+        with zipfile.ZipFile(archive_path, "a", compression=zipfile.ZIP_DEFLATED) as zf:
+            for src in sources:
+                base_dir = os.path.dirname(os.path.abspath(src))
+                if os.path.isdir(src):
+                    for root, _dirs, files in os.walk(src):
+                        for fn in files:
+                            full = os.path.join(root, fn)
+                            zf.write(full, os.path.relpath(full, base_dir))
+                elif os.path.isfile(src):
+                    zf.write(src, os.path.basename(src))
+    elif low.endswith(".7z") and shutil.which("7z"):
+        subprocess.check_call(["7z", "a", "-y", archive_path] + list(sources), stdout=subprocess.DEVNULL)
+    else:
+        raise RuntimeError("Adding files in-place is supported for .zip and .7z archives")
+
+
+def test_archive(archive_path):
+    low = archive_path.lower()
+    if low.endswith(".zip"):
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            bad = zf.testzip()
+            if bad:
+                raise RuntimeError(f"Corrupt entry: {bad}")
+    elif any(low.endswith(ext) for ext in (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz")):
+        with tarfile.open(archive_path, "r:*") as tf:
+            tf.getmembers()
+    elif shutil.which("7z"):
+        subprocess.check_call(["7z", "t", archive_path], stdout=subprocess.DEVNULL)
+
+
+class ArchiverWindow(MuaWindow):
+    def __init__(self, app, initial_archive=None, compress_sources=None):
+        super().__init__(app, title="Archive Manager", width=820, height=540, frameless=True, radius=10.0)
+        self.set_icon_name("unity-archiver")
+        self.current_archive = None
+        self._filter_text = ""
+
+        # Unity Global Menu & Alt HUD
+        self.add_menu("_Archive", [
+            ("_New Archive…", lambda: self.action_create_new([]), "<Control>n"),
+            ("_Open Archive…", self.action_open_dialog, "<Control>o"),
+            None,
+            ("_Extract To…", self.action_extract_dialog, "<Control>e"),
+            ("Extract _Here", self.action_extract_here, "<Control><Shift>e"),
+            ("_Test Integrity", self.action_test, "<Control>t"),
+            None,
+            ("_Quit", self.close, "<Control>q"),
+        ])
+        self.add_menu("_Edit", [
+            ("Add _Files…", lambda: self.action_add_items(False)),
+            ("Add F_older…", lambda: self.action_add_items(True)),
+        ])
+        self.add_menu("_View", [
+            ("_Refresh", lambda: self.open_archive(self.current_archive) if self.current_archive else None, "F5"),
+            ("Toggle _Maximize / Glass Panel", self.toggle_maximize, "F11"),
+        ])
+        self.add_menu("_Help", [
+            ("_About Archive Manager", self.action_about),
+        ])
+
+        # Glass Toolbar
+        tb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        tb.get_style_context().add_class("mua-toolbar")
+        for lbl, icon, cb in (
+            ("New", "archive-insert-symbolic", lambda: self.action_create_new([])),
+            ("Open", "document-open-symbolic", self.action_open_dialog),
+            ("Extract", "archive-extract-symbolic", self.action_extract_dialog),
+            ("Add Files", "list-add-symbolic", lambda: self.action_add_items(False)),
+            ("Add Folder", "folder-new-symbolic", lambda: self.action_add_items(True)),
+            ("Test", "emblem-ok-symbolic", self.action_test),
+        ):
+            b = Gtk.Button()
+            b.get_style_context().add_class("mua-btn")
+            hb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+            im = Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.MENU)
+            im.set_pixel_size(15)
+            hb.pack_start(im, False, False, 0)
+            hb.pack_start(Gtk.Label(label=lbl), False, False, 0)
+            b.add(hb)
+            b.connect("clicked", lambda _w, fn=cb: fn())
+            tb.pack_start(b, False, False, 0)
+
+        self.search_bar = MuaSearchBar(placeholder="Filter archive contents…", on_changed=self._on_filter_changed)
+        self.search_bar.set_size_request(210, -1)
+        tb.pack_end(self.search_bar, False, False, 0)
+        self.content_area.pack_start(tb, False, False, 0)
+
+        # Contents TreeView
+        self.store = Gtk.ListStore(str, str, str, str)  # icon, name, size, modified
+        self.filter_model = self.store.filter_new()
+        self.filter_model.set_visible_func(self._filter_func)
+        self.sort_model = Gtk.TreeModelSort(model=self.filter_model)
+
+        self.tree = Gtk.TreeView(model=self.sort_model)
+        self.tree.set_headers_visible(True)
+
+        c_name = Gtk.TreeViewColumn("Name")
+        c_name.set_expand(True)
+        c_name.set_sort_column_id(1)
+        r_ic = Gtk.CellRendererPixbuf()
+        r_tx = Gtk.CellRendererText()
+        c_name.pack_start(r_ic, False)
+        c_name.add_attribute(r_ic, "icon-name", 0)
+        c_name.pack_start(r_tx, True)
+        c_name.add_attribute(r_tx, "text", 1)
+        self.tree.append_column(c_name)
+
+        c_sz = Gtk.TreeViewColumn("Size", Gtk.CellRendererText(), text=2)
+        c_sz.set_min_width(90)
+        self.tree.append_column(c_sz)
+
+        c_dt = Gtk.TreeViewColumn("Modified", Gtk.CellRendererText(), text=3)
+        c_dt.set_min_width(140)
+        self.tree.append_column(c_dt)
+
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        sw.add(self.tree)
+        self.content_area.pack_start(sw, True, True, 0)
+
+        # Status bar
+        sb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        sb.get_style_context().add_class("mua-statusbar")
+        self.status_lbl = Gtk.Label(label="Open or create an archive (.zip, .tar.gz, .tar.xz, .tar.zst, .7z, .rar)", xalign=0)
+        self.status_lbl.get_style_context().add_class("mua-dim")
+        sb.pack_start(self.status_lbl, True, True, 0)
+        self.content_area.pack_end(sb, False, False, 0)
+
+        if initial_archive and os.path.isfile(initial_archive):
+            self.open_archive(initial_archive)
+        elif compress_sources:
+            GLib.idle_add(lambda: (self.action_create_new(compress_sources), False)[1])
+
+    def _on_filter_changed(self, txt):
+        self._filter_text = (txt or "").strip().lower()
+        self.filter_model.refilter()
+
+    def _filter_func(self, model, it, _data):
+        if not self._filter_text:
+            return True
+        return self._filter_text in (model[it][1] or "").lower()
+
+    def open_archive(self, path):
+        self.current_archive = path
+        base = os.path.basename(path)
+        ttl = f"{base} — Archive Manager"
+        self.set_title(ttl)
+        if getattr(self, "title_label", None):
+            self.title_label.set_text(ttl)
+        self.status_lbl.set_text(f"Reading {base}…")
+
+        def worker():
+            try:
+                rows = list_archive_entries(path)
+                err = None
+            except Exception as e:
+                rows = []
+                err = str(e)
+
+            def apply():
+                self.store.clear()
+                for r in rows:
+                    self.store.append(list(r))
+                if err:
+                    self.status_lbl.set_text(f"Error reading {base}: {err}")
+                else:
+                    self.status_lbl.set_text(f"{base} • {len(rows)} item(s) • {_fmt_size(os.path.getsize(path))}")
+                return False
+
+            GLib.idle_add(apply)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def action_open_dialog(self):
+        res = _run_native_dialog(["--open", "--title", "Open Archive"])
+        if res is None:
+            dlg = Gtk.FileChooserDialog(title="Open Archive", transient_for=self, action=Gtk.FileChooserAction.OPEN)
+            dlg.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_Open", Gtk.ResponseType.OK)
+            res = [dlg.get_filename()] if dlg.run() == Gtk.ResponseType.OK else []
+            dlg.destroy()
+        if res and res[0] and os.path.isfile(res[0]):
+            self.open_archive(res[0])
+
+    def action_extract_dialog(self):
+        if not self.current_archive:
+            self.show_toast("No archive open")
+            return
+        res = _run_native_dialog(["--folder", "--title", "Extract Archive To"])
+        if res is None:
+            dlg = Gtk.FileChooserDialog(title="Extract Archive To", transient_for=self, action=Gtk.FileChooserAction.SELECT_FOLDER)
+            dlg.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_Extract", Gtk.ResponseType.OK)
+            res = [dlg.get_filename()] if dlg.run() == Gtk.ResponseType.OK else []
+            dlg.destroy()
+        if res and res[0]:
+            self._extract_async(self.current_archive, res[0])
+
+    def action_extract_here(self):
+        if not self.current_archive:
+            return
+        dest = os.path.dirname(os.path.abspath(self.current_archive))
+        self._extract_async(self.current_archive, dest)
+
+    def _extract_async(self, path, dest):
+        self.status_lbl.set_text(f"Extracting to {dest}…")
+
+        def worker():
+            try:
+                extract_archive(path, dest)
+                msg = f"Extracted to {dest}"
+            except Exception as e:
+                msg = f"Extract failed: {e}"
+            GLib.idle_add(lambda: (self.status_lbl.set_text(msg), self.show_toast(msg), False)[2])
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def action_create_new(self, preset_sources):
+        sources = list(preset_sources)
+        if not sources:
+            res = _run_native_dialog(["--open", "--multiple", "--title", "Select Files to Compress"])
+            if res is None:
+                dlg = Gtk.FileChooserDialog(title="Select Files to Compress", transient_for=self, action=Gtk.FileChooserAction.OPEN)
+                dlg.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_Next", Gtk.ResponseType.OK)
+                dlg.set_select_multiple(True)
+                res = dlg.get_filenames() if dlg.run() == Gtk.ResponseType.OK else []
+                dlg.destroy()
+            sources = [p for p in res if p]
+        if not sources:
+            return
+
+        default_base = os.path.splitext(os.path.basename(sources[0]))[0] + ".zip"
+        default_dir = os.path.dirname(os.path.abspath(sources[0]))
+        dlg = Gtk.FileChooserDialog(title="Save New Archive", transient_for=self, action=Gtk.FileChooserAction.SAVE)
+        dlg.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_Create", Gtk.ResponseType.OK)
+        dlg.set_current_folder(default_dir)
+        dlg.set_current_name(default_base)
+        dlg.set_do_overwrite_confirmation(True)
+        dest = dlg.get_filename() if dlg.run() == Gtk.ResponseType.OK else None
+        dlg.destroy()
+        if not dest:
+            return
+
+        self.status_lbl.set_text(f"Creating {os.path.basename(dest)}…")
+
+        def worker():
+            try:
+                create_archive(dest, sources)
+                GLib.idle_add(lambda: (self.open_archive(dest), self.show_toast(f"Created {os.path.basename(dest)}"), False)[2])
+            except Exception as e:
+                GLib.idle_add(lambda: (self.status_lbl.set_text(f"Create failed: {e}"), self.show_toast(f"Error: {e}"), False)[2])
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def action_add_items(self, folders=False):
+        if not self.current_archive:
+            self.action_create_new([])
+            return
+        act = Gtk.FileChooserAction.SELECT_FOLDER if folders else Gtk.FileChooserAction.OPEN
+        dlg = Gtk.FileChooserDialog(title="Add Folder" if folders else "Add Files", transient_for=self, action=act)
+        dlg.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_Add", Gtk.ResponseType.OK)
+        dlg.set_select_multiple(True)
+        srcs = dlg.get_filenames() if dlg.run() == Gtk.ResponseType.OK else []
+        dlg.destroy()
+        if not srcs:
+            return
+
+        def worker():
+            try:
+                add_to_archive(self.current_archive, srcs)
+                GLib.idle_add(lambda: (self.open_archive(self.current_archive), self.show_toast(f"Added {len(srcs)} item(s)"), False)[2])
+            except Exception as e:
+                GLib.idle_add(lambda: (self.show_toast(str(e), 3000), False)[1])
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def action_test(self):
+        if not self.current_archive:
+            self.show_toast("No archive open")
+            return
+        self.status_lbl.set_text("Testing archive integrity…")
+
+        def worker():
+            try:
+                test_archive(self.current_archive)
+                msg = "Archive integrity OK ✓"
+            except Exception as e:
+                msg = f"Integrity error: {e}"
+            GLib.idle_add(lambda: (self.status_lbl.set_text(msg), self.show_toast(msg), False)[2])
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def action_about(self):
+        dlg = MuaDialog(
+            self,
+            self.chameleon,
+            "Archive Manager 7.8.1 (MUA)",
+            "Modern Unity App archive utility supporting .zip, .tar.gz, .tar.bz2, .tar.xz, .tar.zst, .7z, and .rar.",
+            [("Close", "window-close-symbolic", lambda: None)],
+        )
+        dlg.show_all()
+
+
+class ArchiverApp(MuaApplication):
+    def __init__(self, initial_archive=None, compress_sources=None):
+        super().__init__("org.unity78.Archiver")
+        self._initial = initial_archive
+        self._compress = compress_sources
+
+    def do_activate(self):
+        win = ArchiverWindow(self, self._initial, self._compress)
+        win.show_all()
+
+
+def main():
+    args = sys.argv[1:]
+    if len(args) >= 2 and args[0] == "--extract-here":
+        arc = os.path.abspath(args[1])
+        dest = os.path.dirname(arc)
+        try:
+            extract_archive(arc, dest)
+            subprocess.Popen(["notify-send", "-i", "unity-archiver", "Archive Extracted", f"{os.path.basename(arc)} extracted to {dest}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception as e:
+            subprocess.Popen(["notify-send", "-i", "dialog-error", "Extract Failed", str(e)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return 0
+    if len(args) >= 2 and args[0] == "--compress":
+        app = ArchiverApp(compress_sources=[os.path.abspath(p) for p in args[1:]])
+        return app.run([])
+    arc = os.path.abspath(args[0]) if args and not args[0].startswith("-") else None
+    app = ArchiverApp(initial_archive=arc)
+    return app.run([])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

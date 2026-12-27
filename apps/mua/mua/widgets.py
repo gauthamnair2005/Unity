@@ -283,6 +283,8 @@ class MuaWindow(Gtk.ApplicationWindow):
         # Unity Global Menu / HUD bar (exported via appmenu-gtk-module to top panel & Alt HUD)
         self.menubar = Gtk.MenuBar()
         self._root_box.pack_start(self.menubar, False, False, 0)
+        self.accel_group = Gtk.AccelGroup()
+        self.add_accel_group(self.accel_group)
 
         # Authentic Unity 7 Dash frameless glass control bar (windowed only; merges into Unity Top Panel when maximized!)
         self._header_ev = None
@@ -407,15 +409,21 @@ class MuaWindow(Gtk.ApplicationWindow):
         return False
 
     def add_menu(self, label, items):
-        """Register a top-level menu into Unity's Global Menu & HUD."""
+        """Register a top-level menu into Unity's Global Menu & HUD (supports optional accelerator tuple)."""
         top = Gtk.MenuItem.new_with_mnemonic(label)
         sub = Gtk.Menu()
         for entry in items:
             if entry is None:
                 sub.append(Gtk.SeparatorMenuItem())
             else:
-                lbl, cb = entry
+                lbl = entry[0]
+                cb = entry[1]
+                accel = entry[2] if len(entry) > 2 else None
                 mi = Gtk.MenuItem.new_with_mnemonic(lbl)
+                if accel:
+                    key, mods = Gtk.accelerator_parse(accel)
+                    if key:
+                        mi.add_accelerator("activate", self.accel_group, key, mods, Gtk.AccelFlags.VISIBLE)
                 mi.connect("activate", lambda _w, fn=cb: fn())
                 sub.append(mi)
         top.set_submenu(sub)
@@ -633,6 +641,37 @@ class MuaSliderRow(Gtk.Box):
                 on_change(v)
 
         self.scale.connect("value-changed", _changed)
+
+
+class MuaComboRow(Gtk.Box):
+    """Sleek MUA glass dropdown selector row."""
+
+    def __init__(self, title, options, active_id=None, subtitle="", on_change=None):
+        super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        lbl = Gtk.Label(label=title, xalign=0)
+        vb.pack_start(lbl, False, False, 0)
+        if subtitle:
+            sub = Gtk.Label(xalign=0)
+            sub.get_style_context().add_class("mua-dim")
+            sub.set_markup(f"<small>{GLib.markup_escape_text(subtitle)}</small>")
+            vb.pack_start(sub, False, False, 0)
+        self.pack_start(vb, True, True, 0)
+
+        self.combo = Gtk.ComboBoxText()
+        self.combo.set_valign(Gtk.Align.CENTER)
+        for item in options:
+            if isinstance(item, (tuple, list)) and len(item) >= 2:
+                self.combo.append(str(item[0]), str(item[1]))
+            else:
+                self.combo.append(str(item), str(item))
+        if active_id is not None:
+            self.combo.set_active_id(str(active_id))
+        if self.combo.get_active() < 0 and options:
+            self.combo.set_active(0)
+        if on_change:
+            self.combo.connect("changed", lambda cb: on_change(cb.get_active_id() or cb.get_active_text() or ""))
+        self.pack_end(self.combo, False, False, 0)
 
 
 class _DashLensPip(Gtk.DrawingArea):

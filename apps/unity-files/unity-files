@@ -1,0 +1,896 @@
+#!/usr/bin/env python3
+"""
+Files — Modern Unity App (MUA) File Manager
+Full-featured GTK3 + GIO File Manager styled in Unity 7.8 GPU Chameleon Blurred Glass:
+  - GPU Chameleon glass window with Dash SVG controls & native Top Panel merge
+  - Unity Global Menu & Alt HUD (_File, _Edit, _View, _Go, _Help)
+  - Frosted glass sidebar: Places, Mounted Volumes (Gio.VolumeMonitor), and Online Accounts / Cloud Drives
+    live-synced with ~/.config/unity-7.8/online-accounts.ini
+  - Icon Grid & Detailed List views, Breadcrumb path bar + Ctrl+L Location entry,
+    live Dash Search filter, Cut/Copy/Paste, Rename, New Folder/Document, Trash/Delete,
+    Properties, Open in Terminal, Compress & Extract via Archive Manager, and Gio.FileMonitor auto-refresh.
+"""
+
+import configparser
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+
+for _p in ("/opt/unity-7.8/lib/mua", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mua")):
+    if os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
+
+from mua import MuaApplication, MuaDialog, MuaSearchBar, MuaWindow
+
+ACCOUNTS_INI = os.path.join(GLib.get_user_config_dir(), "unity-7.8", "online-accounts.ini")
+ARCHIVE_EXTS = (".zip", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".tar.zst", ".7z", ".rar")
+
+
+def _fmt_size(n):
+    try:
+        n = int(n)
+    except Exception:
+        return ""
+    if n < 0:
+        return ""
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024.0:.1f} KB"
+    if n < 1024 ** 3:
+        return f"{n / (1024.0 ** 2):.1f} MB"
+    return f"{n / (1024.0 ** 3):.2f} GB"
+
+
+class _IconCache:
+    def __init__(self):
+        self._theme = Gtk.IconTheme.get_default()
+        self._cache = {}
+
+    def get(self, gicon, size):
+        key = (gicon.to_string() if gicon else "text-x-generic", size)
+        if key in self._cache:
+            return self._cache[key]
+        pb = None
+        try:
+            if gicon:
+                info = self._theme.lookup_by_gicon(gicon, size, Gtk.IconLookupFlags.FORCE_SIZE)
+                if info:
+                    pb = info.load_icon()
+        except Exception:
+            pb = None
+        if pb is None:
+            try:
+                pb = self._theme.load_icon("text-x-generic", size, Gtk.IconLookupFlags.FORCE_SIZE)
+            except Exception:
+                pb = None
+        if len(self._cache) > 256:
+            self._cache.clear()
+        self._cache[key] = pb
+        return pb
+
+
+class FilesWindow(MuaWindow):
+    def __init__(self, app, initial_uri=None):
+        super().__init__(app, title="Files", width=980, height=620, frameless=True, radius=10.0)
+        self.set_icon_name("system-file-manager")
+
+        self._icons = _IconCache()
+        self._back = []
+        self._forward = []
+        self._current_file = None
+        self._dir_monitor = None
+        self._acc_monitor = None
+        self._vol_monitor = Gio.VolumeMonitor.get()
+        self._vol_monitor.connect("mount-added", lambda *_: GLib.idle_add(self._reload_mounts))
+        self._vol_monitor.connect("mount-removed", lambda *_: GLib.idle_add(self._reload_mounts))
+
+        self._show_hidden = False
+        self._list_mode = False
+        self._search_q = ""
+        self._clip_uris = []
+        self._clip_cut = False
+        self._load_gen = 0
+
+        self._build_menus()
+        self._build_ui()
+        self._setup_accounts_monitor()
+        self._reload_mounts()
+        self._reload_cloud_drives()
+
+        start = self._resolve_arg(initial_uri)
+        self.navigate_to(start, record=False)
+
+    def _resolve_arg(self, arg):
+        if arg:
+            if "://" in arg:
+                return Gio.File.new_for_uri(arg)
+            p = os.path.abspath(os.path.expanduser(arg))
+            if os.path.isdir(p):
+                return Gio.File.new_for_path(p)
+            if os.path.isfile(p):
+                return Gio.File.new_for_path(os.path.dirname(p))
+        return Gio.File.new_for_path(os.path.expanduser("~"))
+
+    def _build_menus(self):
+        self.add_menu("_File", [
+            ("New _Window", lambda: FilesWindow(self.app, self._current_file.get_uri() if self._current_file else None).show_all(), "<Control>n"),
+            ("New _Folder…", self.action_new_folder, "<Control><Shift>n"),
+            ("New _Document…", self.action_new_document),
+            None,
+            ("Open in _Terminal", self.action_open_terminal, "<Control><Alt>t"),
+            ("_Properties", self.action_properties, "<Alt>Return"),
+            None,
+            ("_Close", self.close, "<Control>q"),
+        ])
+        self.add_menu("_Edit", [
+            ("Cu_t", lambda: self.action_copy_cut(True), "<Control>x"),
+            ("_Copy", lambda: self.action_copy_cut(False), "<Control>c"),
+            ("_Paste", self.action_paste, "<Control>v"),
+            None,
+            ("_Rename…", self.action_rename, "F2"),
+            ("Move to _Trash", self.action_trash, "Delete"),
+            ("Delete _Permanently…", self.action_delete_perm, "<Shift>Delete"),
+            None,
+            ("Select _All", self.action_select_all, "<Control>a"),
+        ])
+        self.add_menu("_View", [
+            ("_Icon Grid View", lambda: self.set_list_mode(False), "<Control>1"),
+            ("_Detailed List View", lambda: self.set_list_mode(True), "<Control>2"),
+            None,
+            ("Show _Hidden Files", self.toggle_hidden, "<Control>h"),
+            ("_Filter Files…", self.focus_search, "<Control>f"),
+            ("_Refresh", self.refresh_dir, "F5"),
+            None,
+            ("Toggle _Maximize / Glass Panel", self.toggle_maximize, "F11"),
+        ])
+        self.add_menu("_Go", [
+            ("_Back", self.go_back, "<Alt>Left"),
+            ("_Forward", self.go_forward, "<Alt>Right"),
+            ("_Up", self.go_up, "<Alt>Up"),
+            None,
+            ("_Home", lambda: self.navigate_to(Gio.File.new_for_path(os.path.expanduser("~"))), "<Alt>Home"),
+            ("_Desktop", lambda: self.navigate_to(Gio.File.new_for_path(os.path.expanduser("~/Desktop")))),
+            ("D_ownloads", lambda: self.navigate_to(Gio.File.new_for_path(os.path.expanduser("~/Downloads")))),
+            ("_Trash", lambda: self.navigate_to(Gio.File.new_for_uri("trash:///"))),
+            ("_File System", lambda: self.navigate_to(Gio.File.new_for_path("/"))),
+            None,
+            ("Enter _Location…", self.toggle_location_edit, "<Control>l"),
+        ])
+        self.add_menu("_Help", [
+            ("_About Files", self.action_about),
+        ])
+
+    def _build_ui(self):
+        # Navigation + Breadcrumb + View Toggle Toolbar
+        tb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        tb.get_style_context().add_class("mua-toolbar")
+
+        def mk_ic_btn(icon, tip, cb):
+            b = Gtk.Button()
+            b.get_style_context().add_class("mua-icon-btn")
+            b.set_tooltip_text(tip)
+            im = Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.MENU)
+            im.set_pixel_size(16)
+            b.add(im)
+            b.connect("clicked", lambda *_: cb())
+            return b
+
+        self.btn_back = mk_ic_btn("go-previous-symbolic", "Back (Alt+Left)", self.go_back)
+        self.btn_fwd = mk_ic_btn("go-next-symbolic", "Forward (Alt+Right)", self.go_forward)
+        self.btn_up = mk_ic_btn("go-up-symbolic", "Up (Alt+Up)", self.go_up)
+        self.btn_ref = mk_ic_btn("view-refresh-symbolic", "Refresh (F5)", self.refresh_dir)
+        for b in (self.btn_back, self.btn_fwd, self.btn_up, self.btn_ref):
+            tb.pack_start(b, False, False, 0)
+
+        # Path bar / Editable Location Stack
+        self.loc_stack = Gtk.Stack()
+        self.path_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        self.loc_stack.add_named(self.path_box, "crumbs")
+
+        self.loc_entry = Gtk.Entry()
+        self.loc_entry.set_placeholder_text("/path/to/folder or sftp://…")
+        self.loc_entry.connect("activate", self._on_loc_activate)
+        self.loc_entry.connect("key-press-event", lambda _w, ev: (self.loc_stack.set_visible_child_name("crumbs"), True)[1] if ev.keyval == Gdk.KEY_Escape else False)
+        self.loc_stack.add_named(self.loc_entry, "entry")
+        tb.pack_start(self.loc_stack, True, True, 4)
+
+        self.search_bar = MuaSearchBar(placeholder="Filter folder…", on_changed=self._on_search)
+        self.search_bar.set_size_request(190, -1)
+        tb.pack_start(self.search_bar, False, False, 0)
+
+        self.btn_icon_mode = mk_ic_btn("view-grid-symbolic", "Icon View (Ctrl+1)", lambda: self.set_list_mode(False))
+        self.btn_list_mode = mk_ic_btn("view-list-symbolic", "List View (Ctrl+2)", lambda: self.set_list_mode(True))
+        tb.pack_end(self.btn_list_mode, False, False, 0)
+        tb.pack_end(self.btn_icon_mode, False, False, 0)
+        self.content_area.pack_start(tb, False, False, 0)
+
+        # Paned: Frosted Glass Sidebar + File Views
+        paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+        paned.set_position(218)
+        self.content_area.pack_start(paned, True, True, 0)
+
+        # Sidebar
+        sb_sw = Gtk.ScrolledWindow()
+        sb_sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sb_sw.get_style_context().add_class("mua-sidebar")
+        sb_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        sb_box.set_border_width(8)
+
+        def sb_heading(text):
+            l = Gtk.Label(xalign=0)
+            l.get_style_context().add_class("mua-dim")
+            l.set_markup(f"<small><b>{GLib.markup_escape_text(text)}</b></small>")
+            l.set_margin_start(6)
+            l.set_margin_top(4)
+            return l
+
+        sb_box.pack_start(sb_heading("PLACES"), False, False, 0)
+        self.places_list = Gtk.ListBox()
+        self.places_list.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.places_list.connect("row-activated", self._on_sidebar_row)
+        home = os.path.expanduser("~")
+        places = [
+            ("Home", "user-home-symbolic", Gio.File.new_for_path(home).get_uri()),
+            ("Desktop", "user-desktop-symbolic", Gio.File.new_for_path(os.path.join(home, "Desktop")).get_uri()),
+            ("Documents", "folder-documents-symbolic", Gio.File.new_for_path(os.path.join(home, "Documents")).get_uri()),
+            ("Downloads", "folder-download-symbolic", Gio.File.new_for_path(os.path.join(home, "Downloads")).get_uri()),
+            ("Music", "folder-music-symbolic", Gio.File.new_for_path(os.path.join(home, "Music")).get_uri()),
+            ("Pictures", "folder-pictures-symbolic", Gio.File.new_for_path(os.path.join(home, "Pictures")).get_uri()),
+            ("Videos", "folder-videos-symbolic", Gio.File.new_for_path(os.path.join(home, "Videos")).get_uri()),
+            ("Trash", "user-trash-symbolic", "trash:///"),
+            ("File System", "drive-harddisk-symbolic", "file:///"),
+        ]
+        for lbl, ic, uri in places:
+            self.places_list.add(self._make_sidebar_row(lbl, ic, uri))
+        sb_box.pack_start(self.places_list, False, False, 0)
+
+        sb_box.pack_start(sb_heading("DEVICES"), False, False, 0)
+        self.mounts_list = Gtk.ListBox()
+        self.mounts_list.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.mounts_list.connect("row-activated", self._on_sidebar_row)
+        sb_box.pack_start(self.mounts_list, False, False, 0)
+
+        cloud_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        cloud_hdr.pack_start(sb_heading("CLOUD DRIVES"), True, True, 0)
+        btn_add_acc = Gtk.Button(label="+")
+        btn_add_acc.get_style_context().add_class("mua-icon-btn")
+        btn_add_acc.set_tooltip_text("Manage Online Accounts")
+        btn_add_acc.connect("clicked", lambda *_: subprocess.Popen(["/opt/unity-7.8/bin/unity-control-center", "online-accounts"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        cloud_hdr.pack_end(btn_add_acc, False, False, 0)
+        sb_box.pack_start(cloud_hdr, False, False, 0)
+
+        self.cloud_list = Gtk.ListBox()
+        self.cloud_list.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.cloud_list.connect("row-activated", self._on_cloud_row)
+        sb_box.pack_start(self.cloud_list, False, False, 0)
+
+        sb_sw.add(sb_box)
+        paned.pack1(sb_sw, False, False)
+
+        # File Data Model:
+        # 0:pb_large, 1:pb_small, 2:name, 3:uri, 4:size_str, 5:size_bytes, 6:type_str, 7:mod_str, 8:mod_ts, 9:is_dir
+        self.store = Gtk.ListStore(GdkPixbuf.Pixbuf, GdkPixbuf.Pixbuf, str, str, str, int, str, str, int, bool)
+        self.filter_model = self.store.filter_new()
+        self.filter_model.set_visible_func(self._filter_func)
+        self.sort_model = Gtk.TreeModelSort(model=self.filter_model)
+        self.sort_model.set_sort_func(2, self._sort_name)
+        self.sort_model.set_sort_column_id(2, Gtk.SortType.ASCENDING)
+
+        self.view_stack = Gtk.Stack()
+
+        # Icon View
+        self.icon_view = Gtk.IconView(model=self.sort_model)
+        self.icon_view.set_pixbuf_column(0)
+        self.icon_view.set_text_column(2)
+        self.icon_view.set_item_width(104)
+        self.icon_view.set_column_spacing(8)
+        self.icon_view.set_row_spacing(8)
+        self.icon_view.set_selection_mode(Gtk.SelectionMode.MULTIPLE)
+        self.icon_view.connect("item-activated", self._on_icon_activated)
+        self.icon_view.connect("button-press-event", self._on_view_click)
+        self.icon_view.connect("selection-changed", lambda *_: self._update_status())
+        sw_ic = Gtk.ScrolledWindow()
+        sw_ic.add(self.icon_view)
+        self.view_stack.add_named(sw_ic, "icons")
+
+        # List View
+        self.list_view = Gtk.TreeView(model=self.sort_model)
+        self.list_view.get_selection().set_mode(Gtk.SelectionMode.MULTIPLE)
+        self.list_view.connect("row-activated", self._on_list_activated)
+        self.list_view.connect("button-press-event", self._on_view_click)
+        self.list_view.get_selection().connect("changed", lambda *_: self._update_status())
+
+        c_name = Gtk.TreeViewColumn("Name")
+        c_name.set_expand(True)
+        c_name.set_sort_column_id(2)
+        rp = Gtk.CellRendererPixbuf()
+        rt = Gtk.CellRendererText()
+        rt.set_property("ellipsize", Pango.EllipsizeMode.END)
+        c_name.pack_start(rp, False)
+        c_name.add_attribute(rp, "pixbuf", 1)
+        c_name.pack_start(rt, True)
+        c_name.add_attribute(rt, "text", 2)
+        self.list_view.append_column(c_name)
+
+        c_sz = Gtk.TreeViewColumn("Size", Gtk.CellRendererText(), text=4)
+        c_sz.set_sort_column_id(5)
+        c_sz.set_min_width(88)
+        self.list_view.append_column(c_sz)
+
+        c_ty = Gtk.TreeViewColumn("Type", Gtk.CellRendererText(), text=6)
+        c_ty.set_sort_column_id(6)
+        c_ty.set_min_width(110)
+        self.list_view.append_column(c_ty)
+
+        c_dt = Gtk.TreeViewColumn("Modified", Gtk.CellRendererText(), text=7)
+        c_dt.set_sort_column_id(8)
+        c_dt.set_min_width(135)
+        self.list_view.append_column(c_dt)
+
+        sw_ls = Gtk.ScrolledWindow()
+        sw_ls.add(self.list_view)
+        self.view_stack.add_named(sw_ls, "list")
+
+        paned.pack2(self.view_stack, True, False)
+
+        # Statusbar
+        sb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        sb.get_style_context().add_class("mua-statusbar")
+        self.status_lbl = Gtk.Label(label="Ready", xalign=0)
+        self.status_lbl.get_style_context().add_class("mua-dim")
+        sb.pack_start(self.status_lbl, True, True, 0)
+        self.content_area.pack_end(sb, False, False, 0)
+
+    def _make_sidebar_row(self, label, icon_name, uri):
+        row = Gtk.ListBoxRow()
+        row._uri = uri
+        hb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        im = Gtk.Image.new_from_icon_name(icon_name, Gtk.IconSize.MENU)
+        im.set_pixel_size(16)
+        hb.pack_start(im, False, False, 0)
+        l = Gtk.Label(label=label, xalign=0)
+        l.set_ellipsize(Pango.EllipsizeMode.END)
+        hb.pack_start(l, True, True, 0)
+        row.add(hb)
+        return row
+
+    def _on_sidebar_row(self, _lb, row):
+        uri = getattr(row, "_uri", None)
+        if uri:
+            self.navigate_to(Gio.File.new_for_uri(uri))
+
+    def _on_cloud_row(self, _lb, row):
+        uri = getattr(row, "_uri", None)
+        if not uri:
+            return
+        gfile = Gio.File.new_for_uri(uri)
+        if gfile.query_exists(None):
+            self.navigate_to(gfile)
+        else:
+            self.status_lbl.set_text(f"Connecting to {uri}…")
+            mo = Gtk.MountOperation.new(self)
+            def _done(obj, res):
+                try:
+                    obj.mount_enclosing_volume_finish(res)
+                    self.navigate_to(gfile)
+                except Exception as e:
+                    if "already mounted" in str(e).lower():
+                        self.navigate_to(gfile)
+                    else:
+                        self.show_toast(f"Mount failed: {e}", 3200)
+            gfile.mount_enclosing_volume(Gio.MountMountFlags.NONE, mo, None, _done)
+
+    def _reload_mounts(self):
+        for c in self.mounts_list.get_children():
+            self.mounts_list.remove(c)
+        mounts = self._vol_monitor.get_mounts()
+        if not mounts:
+            r = Gtk.ListBoxRow()
+            r.set_selectable(False)
+            l = Gtk.Label(label="No external drives", xalign=0)
+            l.get_style_context().add_class("mua-dim")
+            r.add(l)
+            self.mounts_list.add(r)
+        else:
+            for m in mounts:
+                root = m.get_root()
+                if root:
+                    self.mounts_list.add(self._make_sidebar_row(m.get_name(), "drive-removable-media-symbolic", root.get_uri()))
+        self.mounts_list.show_all()
+        return False
+
+    def _setup_accounts_monitor(self):
+        os.makedirs(os.path.dirname(ACCOUNTS_INI), exist_ok=True)
+        try:
+            self._acc_monitor = Gio.File.new_for_path(os.path.dirname(ACCOUNTS_INI)).monitor_directory(Gio.FileMonitorFlags.NONE, None)
+            self._acc_monitor.connect("changed", lambda _m, f, *_: self._reload_cloud_drives() if f and f.get_path() == ACCOUNTS_INI else None)
+        except Exception:
+            pass
+
+    def _reload_cloud_drives(self):
+        for c in self.cloud_list.get_children():
+            self.cloud_list.remove(c)
+        added = 0
+        if os.path.isfile(ACCOUNTS_INI):
+            cp = configparser.ConfigParser()
+            try:
+                cp.read(ACCOUNTS_INI, encoding="utf-8")
+                for sec in cp.sections():
+                    if not cp.getboolean(sec, "FilesEnabled", fallback=True):
+                        continue
+                    uri = cp.get(sec, "Uri", fallback="").strip()
+                    name = cp.get(sec, "Name", fallback=sec).strip()
+                    if uri:
+                        self.cloud_list.add(self._make_sidebar_row(name, "folder-remote-symbolic", uri))
+                        added += 1
+            except Exception:
+                pass
+        if added == 0:
+            r = Gtk.ListBoxRow()
+            r.set_selectable(False)
+            l = Gtk.Label(label="Click + to add drive", xalign=0)
+            l.get_style_context().add_class("mua-dim")
+            r.add(l)
+            self.cloud_list.add(r)
+        self.cloud_list.show_all()
+
+    def _sort_name(self, model, it1, it2, _data):
+        d1, d2 = model[it1][9], model[it2][9]
+        if d1 != d2:
+            return -1 if d1 else 1
+        n1, n2 = (model[it1][2] or "").lower(), (model[it2][2] or "").lower()
+        return -1 if n1 < n2 else (1 if n1 > n2 else 0)
+
+    def _filter_func(self, model, it, _data):
+        name = model[it][2] or ""
+        if not self._show_hidden and name.startswith("."):
+            return False
+        if self._search_q and self._search_q not in name.lower():
+            return False
+        return True
+
+    def navigate_to(self, gfile, record=True):
+        if gfile is None:
+            return
+        if record and self._current_file is not None and self._current_file.get_uri() != gfile.get_uri():
+            self._back.append(self._current_file)
+            self._forward.clear()
+        self._current_file = gfile
+        self._rebuild_breadcrumbs()
+        self._update_nav_buttons()
+
+        uri = gfile.get_uri()
+        path = gfile.get_path()
+        disp = os.path.basename(path) if path and path != "/" else (path or uri)
+        ttl = f"{disp} — Files"
+        self.set_title(ttl)
+        if getattr(self, "title_label", None):
+            self.title_label.set_text(ttl)
+
+        if self._dir_monitor:
+            try:
+                self._dir_monitor.cancel()
+            except Exception:
+                pass
+        try:
+            self._dir_monitor = gfile.monitor_directory(Gio.FileMonitorFlags.NONE, None)
+            self._dir_monitor.connect("changed", lambda *_: GLib.idle_add(self.refresh_dir))
+        except Exception:
+            self._dir_monitor = None
+
+        self.refresh_dir()
+
+    def _rebuild_breadcrumbs(self):
+        for c in self.path_box.get_children():
+            self.path_box.remove(c)
+        path = self._current_file.get_path()
+        if path:
+            parts = [p for p in path.split("/") if p]
+            crumbs = [("/", "/")]
+            acc = ""
+            for p in parts:
+                acc += "/" + p
+                crumbs.append((p, acc))
+            for i, (lbl, full) in enumerate(crumbs[-5:]):
+                b = Gtk.Button(label=lbl)
+                b.get_style_context().add_class("mua-icon-btn")
+                b.connect("clicked", lambda _w, fp=full: self.navigate_to(Gio.File.new_for_path(fp)))
+                self.path_box.pack_start(b, False, False, 0)
+                if i < len(crumbs[-5:]) - 1:
+                    sep = Gtk.Label(label="›")
+                    sep.get_style_context().add_class("mua-dim")
+                    self.path_box.pack_start(sep, False, False, 0)
+        else:
+            b = Gtk.Button(label=self._current_file.get_uri())
+            b.get_style_context().add_class("mua-icon-btn")
+            self.path_box.pack_start(b, False, False, 0)
+        self.path_box.show_all()
+
+    def _update_nav_buttons(self):
+        self.btn_back.set_sensitive(bool(self._back))
+        self.btn_fwd.set_sensitive(bool(self._forward))
+        self.btn_up.set_sensitive(self._current_file is not None and self._current_file.get_parent() is not None)
+
+    def refresh_dir(self):
+        if self._current_file is None:
+            return False
+        self._load_gen += 1
+        gen = self._load_gen
+        target = self._current_file
+        self.status_lbl.set_text("Loading…")
+
+        def worker():
+            rows = []
+            err = None
+            try:
+                attrs = "standard::name,standard::display-name,standard::type,standard::size,standard::icon,standard::content-type,time::modified"
+                enum = target.enumerate_children(attrs, Gio.FileQueryInfoFlags.NONE, None)
+                while True:
+                    info = enum.next_file(None)
+                    if info is None:
+                        break
+                    name = info.get_display_name() or info.get_name()
+                    child = target.get_child(info.get_name())
+                    is_dir = info.get_file_type() == Gio.FileType.DIRECTORY
+                    sz = -1 if is_dir else int(info.get_size())
+                    ctype = info.get_content_type() or ""
+                    type_str = "Folder" if is_dir else (Gio.content_type_get_description(ctype) if ctype else "File")
+                    mtime = int(info.get_attribute_uint64("time::modified") or 0)
+                    mod_str = time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime)) if mtime else ""
+                    rows.append((info.get_icon(), name, child.get_uri(), "" if is_dir else _fmt_size(sz), sz, type_str, mod_str, mtime, is_dir))
+                enum.close(None)
+            except Exception as e:
+                err = str(e)
+
+            def apply():
+                if gen != self._load_gen:
+                    return False
+                self.store.clear()
+                for gicon, name, uri, sz_s, sz_b, ty, ms, mt, is_dir in rows:
+                    pb_l = self._icons.get(gicon, 48)
+                    pb_s = self._icons.get(gicon, 20)
+                    self.store.append([pb_l, pb_s, name, uri, sz_s, sz_b, ty, ms, mt, is_dir])
+                if err:
+                    self.status_lbl.set_text(f"Error: {err}")
+                else:
+                    self._update_status()
+                return False
+
+            GLib.idle_add(apply)
+
+        threading.Thread(target=worker, daemon=True).start()
+        return False
+
+    def _update_status(self):
+        total = len(self.filter_model)
+        sel = self.get_selected_uris()
+        if sel:
+            self.status_lbl.set_text(f"{len(sel)} selected • {total} item(s)")
+        else:
+            self.status_lbl.set_text(f"{total} item(s)")
+
+    def get_selected_uris(self):
+        uris = []
+        if self._list_mode:
+            model, paths = self.list_view.get_selection().get_selected_rows()
+            for p in paths:
+                it = model.get_iter(p)
+                if it:
+                    uris.append(model[it][3])
+        else:
+            for p in self.icon_view.get_selected_items():
+                it = self.sort_model.get_iter(p)
+                if it:
+                    uris.append(self.sort_model[it][3])
+        return uris
+
+    def _activate_uri(self, uri):
+        gfile = Gio.File.new_for_uri(uri)
+        try:
+            info = gfile.query_info("standard::type", Gio.FileQueryInfoFlags.NONE, None)
+            if info.get_file_type() == Gio.FileType.DIRECTORY:
+                self.navigate_to(gfile)
+                return
+        except Exception:
+            pass
+        path = gfile.get_path() or ""
+        if path.lower().endswith(ARCHIVE_EXTS):
+            subprocess.Popen(["/opt/unity-7.8/bin/unity-archiver", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return
+        try:
+            Gio.AppInfo.launch_default_for_uri(uri, None)
+        except Exception as e:
+            self.show_toast(f"Cannot open: {e}", 2800)
+
+    def _on_icon_activated(self, _iv, path):
+        it = self.sort_model.get_iter(path)
+        if it:
+            self._activate_uri(self.sort_model[it][3])
+
+    def _on_list_activated(self, _tv, path, _col):
+        it = self.sort_model.get_iter(path)
+        if it:
+            self._activate_uri(self.sort_model[it][3])
+
+    def _on_view_click(self, widget, ev):
+        if ev.button == 3:
+            self._show_context_menu(ev)
+            return True
+        return False
+
+    def _show_context_menu(self, ev):
+        sel = self.get_selected_uris()
+        m = Gtk.Menu()
+        def add_i(lbl, cb):
+            mi = Gtk.MenuItem(label=lbl)
+            mi.connect("activate", lambda *_: cb())
+            m.append(mi)
+
+        if sel:
+            add_i("Open", lambda: [self._activate_uri(u) for u in sel])
+            m.append(Gtk.SeparatorMenuItem())
+            add_i("Cut", lambda: self.action_copy_cut(True))
+            add_i("Copy", lambda: self.action_copy_cut(False))
+            if len(sel) == 1:
+                add_i("Rename…", self.action_rename)
+            paths = [Gio.File.new_for_uri(u).get_path() for u in sel]
+            paths = [p for p in paths if p]
+            if paths:
+                m.append(Gtk.SeparatorMenuItem())
+                add_i("Compress…", lambda: subprocess.Popen(["/opt/unity-7.8/bin/unity-archiver", "--compress"] + paths, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                if len(paths) == 1 and paths[0].lower().endswith(ARCHIVE_EXTS):
+                    add_i("Extract Here", lambda: subprocess.Popen(["/opt/unity-7.8/bin/unity-archiver", "--extract-here", paths[0]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+            m.append(Gtk.SeparatorMenuItem())
+            add_i("Move to Trash", self.action_trash)
+            add_i("Properties", self.action_properties)
+        else:
+            add_i("New Folder…", self.action_new_folder)
+            add_i("New Document…", self.action_new_document)
+            if self._clip_uris:
+                add_i("Paste", self.action_paste)
+            m.append(Gtk.SeparatorMenuItem())
+            add_i("Open in Terminal", self.action_open_terminal)
+            add_i("Show Hidden Files" if not self._show_hidden else "Hide Hidden Files", self.toggle_hidden)
+        m.show_all()
+        m.popup_at_pointer(ev)
+
+    def _prompt_text(self, title, initial=""):
+        dlg = Gtk.Dialog(title=title, transient_for=self, flags=0)
+        dlg.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_OK", Gtk.ResponseType.OK)
+        ent = Gtk.Entry()
+        ent.set_text(initial)
+        ent.set_width_chars(34)
+        ent.set_activates_default(True)
+        dlg.set_default_response(Gtk.ResponseType.OK)
+        box = dlg.get_content_area()
+        box.set_border_width(12)
+        box.pack_start(ent, False, False, 6)
+        dlg.show_all()
+        val = ent.get_text().strip() if dlg.run() == Gtk.ResponseType.OK else ""
+        dlg.destroy()
+        return val
+
+    def action_new_folder(self):
+        base = self._current_file.get_path() if self._current_file else None
+        if not base:
+            return
+        name = self._prompt_text("New Folder", "New Folder")
+        if name:
+            try:
+                os.makedirs(os.path.join(base, name), exist_ok=False)
+                self.refresh_dir()
+            except Exception as e:
+                self.show_toast(str(e), 2600)
+
+    def action_new_document(self):
+        base = self._current_file.get_path() if self._current_file else None
+        if not base:
+            return
+        name = self._prompt_text("New Document", "Untitled.txt")
+        if name:
+            try:
+                open(os.path.join(base, name), "a", encoding="utf-8").close()
+                self.refresh_dir()
+            except Exception as e:
+                self.show_toast(str(e), 2600)
+
+    def action_rename(self):
+        sel = self.get_selected_uris()
+        if len(sel) != 1:
+            return
+        f = Gio.File.new_for_uri(sel[0])
+        old = f.get_basename() or ""
+        new_name = self._prompt_text("Rename", old)
+        if new_name and new_name != old:
+            try:
+                f.set_display_name(new_name, None)
+                self.refresh_dir()
+            except Exception as e:
+                self.show_toast(f"Rename failed: {e}", 2800)
+
+    def action_copy_cut(self, is_cut):
+        sel = self.get_selected_uris()
+        if sel:
+            self._clip_uris = sel
+            self._clip_cut = is_cut
+            self.show_toast(f"{'Cut' if is_cut else 'Copied'} {len(sel)} item(s)")
+
+    def action_paste(self):
+        dest_dir = self._current_file.get_path() if self._current_file else None
+        if not dest_dir or not self._clip_uris:
+            return
+        uris = list(self._clip_uris)
+        cut = self._clip_cut
+        if cut:
+            self._clip_uris = []
+
+        def worker():
+            cnt = 0
+            for u in uris:
+                src = Gio.File.new_for_uri(u).get_path()
+                if not src or not os.path.exists(src):
+                    continue
+                dst = os.path.join(dest_dir, os.path.basename(src))
+                if os.path.exists(dst):
+                    stem, ext = os.path.splitext(dst)
+                    dst = f"{stem} (copy){ext}"
+                try:
+                    if cut:
+                        shutil.move(src, dst)
+                    elif os.path.isdir(src):
+                        shutil.copytree(src, dst)
+                    else:
+                        shutil.copy2(src, dst)
+                    cnt += 1
+                except Exception:
+                    pass
+            GLib.idle_add(lambda: (self.refresh_dir(), self.show_toast(f"Pasted {cnt} item(s)"), False)[2])
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def action_trash(self):
+        sel = self.get_selected_uris()
+        if not sel:
+            return
+        cnt = 0
+        for u in sel:
+            try:
+                Gio.File.new_for_uri(u).trash(None)
+                cnt += 1
+            except Exception:
+                pass
+        self.refresh_dir()
+        self.show_toast(f"Moved {cnt} item(s) to Trash")
+
+    def action_delete_perm(self):
+        sel = self.get_selected_uris()
+        if not sel:
+            return
+        def _do():
+            for u in sel:
+                p = Gio.File.new_for_uri(u).get_path()
+                if p and os.path.exists(p):
+                    if os.path.isdir(p):
+                        shutil.rmtree(p, ignore_errors=True)
+                    else:
+                        try:
+                            os.unlink(p)
+                        except Exception:
+                            pass
+            self.refresh_dir()
+        dlg = MuaDialog(
+            self, self.chameleon, "Delete Permanently?",
+            f"Permanently delete {len(sel)} selected item(s)? This cannot be undone.",
+            [("Delete", "user-trash-symbolic", _do), ("Cancel", "process-stop-symbolic", lambda: None)],
+        )
+        dlg.show_all()
+
+    def action_properties(self):
+        sel = self.get_selected_uris()
+        target = Gio.File.new_for_uri(sel[0]) if sel else self._current_file
+        if not target:
+            return
+        p = target.get_path() or target.get_uri()
+        sz = ""
+        if target.get_path() and os.path.isfile(target.get_path()):
+            sz = f"\nSize: {_fmt_size(os.path.getsize(target.get_path()))}"
+        dlg = MuaDialog(self, self.chameleon, os.path.basename(p) or p, f"Location: {p}{sz}", [("Close", "window-close-symbolic", lambda: None)])
+        dlg.show_all()
+
+    def action_open_terminal(self):
+        cwd = (self._current_file.get_path() if self._current_file else None) or os.path.expanduser("~")
+        subprocess.Popen(["/opt/unity-7.8/bin/unity-terminal", "--working-directory", cwd], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def action_select_all(self):
+        if self._list_mode:
+            self.list_view.get_selection().select_all()
+        else:
+            self.icon_view.select_all()
+
+    def set_list_mode(self, list_mode):
+        self._list_mode = bool(list_mode)
+        self.view_stack.set_visible_child_name("list" if self._list_mode else "icons")
+
+    def toggle_hidden(self):
+        self._show_hidden = not self._show_hidden
+        self.filter_model.refilter()
+        self._update_status()
+        self.show_toast(f"Hidden files {'shown' if self._show_hidden else 'hidden'}", 1300)
+
+    def focus_search(self):
+        self.search_bar.entry.grab_focus()
+
+    def _on_search(self, txt):
+        self._search_q = (txt or "").strip().lower()
+        self.filter_model.refilter()
+        self._update_status()
+
+    def toggle_location_edit(self):
+        if self.loc_stack.get_visible_child_name() == "crumbs":
+            self.loc_entry.set_text(self._current_file.get_path() or self._current_file.get_uri())
+            self.loc_stack.set_visible_child_name("entry")
+            self.loc_entry.grab_focus()
+        else:
+            self.loc_stack.set_visible_child_name("crumbs")
+
+    def _on_loc_activate(self, ent):
+        txt = ent.get_text().strip()
+        self.loc_stack.set_visible_child_name("crumbs")
+        if txt:
+            self.navigate_to(self._resolve_arg(txt))
+
+    def go_back(self):
+        if self._back:
+            self._forward.append(self._current_file)
+            self.navigate_to(self._back.pop(), record=False)
+
+    def go_forward(self):
+        if self._forward:
+            self._back.append(self._current_file)
+            self.navigate_to(self._forward.pop(), record=False)
+
+    def go_up(self):
+        if self._current_file:
+            p = self._current_file.get_parent()
+            if p:
+                self.navigate_to(p)
+
+    def action_about(self):
+        dlg = MuaDialog(
+            self, self.chameleon, "Files 7.8.1 (MUA)",
+            "Modern Unity App file manager with GPU Chameleon glass, Cloud Drives sync, Archive Manager integration, and Unity HUD support.",
+            [("Close", "window-close-symbolic", lambda: None)],
+        )
+        dlg.show_all()
+
+
+class FilesApp(MuaApplication):
+    def __init__(self, initial_uri=None):
+        super().__init__("org.unity78.Files")
+        self._initial = initial_uri
+
+    def do_activate(self):
+        win = FilesWindow(self, self._initial)
+        win.show_all()
+
+
+def main():
+    arg = sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else None
+    app = FilesApp(arg)
+    return app.run([])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

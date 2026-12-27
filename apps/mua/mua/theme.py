@@ -437,6 +437,161 @@ separator.mua-sep {
     background-color: rgba(255, 255, 255, 0.14);
     min-height: 1px;
 }
+
+/* Shared MUA Glass Chrome for Native Apps (Toolbars, Sidebars, Lists, Trees, Tabs, Inputs) */
+.mua-toolbar {
+    background-color: rgba(0, 0, 0, 0.16);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+    padding: 5px 10px;
+}
+.mua-statusbar {
+    background-color: rgba(0, 0, 0, 0.24);
+    border-top: 1px solid rgba(255, 255, 255, 0.10);
+    padding: 4px 12px;
+    font-size: 12px;
+}
+.mua-sidebar {
+    background-color: rgba(0, 0, 0, 0.20);
+    border-right: 1px solid rgba(255, 255, 255, 0.10);
+}
+window.mua-window paned > separator {
+    background-color: rgba(255, 255, 255, 0.12);
+    min-width: 1px;
+    min-height: 1px;
+}
+button.mua-icon-btn {
+    background-image: none;
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    padding: 4px 7px;
+    color: #FFFFFF;
+    box-shadow: none;
+    transition: all 110ms ease-out;
+}
+button.mua-icon-btn:hover {
+    background-color: rgba(255, 255, 255, 0.16);
+    border-color: rgba(255, 255, 255, 0.28);
+}
+button.mua-icon-btn:active,
+button.mua-icon-btn:checked {
+    background-color: rgba(221, 72, 20, 0.78);
+    border-color: rgba(255, 185, 155, 0.55);
+}
+button.mua-icon-btn:disabled {
+    opacity: 0.42;
+}
+window.mua-window entry:not(.mua-search),
+window.mua-window spinbutton {
+    background-image: none;
+    background-color: rgba(0, 0, 0, 0.34);
+    color: #FFFFFF;
+    caret-color: #FFFFFF;
+    border: 1px solid rgba(255, 255, 255, 0.30);
+    border-radius: 4px;
+    padding: 4px 8px;
+    box-shadow: none;
+}
+window.mua-window entry:not(.mua-search):focus {
+    border-color: rgba(233, 84, 32, 0.90);
+}
+window.mua-window combobox button.combo {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.09);
+    color: #FFFFFF;
+    border: 1px solid rgba(255, 255, 255, 0.24);
+    border-radius: 4px;
+    padding: 4px 10px;
+    box-shadow: none;
+}
+window.mua-window combobox button.combo:hover {
+    background-color: rgba(255, 255, 255, 0.18);
+    border-color: rgba(255, 255, 255, 0.44);
+}
+window.mua-window list {
+    background-color: transparent;
+    color: #FFFFFF;
+}
+window.mua-window list row {
+    background-color: transparent;
+    border-radius: 5px;
+    margin: 1px 4px;
+    padding: 5px 8px;
+    color: #FFFFFF;
+}
+window.mua-window list row:hover {
+    background-color: rgba(255, 255, 255, 0.12);
+}
+window.mua-window list row:selected {
+    background-color: rgba(221, 72, 20, 0.78);
+    color: #FFFFFF;
+}
+window.mua-window treeview.view,
+window.mua-window iconview.view {
+    background-color: transparent;
+    color: #FFFFFF;
+}
+window.mua-window treeview.view:selected,
+window.mua-window iconview.view:selected {
+    background-color: rgba(221, 72, 20, 0.78);
+    color: #FFFFFF;
+    border-radius: 5px;
+}
+window.mua-window treeview header button {
+    background-image: none;
+    background-color: rgba(0, 0, 0, 0.24);
+    color: rgba(255, 255, 255, 0.85);
+    border: none;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.14);
+    border-right: 1px solid rgba(255, 255, 255, 0.08);
+    padding: 5px 8px;
+    box-shadow: none;
+}
+window.mua-window notebook,
+window.mua-window notebook stack {
+    background-color: transparent;
+    border: none;
+}
+window.mua-window notebook header {
+    background-color: rgba(0, 0, 0, 0.22);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+}
+window.mua-window notebook header tab {
+    background-image: none;
+    background-color: transparent;
+    border: none;
+    border-bottom: 2px solid transparent;
+    padding: 6px 12px;
+    color: rgba(255, 255, 255, 0.70);
+    box-shadow: none;
+}
+window.mua-window notebook header tab:hover {
+    background-color: rgba(255, 255, 255, 0.08);
+    color: #FFFFFF;
+}
+window.mua-window notebook header tab:checked {
+    background-color: rgba(255, 255, 255, 0.10);
+    border-bottom-color: #E95420;
+    color: #FFFFFF;
+}
+window.mua-window textview.mua-editor,
+window.mua-window textview.mua-editor text {
+    background-color: rgba(0, 0, 0, 0.22);
+    color: #FFFFFF;
+    caret-color: #E95420;
+}
+window.mua-window scrollbar {
+    background-color: transparent;
+}
+window.mua-window scrollbar slider {
+    background-color: rgba(255, 255, 255, 0.28);
+    border-radius: 6px;
+    min-width: 6px;
+    min-height: 6px;
+}
+window.mua-window scrollbar slider:hover {
+    background-color: rgba(255, 255, 255, 0.48);
+}
 """
 
 
