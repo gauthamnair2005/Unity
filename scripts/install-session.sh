@@ -30,6 +30,7 @@ install -m 644 "$ROOT/apps/unity-auth/auth_dialog.py" "$PREFIX/lib/unity-auth/au
 install -m 755 "$ROOT/apps/unity-auth/unity-polkit-agent" "$PREFIX/libexec/unity-polkit-agent"
 install -m 755 "$ROOT/apps/unity-auth/unity-askpass" "$PREFIX/bin/unity-askpass"
 install -m 755 "$ROOT/apps/unity-auth/unity-sudo" "$PREFIX/bin/unity-sudo"
+install -m 755 "$ROOT/apps/unity-run/unity-run" "$PREFIX/bin/unity-run"
 for shim in gksudo gksu kdesudo kdesu; do
   ln -sf "$PREFIX/bin/unity-sudo" "$PREFIX/bin/$shim"
 done

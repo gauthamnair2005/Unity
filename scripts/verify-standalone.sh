@@ -40,6 +40,7 @@ for pyf in \
   "$ROOT/apps/unity-auth/unity-polkit-agent" \
   "$ROOT/apps/unity-auth/unity-askpass" \
   "$ROOT/apps/unity-auth/unity-sudo" \
+  "$ROOT/apps/unity-run/unity-run" \
   "$ROOT/apps/unity-panel-shell/unity-78-panel-shell" \
   "$ROOT/apps/mua/mua/chameleon.py" \
   "$ROOT/apps/mua/mua/theme.py" \

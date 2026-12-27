@@ -1,0 +1,710 @@
+#!/usr/bin/env python3
+"""
+Unity 7.8 MUA Run Dialog (unity-run)
+Triggered via Super+R to quickly launch applications, commands, folders, or URLs.
+
+Features:
+  - Authentic Unity 7.8 Chameleon GPU frosted glass (_UNITY_MUA_GLASS = 1)
+  - Live dynamic accent color synced with ChameleonEngine
+  - Instant search across .desktop apps, $PATH commands, and run history
+  - Keyboard-first: Up/Down to select, Tab to autocomplete, Enter to run,
+    Ctrl+Enter to run in Terminal, Ctrl+Shift+Enter to run as Administrator
+    (via MUA unity-sudo), Escape to close
+  - Single-instance toggle when pressed again via Super+R
+"""
+
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+for _p in (
+    os.path.join(os.environ.get("UNITY_78_PREFIX", "/opt/unity-7.8"), "lib", "mua"),
+    os.path.abspath(os.path.join(_HERE, "..", "mua")),
+):
+    if os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango
+
+from mua.chameleon import ChameleonEngine
+from mua.theme import install_mua_css, paint_mua_glass, update_mua_accent_css
+from mua.widgets import _load_icon_widget, _set_x11_mua_glass_property
+
+PREFIX = os.environ.get("UNITY_78_PREFIX", "/opt/unity-7.8")
+HISTORY_PATH = os.path.join(GLib.get_user_config_dir(), "unity-7.8", "run-history.json")
+MAX_HISTORY = 30
+
+QUICK_ALIASES = {
+    "files": ("Files", "system-file-manager", os.path.join(PREFIX, "bin", "unity-files")),
+    "settings": ("Settings", "preferences-system", os.path.join(PREFIX, "bin", "unity-control-center")),
+    "tweaks": ("Tweaks", "preferences-desktop", os.path.join(PREFIX, "bin", "unity-tweak-tool")),
+    "software": ("Software", "org.gnome.Software", os.path.join(PREFIX, "bin", "unity-software")),
+    "notes": ("Notes", "unity-notes", os.path.join(PREFIX, "bin", "unity-notes")),
+    "terminal": ("Terminal", "utilities-terminal", os.path.join(PREFIX, "bin", "unity-terminal")),
+    "clock": ("Clock", "unity-clock", os.path.join(PREFIX, "bin", "unity-clock")),
+    "archiver": ("Archive Manager", "unity-archiver", os.path.join(PREFIX, "bin", "unity-archiver")),
+    "media": ("Media Player", "unity-media-player", os.path.join(PREFIX, "bin", "unity-media-player")),
+}
+
+RUN_CSS = """
+window.mua-run-dialog {
+    background-color: transparent;
+}
+.mua-run-title {
+    font-size: 15px;
+    font-weight: 700;
+    color: #ffffff;
+}
+.mua-run-subtitle {
+    font-size: 12px;
+    color: rgba(255, 255, 255, 0.78);
+}
+entry.mua-run-entry {
+    background-image: none;
+    background-color: rgba(0, 0, 0, 0.36);
+    color: #ffffff;
+    caret-color: #ffffff;
+    border: 1px solid rgba(255, 255, 255, 0.30);
+    border-radius: 9px;
+    padding: 10px 13px;
+    font-size: 14px;
+    min-height: 24px;
+}
+entry.mua-run-entry:focus {
+    border-color: @mua_accent;
+    box-shadow: 0 0 0 2px alpha(@mua_accent, 0.38);
+}
+list.mua-run-list {
+    background-color: rgba(0, 0, 0, 0.22);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 9px;
+    padding: 4px;
+}
+list.mua-run-list row {
+    border-radius: 7px;
+    padding: 6px 9px;
+    color: #ffffff;
+}
+list.mua-run-list row:hover {
+    background-color: rgba(255, 255, 255, 0.10);
+}
+list.mua-run-list row:selected {
+    background-color: @mua_accent;
+    color: #ffffff;
+}
+.mua-run-row-name {
+    font-size: 13px;
+    font-weight: 600;
+    color: #ffffff;
+}
+.mua-run-row-sub {
+    font-size: 11px;
+    color: rgba(255, 255, 255, 0.70);
+}
+.mua-run-badge {
+    background-color: rgba(255, 255, 255, 0.14);
+    border-radius: 5px;
+    padding: 1px 6px;
+    font-size: 10px;
+    font-weight: 600;
+    color: rgba(255, 255, 255, 0.85);
+}
+.mua-run-error {
+    background-color: rgba(224, 27, 36, 0.30);
+    border: 1px solid rgba(255, 107, 107, 0.55);
+    border-radius: 7px;
+    padding: 6px 10px;
+    color: #ffd6d6;
+    font-size: 12px;
+    font-weight: 600;
+}
+checkbutton.mua-run-check {
+    color: rgba(255, 255, 255, 0.88);
+    font-size: 12px;
+}
+button.mua-run-secondary {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.12);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    border-radius: 8px;
+    color: #ffffff;
+    padding: 7px 15px;
+    font-weight: 600;
+    font-size: 12.5px;
+}
+button.mua-run-secondary:hover {
+    background-color: rgba(255, 255, 255, 0.20);
+}
+button.mua-run-primary {
+    background-image: none;
+    background-color: @mua_accent;
+    border: 1px solid rgba(255, 255, 255, 0.28);
+    border-radius: 8px;
+    color: #ffffff;
+    padding: 7px 20px;
+    font-weight: 700;
+    font-size: 12.5px;
+}
+button.mua-run-primary:hover {
+    background-color: shade(@mua_accent, 1.12);
+}
+"""
+
+
+def _load_history() -> list[str]:
+    try:
+        with open(HISTORY_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, list):
+                return [str(x) for x in data if isinstance(x, str) and x.strip()][:MAX_HISTORY]
+    except Exception:
+        pass
+    return []
+
+
+def _save_history(entry: str):
+    entry = entry.strip()
+    if not entry:
+        return
+    hist = [x for x in _load_history() if x != entry]
+    hist.insert(0, entry)
+    try:
+        os.makedirs(os.path.dirname(HISTORY_PATH), exist_ok=True)
+        with open(HISTORY_PATH, "w", encoding="utf-8") as f:
+            json.dump(hist[:MAX_HISTORY], f, indent=2)
+    except Exception:
+        pass
+
+
+def _index_desktop_apps():
+    """Return list of dicts representing launchable desktop applications."""
+    apps = []
+    seen = set()
+    try:
+        for info in Gio.AppInfo.get_all():
+            if not info.should_show():
+                continue
+            name = info.get_display_name() or info.get_name() or ""
+            exe = info.get_executable() or ""
+            if not name or not exe:
+                continue
+            key = (name.lower(), os.path.basename(exe).lower())
+            if key in seen:
+                continue
+            seen.add(key)
+            gicon = info.get_icon()
+            icon_name = gicon.to_string() if gicon else "application-x-executable"
+            desc = info.get_description() or os.path.basename(exe)
+            apps.append({
+                "kind": "app",
+                "name": name,
+                "cmd": os.path.basename(exe),
+                "desc": desc,
+                "icon": icon_name,
+                "app_info": info,
+                "search": f"{name} {os.path.basename(exe)} {desc}".lower(),
+            })
+    except Exception:
+        pass
+    return apps
+
+
+def _index_path_bins():
+    bins = set()
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        if not d or not os.path.isdir(d):
+            continue
+        try:
+            for fn in os.listdir(d):
+                if not fn.startswith("."):
+                    bins.add(fn)
+        except Exception:
+            pass
+    return sorted(bins)
+
+
+class MuaRunWindow(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Run")
+        self.chameleon = ChameleonEngine()
+        install_mua_css()
+        update_mua_accent_css(self.chameleon.accent_hex)
+        self.chameleon.connect("changed", self._on_chameleon_change)
+
+        prov = Gtk.CssProvider()
+        prov.load_from_data(RUN_CSS.encode("utf-8"))
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(),
+            prov,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 14,
+        )
+
+        self._apps = _index_desktop_apps()
+        self._bins = _index_path_bins()
+        self._history = _load_history()
+        self._current_items: list[dict] = []
+
+        self.set_decorated(False)
+        self.set_resizable(False)
+        self.set_position(Gtk.WindowPosition.CENTER_ALWAYS)
+        self.set_type_hint(Gdk.WindowTypeHint.DIALOG)
+        self.set_keep_above(True)
+        self.set_skip_taskbar_hint(True)
+        self.set_skip_pager_hint(True)
+        self.set_default_size(520, -1)
+        self.get_style_context().add_class("mua-dialog")
+        self.get_style_context().add_class("mua-run-dialog")
+
+        screen = self.get_screen()
+        visual = screen.get_rgba_visual()
+        if visual is not None and screen.is_composited():
+            self.set_visual(visual)
+        self.set_app_paintable(True)
+
+        self.connect("realize", self._on_realize)
+        self.connect("draw", self._on_draw)
+        self.connect("key-press-event", self._on_key_press)
+        self.connect("button-press-event", self._on_drag_start)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        root.set_border_width(20)
+        self.add(root)
+
+        # --- Header ---
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        ic = _load_icon_widget("utilities-terminal", size=40)
+        hdr.pack_start(ic, False, False, 0)
+
+        hcol = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        t_lbl = Gtk.Label(label="Run Application or Command", xalign=0)
+        t_lbl.get_style_context().add_class("mua-run-title")
+        s_lbl = Gtk.Label(label="Type an app name, command, folder path, or URL (Super+R)", xalign=0)
+        s_lbl.get_style_context().add_class("mua-run-subtitle")
+        hcol.pack_start(t_lbl, False, False, 0)
+        hcol.pack_start(s_lbl, False, False, 0)
+        hdr.pack_start(hcol, True, True, 0)
+        root.pack_start(hdr, False, False, 0)
+
+        # --- Command Input ---
+        self.entry = Gtk.Entry()
+        self.entry.set_placeholder_text("e.g. firefox, files, ~/Downloads, https://ubuntu.com…")
+        self.entry.get_style_context().add_class("mua-run-entry")
+        self.entry.set_icon_from_icon_name(Gtk.EntryIconPosition.PRIMARY, "system-search-symbolic")
+        self.entry.connect("changed", self._on_query_changed)
+        self.entry.connect("activate", lambda *_: self._execute_current())
+        root.pack_start(self.entry, False, False, 0)
+
+        # --- Inline Error Banner ---
+        self.err_lbl = Gtk.Label(xalign=0)
+        self.err_lbl.set_line_wrap(True)
+        self.err_lbl.get_style_context().add_class("mua-run-error")
+        self.err_lbl.set_no_show_all(True)
+        root.pack_start(self.err_lbl, False, False, 0)
+
+        # --- Live Suggestions / Quick Launch List ---
+        self.listbox = Gtk.ListBox()
+        self.listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.listbox.get_style_context().add_class("mua-run-list")
+        self.listbox.connect("row-activated", lambda _lb, row: self._execute_row(row))
+        root.pack_start(self.listbox, False, False, 0)
+
+        # --- Options Row: Run in Terminal + Run as Administrator ---
+        opts = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+        self.chk_term = Gtk.CheckButton(label="Run in Terminal")
+        self.chk_term.get_style_context().add_class("mua-run-check")
+        self.chk_admin = Gtk.CheckButton(label="Run as Administrator")
+        self.chk_admin.get_style_context().add_class("mua-run-check")
+        opts.pack_start(self.chk_term, False, False, 0)
+        opts.pack_start(self.chk_admin, False, False, 0)
+        root.pack_start(opts, False, False, 0)
+
+        # --- Footer Buttons ---
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        footer.set_margin_top(2)
+
+        btn_browse = Gtk.Button(label="Browse…")
+        btn_browse.get_style_context().add_class("mua-run-secondary")
+        btn_browse.connect("clicked", self._on_browse)
+        footer.pack_start(btn_browse, False, False, 0)
+
+        btn_run = Gtk.Button(label="Run")
+        btn_run.get_style_context().add_class("mua-run-primary")
+        btn_run.connect("clicked", lambda *_: self._execute_current())
+        footer.pack_end(btn_run, False, False, 0)
+
+        btn_cancel = Gtk.Button(label="Cancel")
+        btn_cancel.get_style_context().add_class("mua-run-secondary")
+        btn_cancel.connect("clicked", lambda *_: self.close())
+        footer.pack_end(btn_cancel, False, False, 0)
+
+        root.pack_start(footer, False, False, 0)
+
+        self._refresh_suggestions("")
+        self.show_all()
+        GLib.idle_add(self._focus_entry)
+
+    # ---------- Window & Glass ----------
+    def _on_realize(self, *_args):
+        _set_x11_mua_glass_property(self.get_window(), 1, radius=12)
+
+    def _on_draw(self, widget, cr):
+        alloc = widget.get_allocation()
+        paint_mua_glass(cr, alloc.width, alloc.height, self.chameleon, radius=12.0, draw_border=True)
+        return False
+
+    def _on_chameleon_change(self, *_args):
+        update_mua_accent_css(self.chameleon.accent_hex)
+        self.queue_draw()
+
+    def _on_drag_start(self, _w, ev):
+        if ev.button == 1 and ev.type == Gdk.EventType.BUTTON_PRESS and ev.y < 76:
+            self.begin_move_drag(ev.button, int(ev.x_root), int(ev.y_root), ev.time)
+        return False
+
+    def _focus_entry(self):
+        self.present_with_time(Gdk.CURRENT_TIME)
+        self.entry.grab_focus()
+        return False
+
+    # ---------- Keyboard Navigation ----------
+    def _on_key_press(self, _w, ev):
+        key = ev.keyval
+        state = ev.state
+        ctrl = bool(state & Gdk.ModifierType.CONTROL_MASK)
+        shift = bool(state & Gdk.ModifierType.SHIFT_MASK)
+
+        if key == Gdk.KEY_Escape:
+            self.close()
+            return True
+
+        if key in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) and ctrl:
+            if shift:
+                self.chk_admin.set_active(True)
+            else:
+                self.chk_term.set_active(True)
+            self._execute_current()
+            return True
+
+        if key == Gdk.KEY_Down:
+            self._move_selection(1)
+            return True
+        if key == Gdk.KEY_Up:
+            self._move_selection(-1)
+            return True
+        if key == Gdk.KEY_Tab:
+            row = self.listbox.get_selected_row()
+            if row is not None and hasattr(row, "_item"):
+                self.entry.set_text(row._item["cmd"])
+                self.entry.set_position(-1)
+            return True
+        return False
+
+    def _move_selection(self, delta: int):
+        rows = self.listbox.get_children()
+        if not rows:
+            return
+        cur = self.listbox.get_selected_row()
+        idx = rows.index(cur) if cur in rows else -1
+        nxt = (idx + delta) % len(rows)
+        self.listbox.select_row(rows[nxt])
+
+    # ---------- Search & Suggestions ----------
+    def _on_query_changed(self, _entry):
+        self.err_lbl.set_visible(False)
+        self._refresh_suggestions(self.entry.get_text().strip())
+
+    def _refresh_suggestions(self, query: str):
+        for child in self.listbox.get_children():
+            self.listbox.remove(child)
+        self._current_items = []
+        q = query.lower()
+
+        items = []
+        if not q:
+            # Recent history first, then Quick Launch core apps
+            for h in self._history[:3]:
+                items.append({
+                    "kind": "history",
+                    "name": h,
+                    "cmd": h,
+                    "desc": "Recent command",
+                    "icon": "utilities-terminal",
+                    "badge": "Recent",
+                })
+            for alias_key in ("files", "terminal", "software", "settings", "notes", "clock"):
+                if len(items) >= 6:
+                    break
+                name, icon, path = QUICK_ALIASES[alias_key]
+                if any(it["cmd"] == alias_key or it["cmd"] == path for it in items):
+                    continue
+                items.append({
+                    "kind": "quick",
+                    "name": name,
+                    "cmd": alias_key,
+                    "exec": path,
+                    "desc": f"Quick launch {name}",
+                    "icon": icon,
+                    "badge": "Quick",
+                })
+        else:
+            # 1. Exact/prefix quick alias matches
+            for k, (name, icon, path) in QUICK_ALIASES.items():
+                if k.startswith(q) or name.lower().startswith(q):
+                    items.append({
+                        "kind": "quick",
+                        "name": name,
+                        "cmd": k,
+                        "exec": path,
+                        "desc": path,
+                        "icon": icon,
+                        "badge": "App",
+                    })
+
+            # 2. Installed .desktop apps (prefix matches ranked ahead of substring)
+            app_prefix = []
+            app_sub = []
+            for a in self._apps:
+                if a["name"].lower().startswith(q) or a["cmd"].lower().startswith(q):
+                    app_prefix.append(a)
+                elif q in a["search"]:
+                    app_sub.append(a)
+            for a in (app_prefix + app_sub):
+                if len(items) >= 6:
+                    break
+                if any(it["name"].lower() == a["name"].lower() for it in items):
+                    continue
+                items.append({**a, "badge": "App"})
+
+            # 3. Matching history entries
+            for h in self._history:
+                if len(items) >= 6:
+                    break
+                if q in h.lower() and not any(it["cmd"] == h for it in items):
+                    items.append({
+                        "kind": "history",
+                        "name": h,
+                        "cmd": h,
+                        "desc": "Recent command",
+                        "icon": "utilities-terminal",
+                        "badge": "Recent",
+                    })
+
+            # 4. Matching $PATH executables
+            if len(items) < 6 and " " not in q:
+                for b in self._bins:
+                    if len(items) >= 6:
+                        break
+                    if b.startswith(q) and not any(it["cmd"] == b for it in items):
+                        items.append({
+                            "kind": "bin",
+                            "name": b,
+                            "cmd": b,
+                            "desc": shutil.which(b) or b,
+                            "icon": "application-x-executable",
+                            "badge": "Command",
+                        })
+
+        self._current_items = items[:6]
+        for it in self._current_items:
+            row = Gtk.ListBoxRow()
+            row._item = it
+            hb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            ic = _load_icon_widget(it.get("icon", "application-x-executable"), size=24)
+            hb.pack_start(ic, False, False, 0)
+
+            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+            nl = Gtk.Label(label=it["name"], xalign=0)
+            nl.get_style_context().add_class("mua-run-row-name")
+            nl.set_ellipsize(Pango.EllipsizeMode.END)
+            dl = Gtk.Label(label=it.get("desc", ""), xalign=0)
+            dl.get_style_context().add_class("mua-run-row-sub")
+            dl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+            col.pack_start(nl, False, False, 0)
+            col.pack_start(dl, False, False, 0)
+            hb.pack_start(col, True, True, 0)
+
+            if it.get("badge"):
+                bl = Gtk.Label(label=it["badge"])
+                bl.get_style_context().add_class("mua-run-badge")
+                bl.set_valign(Gtk.Align.CENTER)
+                hb.pack_end(bl, False, False, 0)
+
+            row.add(hb)
+            self.listbox.add(row)
+
+        self.listbox.set_visible(bool(self._current_items))
+        self.listbox.show_all()
+        if q and self._current_items:
+            first = self.listbox.get_row_at_index(0)
+            if first is not None:
+                self.listbox.select_row(first)
+
+    # ---------- Execution ----------
+    def _on_browse(self, *_args):
+        dlg = Gtk.FileChooserDialog(
+            title="Select Application or File to Run",
+            transient_for=self,
+            action=Gtk.FileChooserAction.OPEN,
+        )
+        dlg.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_Select", Gtk.ResponseType.OK)
+        if dlg.run() == Gtk.ResponseType.OK:
+            path = dlg.get_filename()
+            if path:
+                self.entry.set_text(shlex.quote(path))
+                self.entry.set_position(-1)
+        dlg.destroy()
+
+    def _execute_row(self, row):
+        if row is not None and hasattr(row, "_item"):
+            self._launch_item(row._item)
+
+    def _execute_current(self):
+        raw = self.entry.get_text().strip()
+        row = self.listbox.get_selected_row()
+
+        if not raw:
+            if row is not None and hasattr(row, "_item"):
+                self._launch_item(row._item)
+            return
+
+        # If user typed a query matching a selected desktop app or quick alias (and no extra args/flags)
+        if row is not None and hasattr(row, "_item") and " " not in raw:
+            it = row._item
+            if it["kind"] in ("app", "quick") and (
+                raw.lower() == it["cmd"].lower()
+                or it["name"].lower().startswith(raw.lower())
+                or it["cmd"].lower().startswith(raw.lower())
+            ) and not shutil.which(raw):
+                self._launch_item(it)
+                return
+            if it["kind"] == "quick" and raw.lower() == it["cmd"].lower():
+                self._launch_item(it)
+                return
+
+        self._launch_command(raw)
+
+    def _launch_item(self, item: dict):
+        as_term = self.chk_term.get_active()
+        as_admin = self.chk_admin.get_active()
+
+        if item["kind"] == "app" and not as_term and not as_admin and item.get("app_info"):
+            try:
+                item["app_info"].launch([], None)
+                _save_history(item["cmd"])
+                self.close()
+                return
+            except Exception:
+                pass
+
+        if item["kind"] == "quick" and item.get("exec"):
+            self._launch_command(item["exec"], hist_label=item["cmd"])
+            return
+
+        self._launch_command(item["cmd"])
+
+    def _launch_command(self, raw: str, hist_label: str | None = None):
+        as_term = self.chk_term.get_active()
+        as_admin = self.chk_admin.get_active()
+
+        # 1. URLs -> xdg-open
+        if not as_term and not as_admin and (
+            raw.startswith("http://") or raw.startswith("https://") or raw.startswith("mailto:") or raw.startswith("file://")
+        ):
+            subprocess.Popen(["xdg-open", raw], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            _save_history(hist_label or raw)
+            self.close()
+            return
+
+        # 2. Local directory/file path (e.g. ~/Downloads or /etc)
+        expanded = os.path.expanduser(raw)
+        if not as_term and os.path.exists(expanded):
+            if os.path.isdir(expanded):
+                files_bin = os.path.join(PREFIX, "bin", "unity-files")
+                if not os.path.isfile(files_bin):
+                    files_bin = "xdg-open"
+                cmd = [files_bin, expanded]
+            elif os.access(expanded, os.X_OK):
+                cmd = [expanded]
+            else:
+                cmd = ["xdg-open", expanded]
+            self._spawn_final(cmd, as_admin=as_admin, hist_label=hist_label or raw)
+            return
+
+        # 3. Run in Terminal
+        if as_term:
+            term_bin = os.path.join(PREFIX, "bin", "unity-terminal")
+            if not os.path.isfile(term_bin):
+                term_bin = shutil.which("x-terminal-emulator") or "xterm"
+            inner = f"{raw}; echo; read -n 1 -s -r -p 'Press any key to close…'"
+            cmd = [term_bin, "-e", "bash", "-lc", inner]
+            self._spawn_final(cmd, as_admin=as_admin, hist_label=hist_label or raw)
+            return
+
+        # 4. Direct command or shell expression
+        has_shell_ops = any(op in raw for op in ("|", "&&", "||", ";", ">", "<", "$", "*", "~"))
+        if has_shell_ops:
+            cmd = ["bash", "-lc", raw]
+        else:
+            try:
+                cmd = shlex.split(raw)
+            except ValueError as exc:
+                self.err_lbl.set_text(f"Invalid command syntax: {exc}")
+                self.err_lbl.set_visible(True)
+                return
+            if not cmd:
+                return
+            if not os.path.isabs(cmd[0]) and not shutil.which(cmd[0]):
+                self.err_lbl.set_text(f"Command not found: “{cmd[0]}”")
+                self.err_lbl.set_visible(True)
+                return
+
+        self._spawn_final(cmd, as_admin=as_admin, hist_label=hist_label or raw)
+
+    def _spawn_final(self, cmd: list[str], as_admin: bool, hist_label: str):
+        if as_admin:
+            mua_sudo = os.path.join(PREFIX, "bin", "unity-sudo")
+            if not os.path.isfile(mua_sudo):
+                mua_sudo = shutil.which("unity-sudo") or "pkexec"
+            if "unity-sudo" in mua_sudo:
+                cmd = [mua_sudo, "-t", "Run as Administrator", "-m", f"Enter your password to run “{hist_label}” as Administrator.", "--"] + cmd
+            else:
+                cmd = [mua_sudo] + cmd
+        try:
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            _save_history(hist_label)
+            self.close()
+        except Exception as exc:
+            self.err_lbl.set_text(f"Failed to launch: {exc}")
+            self.err_lbl.set_visible(True)
+
+
+class MuaRunApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="org.unity78.Run", flags=Gio.ApplicationFlags.FLAGS_NONE)
+        self._win = None
+
+    def do_activate(self):
+        if self._win is not None and self._win.get_visible():
+            # Pressing Super+R again toggles the Run dialog closed cleanly
+            self._win.close()
+            self._win = None
+            return
+        self._win = MuaRunWindow(self)
+        self._win.connect("destroy", lambda *_: setattr(self, "_win", None))
+
+
+def main() -> int:
+    app = MuaRunApp()
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

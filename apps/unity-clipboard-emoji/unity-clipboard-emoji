@@ -255,6 +255,7 @@ GrabModeAsync = 1
 KeyPress = 2
 
 # X11 KeySyms
+XK_r = 0x0072
 XK_v = 0x0076
 XK_period = 0x002E
 XK_semicolon = 0x003B
@@ -470,7 +471,8 @@ class X11HotkeyListener:
                 return
             self.root = self.x11.XDefaultRootWindow(self.dpy)
 
-            # Always grab Super+V, Super+., Super+;, Super+Escape
+            # Always grab Super+R, Super+V, Super+., Super+;, Super+Escape
+            self._grab_combo(XK_r, Mod4Mask, "run")
             self._grab_combo(XK_v, Mod4Mask, "clipboard")
             self._grab_combo(XK_period, Mod4Mask, "emoji")
             self._grab_combo(XK_semicolon, Mod4Mask, "emoji")
@@ -495,7 +497,12 @@ class X11HotkeyListener:
                         kc = ev.xkey.keycode
                         has_super = bool(ev.xkey.state & Mod4Mask)
                         tag = self.code_map.get((kc, has_super))
-                        if tag == "clipboard":
+                        if tag == "run":
+                            try:
+                                subprocess.Popen(["/opt/unity-7.8/bin/unity-run"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                            except Exception:
+                                pass
+                        elif tag == "clipboard":
                             GLib.idle_add(self.app.toggle_clipboard_popup)
                         elif tag == "emoji":
                             GLib.idle_add(self.app.toggle_emoji_popup)
