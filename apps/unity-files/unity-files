@@ -33,6 +33,7 @@ from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
 
 from mua import MuaApplication, MuaDialog, MuaSearchBar, MuaWindow
 from mua import cloud_drive
+from mua.widgets import _DashLensPip
 
 ACCOUNTS_INI = os.path.join(GLib.get_user_config_dir(), "unity-7.8", "online-accounts.ini")
 ARCHIVE_EXTS = (".zip", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".tar.zst", ".7z", ".rar")
@@ -82,6 +83,154 @@ class _IconCache:
         return pb
 
 
+class _TabState:
+    """Per-tab navigation & search state for Unity Dash-style bottom lens tabs."""
+
+    def __init__(self, tab_id, gfile=None, cloud_uri=None, label="Home"):
+        self.tab_id = tab_id
+        self.gfile = gfile
+        self.cloud_uri = cloud_uri
+        self.cloud_crumbs = []
+        self.cloud_items = {}
+        self.back = []
+        self.forward = []
+        self.search_q = ""
+        self.label = label
+
+
+class _DashTabBar(Gtk.Box):
+    """
+    Unity 7 Dash-style bottom Lens/Scope bar for multi-tab browsing:
+    pure white flat monochrome icons + titles with the signature downward white
+    triangle pip above the active tab, plus middle-click / close and '+' New Tab.
+    """
+
+    def __init__(self, on_select, on_close, on_new):
+        super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        self.get_style_context().add_class("mua-lens-bar")
+        self.set_halign(Gtk.Align.FILL)
+        self._on_select = on_select
+        self._on_close = on_close
+        self._on_new = on_new
+
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
+        sw.set_shadow_type(Gtk.ShadowType.NONE)
+        sw.set_propagate_natural_height(True)
+
+        self._inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self._inner.set_halign(Gtk.Align.CENTER)
+        sw.add(self._inner)
+        self.pack_start(sw, True, True, 0)
+
+        # Dash-style '+' New Tab lens button
+        new_btn = Gtk.Button()
+        new_btn.get_style_context().add_class("mua-lens-btn")
+        new_btn.set_tooltip_text("New Tab (Ctrl+T)")
+        col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        col.set_valign(Gtk.Align.CENTER)
+        spacer = Gtk.Box()
+        spacer.set_size_request(12, 7)
+        col.pack_start(spacer, False, False, 0)
+        ic = Gtk.Image.new_from_icon_name("list-add-symbolic", Gtk.IconSize.MENU)
+        ic.set_pixel_size(18)
+        col.pack_start(ic, False, False, 0)
+        new_btn.add(col)
+        new_btn.connect("clicked", lambda *_: self._on_new())
+        self.pack_end(new_btn, False, False, 4)
+
+    @staticmethod
+    def _icon_for_tab(tab):
+        if tab.cloud_uri:
+            return "weather-overcast-symbolic"
+        if tab.gfile:
+            uri = tab.gfile.get_uri()
+            if uri.startswith("trash:"):
+                return "user-trash-symbolic"
+            path = tab.gfile.get_path() or ""
+            home = os.path.expanduser("~")
+            if path == home:
+                return "user-home-symbolic"
+            if path == "/":
+                return "drive-harddisk-symbolic"
+            if path == os.path.join(home, "Desktop"):
+                return "user-desktop-symbolic"
+            if path == os.path.join(home, "Downloads"):
+                return "folder-download-symbolic"
+            if path == os.path.join(home, "Documents"):
+                return "folder-documents-symbolic"
+            if path == os.path.join(home, "Music"):
+                return "folder-music-symbolic"
+            if path == os.path.join(home, "Pictures"):
+                return "folder-pictures-symbolic"
+            if path == os.path.join(home, "Videos"):
+                return "folder-videos-symbolic"
+            if uri.startswith(("sftp:", "smb:", "davs:", "ftp:")):
+                return "folder-remote-symbolic"
+        return "folder-symbolic"
+
+    def render(self, tabs, active_id):
+        for ch in list(self._inner.get_children()):
+            self._inner.remove(ch)
+
+        show_close = len(tabs) > 1
+        for tab in tabs:
+            is_active = tab.tab_id == active_id
+            wrap = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+
+            btn = Gtk.Button()
+            btn.get_style_context().add_class("mua-lens-btn")
+            if is_active:
+                btn.get_style_context().add_class("mua-lens-active")
+            btn.set_tooltip_text(tab.label)
+
+            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            col.set_halign(Gtk.Align.CENTER)
+            pip = _DashLensPip()
+            pip.set_active(is_active)
+            col.pack_start(pip, False, False, 0)
+
+            hb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            hb.set_halign(Gtk.Align.CENTER)
+            im = Gtk.Image.new_from_icon_name(self._icon_for_tab(tab), Gtk.IconSize.MENU)
+            im.set_pixel_size(18)
+            hb.pack_start(im, False, False, 0)
+
+            lbl = Gtk.Label(label=tab.label)
+            lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            lbl.set_max_width_chars(18)
+            hb.pack_start(lbl, False, False, 0)
+            col.pack_start(hb, False, False, 0)
+
+            btn.add(col)
+            btn.connect("clicked", lambda _b, tid=tab.tab_id: self._on_select(tid))
+
+            def _on_press(_w, ev, tid=tab.tab_id):
+                if ev.button == 2 and show_close:
+                    self._on_close(tid)
+                    return True
+                return False
+
+            btn.connect("button-press-event", _on_press)
+            wrap.pack_start(btn, False, False, 0)
+
+            if show_close:
+                cb = Gtk.Button()
+                cb.get_style_context().add_class("mua-lens-btn")
+                cb.set_tooltip_text("Close Tab (Ctrl+W)")
+                cb.set_valign(Gtk.Align.END)
+                cb.set_margin_bottom(3)
+                ci = Gtk.Image.new_from_icon_name("window-close-symbolic", Gtk.IconSize.MENU)
+                ci.set_pixel_size(12)
+                cb.add(ci)
+                cb.connect("clicked", lambda _b, tid=tab.tab_id: self._on_close(tid))
+                wrap.pack_start(cb, False, False, 0)
+
+            self._inner.pack_start(wrap, False, False, 0)
+
+        self._inner.show_all()
+
+
 class FilesWindow(MuaWindow):
     def __init__(self, app, initial_uri=None):
         super().__init__(app, title="Files", width=980, height=620, frameless=True, radius=10.0)
@@ -106,18 +255,22 @@ class FilesWindow(MuaWindow):
         self._clip_uris = []
         self._clip_cut = False
         self._load_gen = 0
+        self._tabs = []
+        self._active_tab_id = None
+        self._next_tab_id = 1
 
         self._build_menus()
         self._build_ui()
+        self.connect("key-press-event", self._on_tab_shortcuts)
         self._setup_accounts_monitor()
         self._reload_mounts()
         self._reload_cloud_drives()
 
         if initial_uri and str(initial_uri).startswith("unity-cloud://"):
-            self.navigate_cloud(str(initial_uri), record=False)
+            self.new_tab(cloud_uri=str(initial_uri))
         else:
             start = self._resolve_arg(initial_uri)
-            self.navigate_to(start, record=False)
+            self.new_tab(gfile=start)
 
     def _resolve_arg(self, arg):
         if arg:
@@ -132,14 +285,17 @@ class FilesWindow(MuaWindow):
 
     def _build_menus(self):
         self.add_menu("_File", [
-            ("New _Window", lambda: FilesWindow(self.app, self._current_file.get_uri() if self._current_file else None).show_all(), "<Control>n"),
+            ("New _Tab", lambda: self.new_tab(), "<Control>t"),
+            ("_Close Tab", self.close_current_tab, "<Control>w"),
+            ("New _Window", lambda: FilesWindow(self.app, self._current_file.get_uri() if self._current_file else (self._cloud_uri or None)).show_all(), "<Control>n"),
+            None,
             ("New _Folder…", self.action_new_folder, "<Control><Shift>n"),
             ("New _Document…", self.action_new_document),
             None,
             ("Open in _Terminal", self.action_open_terminal, "<Control><Alt>t"),
             ("_Properties", self.action_properties, "<Alt>Return"),
             None,
-            ("_Close", self.close, "<Control>q"),
+            ("_Quit", self.close, "<Control>q"),
         ])
         self.add_menu("_Edit", [
             ("Cu_t", lambda: self.action_copy_cut(True), "<Control>x"),
@@ -360,6 +516,145 @@ class FilesWindow(MuaWindow):
         sb.pack_start(self.status_lbl, True, True, 0)
         self.content_area.pack_end(sb, False, False, 0)
 
+        # Unity 7 Dash-style bottom Lens/Scope Multi-Tab Bar
+        self.tab_bar = _DashTabBar(
+            on_select=self.switch_tab,
+            on_close=self.close_tab,
+            on_new=lambda: self.new_tab(),
+        )
+        self.set_lens_bar(self.tab_bar)
+
+    # ── Dash-Style Multi-Tab Management ───────────────────────────────────
+    def _tab_label_for(self, gfile=None, cloud_uri=None, cloud_crumbs=None):
+        if cloud_uri:
+            if cloud_crumbs:
+                return cloud_crumbs[-1][0]
+            parsed = cloud_drive.parse_cloud_uri(cloud_uri)
+            if parsed:
+                return "Google Drive" if parsed[0] == "google" else "OneDrive"
+            return "Cloud Drive"
+        if gfile:
+            uri = gfile.get_uri()
+            if uri.startswith("trash:"):
+                return "Trash"
+            path = gfile.get_path()
+            if path:
+                home = os.path.expanduser("~")
+                if path == home:
+                    return "Home"
+                if path == "/":
+                    return "File System"
+                return os.path.basename(path) or path
+            return uri
+        return "Files"
+
+    def _get_active_tab(self):
+        for t in self._tabs:
+            if t.tab_id == self._active_tab_id:
+                return t
+        return None
+
+    def _save_active_tab_state(self):
+        t = self._get_active_tab()
+        if not t:
+            return
+        t.gfile = self._current_file
+        t.cloud_uri = self._cloud_uri
+        t.cloud_crumbs = list(self._cloud_crumbs)
+        t.cloud_items = dict(self._cloud_items)
+        t.back = list(self._back)
+        t.forward = list(self._forward)
+        t.search_q = self._search_q
+        t.label = self._tab_label_for(t.gfile, t.cloud_uri, t.cloud_crumbs)
+
+    def _sync_tab_bar(self):
+        self._save_active_tab_state()
+        if hasattr(self, "tab_bar"):
+            self.tab_bar.render(self._tabs, self._active_tab_id)
+
+    def new_tab(self, gfile=None, cloud_uri=None, label=None):
+        self._save_active_tab_state()
+        if gfile is None and cloud_uri is None:
+            if self._current_file is not None:
+                gfile = self._current_file
+            elif self._cloud_uri is not None:
+                cloud_uri = self._cloud_uri
+            else:
+                gfile = Gio.File.new_for_path(os.path.expanduser("~"))
+        tid = self._next_tab_id
+        self._next_tab_id += 1
+        lbl = label or self._tab_label_for(gfile, cloud_uri)
+        tab = _TabState(tid, gfile=gfile, cloud_uri=cloud_uri, label=lbl)
+        self._tabs.append(tab)
+        self._active_tab_id = tid
+        self._back = []
+        self._forward = []
+        self._search_q = ""
+        self.search_bar.entry.set_text("")
+        if cloud_uri:
+            self.navigate_cloud(cloud_uri, label=label, record=False, reset_crumbs=True)
+        else:
+            self.navigate_to(gfile, record=False)
+        self._sync_tab_bar()
+
+    def switch_tab(self, tab_id):
+        if tab_id == self._active_tab_id:
+            return
+        target = next((t for t in self._tabs if t.tab_id == tab_id), None)
+        if not target:
+            return
+        self._save_active_tab_state()
+        self._active_tab_id = tab_id
+        self._back = list(target.back)
+        self._forward = list(target.forward)
+        self._search_q = target.search_q
+        self.search_bar.entry.set_text(target.search_q)
+        if target.cloud_uri:
+            self._cloud_crumbs = list(target.cloud_crumbs)
+            self._cloud_items = dict(target.cloud_items)
+            self.navigate_cloud(target.cloud_uri, label=target.label, record=False, reset_crumbs=not bool(target.cloud_crumbs))
+        else:
+            self.navigate_to(target.gfile or Gio.File.new_for_path(os.path.expanduser("~")), record=False)
+        self._sync_tab_bar()
+
+    def close_tab(self, tab_id):
+        if len(self._tabs) <= 1:
+            self.close()
+            return
+        idx = next((i for i, t in enumerate(self._tabs) if t.tab_id == tab_id), None)
+        if idx is None:
+            return
+        was_active = tab_id == self._active_tab_id
+        self._tabs.pop(idx)
+        if was_active:
+            new_idx = min(idx, len(self._tabs) - 1)
+            self._active_tab_id = None
+            self.switch_tab(self._tabs[new_idx].tab_id)
+        else:
+            self._sync_tab_bar()
+
+    def close_current_tab(self):
+        if self._active_tab_id is not None:
+            self.close_tab(self._active_tab_id)
+
+    def _on_tab_shortcuts(self, _w, ev):
+        ctrl = bool(ev.state & Gdk.ModifierType.CONTROL_MASK)
+        shift = bool(ev.state & Gdk.ModifierType.SHIFT_MASK)
+        alt = bool(ev.state & Gdk.ModifierType.MOD1_MASK)
+        if ctrl and ev.keyval in (Gdk.KEY_Tab, Gdk.KEY_ISO_Left_Tab, Gdk.KEY_Page_Down, Gdk.KEY_Page_Up):
+            if len(self._tabs) > 1:
+                idx = next((i for i, t in enumerate(self._tabs) if t.tab_id == self._active_tab_id), 0)
+                step = -1 if (shift or ev.keyval in (Gdk.KEY_ISO_Left_Tab, Gdk.KEY_Page_Up)) else 1
+                nxt = self._tabs[(idx + step) % len(self._tabs)]
+                self.switch_tab(nxt.tab_id)
+            return True
+        if alt and Gdk.KEY_1 <= ev.keyval <= Gdk.KEY_9:
+            i = ev.keyval - Gdk.KEY_1
+            if i < len(self._tabs):
+                self.switch_tab(self._tabs[i].tab_id)
+                return True
+        return False
+
     def _make_sidebar_row(self, label, icon_name, uri):
         row = Gtk.ListBoxRow()
         row._uri = uri
@@ -513,6 +808,7 @@ class FilesWindow(MuaWindow):
         except Exception:
             self._dir_monitor = None
 
+        self._sync_tab_bar()
         self.refresh_dir()
 
     def navigate_cloud(self, uri, label=None, record=True, reset_crumbs=False):
@@ -561,6 +857,7 @@ class FilesWindow(MuaWindow):
 
         self._rebuild_breadcrumbs()
         self._update_nav_buttons()
+        self._sync_tab_bar()
         self.refresh_dir()
 
     def _rebuild_breadcrumbs(self):
@@ -814,6 +1111,8 @@ class FilesWindow(MuaWindow):
                 add_i("Open", lambda: [self._activate_uri(u) for u in sel])
                 if len(sel) == 1:
                     it = self._cloud_items.get(sel[0])
+                    if it and it.is_dir:
+                        add_i("Open in New Tab", lambda u=sel[0], n=it.name: self.new_tab(cloud_uri=u, label=n))
                     if it and not it.is_dir:
                         add_i("Download Copy…", lambda item=it: self.action_cloud_download(item))
                     if it and it.web_url:
@@ -832,6 +1131,13 @@ class FilesWindow(MuaWindow):
 
         if sel:
             add_i("Open", lambda: [self._activate_uri(u) for u in sel])
+            if len(sel) == 1:
+                gf = Gio.File.new_for_uri(sel[0])
+                try:
+                    if gf.query_info("standard::type", Gio.FileQueryInfoFlags.NONE, None).get_file_type() == Gio.FileType.DIRECTORY:
+                        add_i("Open in New Tab", lambda f=gf: self.new_tab(gfile=f))
+                except Exception:
+                    pass
             m.append(Gtk.SeparatorMenuItem())
             add_i("Cut", lambda: self.action_copy_cut(True))
             add_i("Copy", lambda: self.action_copy_cut(False))
