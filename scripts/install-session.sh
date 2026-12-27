@@ -30,7 +30,20 @@ install -m 644 "$ROOT/apps/unity-auth/auth_dialog.py" "$PREFIX/lib/unity-auth/au
 install -m 755 "$ROOT/apps/unity-auth/unity-polkit-agent" "$PREFIX/libexec/unity-polkit-agent"
 install -m 755 "$ROOT/apps/unity-auth/unity-askpass" "$PREFIX/bin/unity-askpass"
 install -m 755 "$ROOT/apps/unity-auth/unity-sudo" "$PREFIX/bin/unity-sudo"
-ln -sf "$PREFIX/bin/unity-sudo" "$PREFIX/bin/gksudo"
+for shim in gksudo gksu kdesudo kdesu; do
+  ln -sf "$PREFIX/bin/unity-sudo" "$PREFIX/bin/$shim"
+done
+# OS-wide SUDO_ASKPASS / SSH_ASKPASS default for Unity 7.8 sessions
+if [ -d /etc/profile.d ]; then
+  cat > /etc/profile.d/unity-78-auth.sh <<'EOF'
+# Unity 7.8 MUA default graphical askpass for sudo -A / ssh
+if [ -x /opt/unity-7.8/bin/unity-askpass ]; then
+  export SUDO_ASKPASS="${SUDO_ASKPASS:-/opt/unity-7.8/bin/unity-askpass}"
+  export SSH_ASKPASS="${SSH_ASKPASS:-/opt/unity-7.8/bin/unity-askpass}"
+fi
+EOF
+  chmod 644 /etc/profile.d/unity-78-auth.sh
+fi
 install -m 644 "$ROOT/session/unity-7.8.conf" "$PREFIX/etc/compizconfig/config"
 install -m 644 "$ROOT/session/unity-7.8.ini" "$PREFIX/etc/compizconfig/unity-7.8.ini"
 install -m 644 "$ROOT/session/autostart"/*.desktop "$PREFIX/etc/xdg/autostart/"

@@ -214,9 +214,15 @@ def _run_stream(
         return False, str(exc)
 
 
-def _with_privilege(cmd: List[str]) -> List[str]:
+def _with_privilege(cmd: List[str], message: str = "") -> List[str]:
     if os.geteuid() == 0:
         return cmd
+    mua_sudo = "/opt/unity-7.8/bin/unity-sudo"
+    if not os.path.isfile(mua_sudo):
+        mua_sudo = shutil.which("unity-sudo") or ""
+    if mua_sudo:
+        msg = message or "Authentication is required to install, update, or remove software."
+        return [mua_sudo, "-t", "Software Center Authentication", "-m", msg, "--"] + cmd
     if shutil.which("pkexec"):
         return ["pkexec"] + cmd
     return cmd

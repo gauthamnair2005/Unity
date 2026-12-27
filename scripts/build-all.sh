@@ -253,7 +253,9 @@ install -m 644 "$ROOT/apps/unity-auth/auth_dialog.py" "$STAGE/lib/unity-auth/aut
 install -m 755 "$ROOT/apps/unity-auth/unity-polkit-agent" "$STAGE/libexec/unity-polkit-agent"
 install -m 755 "$ROOT/apps/unity-auth/unity-askpass" "$STAGE/bin/unity-askpass"
 install -m 755 "$ROOT/apps/unity-auth/unity-sudo" "$STAGE/bin/unity-sudo"
-ln -sf "$PREFIX/bin/unity-sudo" "$STAGE/bin/gksudo"
+for shim in gksudo gksu kdesudo kdesu; do
+  ln -sf "$PREFIX/bin/unity-sudo" "$STAGE/bin/$shim"
+done
 ln -sf "$PREFIX/bin/unity-terminal" "$STAGE/bin/x-terminal-emulator"
 
 valac -X -w --pkg gtk+-3.0 --pkg gio-2.0 --pkg gio-unix-2.0 --pkg gdk-3.0 --pkg cairo --pkg gtk-layer-shell-0 \

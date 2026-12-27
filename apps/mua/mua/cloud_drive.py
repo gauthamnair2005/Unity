@@ -88,20 +88,28 @@ def is_rclone_available() -> bool:
 
 
 def install_rclone_helper(on_status: Optional[Callable[[str], None]] = None) -> Tuple[bool, str]:
-    """Install rclone using the host distro's native package manager via pkexec."""
+    """Install rclone using the host distro's native package manager via MUA unity-sudo (or pkexec)."""
     if is_rclone_available():
         return True, "Cloud sign-in helper (rclone) is already installed."
+    mua_sudo = "/opt/unity-7.8/bin/unity-sudo"
+    if not os.path.isfile(mua_sudo):
+        mua_sudo = shutil.which("unity-sudo") or ""
+    elev = (
+        [mua_sudo, "-t", "Cloud Drive Setup", "-m", "Authentication is required to install the cloud drive helper (rclone).", "--"]
+        if mua_sudo
+        else ["pkexec"]
+    )
     cmd = None
     if shutil.which("apt-get"):
-        cmd = ["pkexec", "apt-get", "install", "-y", "rclone"]
+        cmd = elev + ["apt-get", "install", "-y", "rclone"]
     elif shutil.which("dnf"):
-        cmd = ["pkexec", "dnf", "install", "-y", "rclone"]
+        cmd = elev + ["dnf", "install", "-y", "rclone"]
     elif shutil.which("pacman"):
-        cmd = ["pkexec", "pacman", "-S", "--noconfirm", "rclone"]
+        cmd = elev + ["pacman", "-S", "--noconfirm", "rclone"]
     elif shutil.which("zypper"):
-        cmd = ["pkexec", "zypper", "--non-interactive", "install", "rclone"]
+        cmd = elev + ["zypper", "--non-interactive", "install", "rclone"]
     elif shutil.which("apk"):
-        cmd = ["pkexec", "apk", "add", "rclone"]
+        cmd = elev + ["apk", "add", "rclone"]
     if not cmd:
         return False, "No supported package manager found to install rclone."
     if on_status:

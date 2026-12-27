@@ -14,6 +14,8 @@ export XDG_SESSION_TYPE="wayland"
 export XDG_CURRENT_DESKTOP="Unity:Unity78:Unity7:ubuntu"
 export DESKTOP_SESSION="unity-7.8-wayland"
 export UNITY_78_WAYLAND=1
+export SUDO_ASKPASS="${PREFIX}/bin/unity-askpass"
+export SSH_ASKPASS="${PREFIX}/bin/unity-askpass"
 export RUST_LOG="${RUST_LOG:-info}"
 
 exec "${PREFIX}/bin/unity-compositor" --drm --host-unity

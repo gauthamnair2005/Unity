@@ -293,6 +293,7 @@ class FilesWindow(MuaWindow):
             ("New _Document…", self.action_new_document),
             None,
             ("Open in _Terminal", self.action_open_terminal, "<Control><Alt>t"),
+            ("Open as _Administrator…", self.action_open_as_admin),
             ("_Properties", self.action_properties, "<Alt>Return"),
             None,
             ("_Quit", self.close, "<Control>q"),
@@ -1160,9 +1161,25 @@ class FilesWindow(MuaWindow):
                 add_i("Paste", self.action_paste)
             m.append(Gtk.SeparatorMenuItem())
             add_i("Open in Terminal", self.action_open_terminal)
+            add_i("Open Folder as Administrator…", self.action_open_as_admin)
             add_i("Show Hidden Files" if not self._show_hidden else "Hide Hidden Files", self.toggle_hidden)
         m.show_all()
         m.popup_at_pointer(ev)
+
+    def action_open_as_admin(self):
+        target = None
+        if self._current_file:
+            target = self._current_file.get_path() or self._current_file.get_uri()
+        target = target or os.path.expanduser("~")
+        mua_sudo = "/opt/unity-7.8/bin/unity-sudo"
+        if not os.path.isfile(mua_sudo):
+            mua_sudo = shutil.which("unity-sudo") or "pkexec"
+        files_bin = "/opt/unity-7.8/bin/unity-files"
+        cmd = [mua_sudo, "-t", "Files — Administrator", "-m", f"Enter your password to open “{target}” as Administrator.", "--", files_bin, target] if "unity-sudo" in mua_sudo else [mua_sudo, files_bin, target]
+        try:
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception as e:
+            self.show_toast(f"Elevation error: {e}", 3000)
 
     def _prompt_text(self, title, initial=""):
         dlg = Gtk.Dialog(title=title, transient_for=self, flags=0)

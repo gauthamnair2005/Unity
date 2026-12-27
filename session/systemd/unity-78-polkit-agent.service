@@ -1,0 +1,14 @@
+[Unit]
+Description=Unity 7.8 Native MUA Polkit Authentication Agent
+PartOf=unity-78-session.target
+After=graphical-session-pre.target
+
+[Service]
+Type=simple
+ExecStartPre=-/usr/bin/pkill -u %U -f "polkit-(gnome|mate)-authentication-agent-1|lxpolkit"
+ExecStart=/opt/unity-7.8/libexec/unity-polkit-agent
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=unity-78-session.target
