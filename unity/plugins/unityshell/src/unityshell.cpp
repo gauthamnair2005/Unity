@@ -3340,7 +3340,7 @@ bool UnityWindow::glDraw(const GLMatrix& matrix,
   {
     // GPU-accelerated Unity Launcher Tooltip / Quicklist glass for ALL context menus, dropdowns & tooltips!
     CompRect pop_rect(window->x(), window->y(), window->width(), window->height());
-    float rad = 5.0f;
+    float rad = 4.0f;  // QuicklistView / Tooltip CORNER_RADIUS
     uScreen->paintMuaBackdropBlur(this, pop_rect, region, attrib.opacity / 65535.0f, rad, false, 0, true);
   }
   else if (!is_nux_window_ &&
@@ -5139,6 +5139,9 @@ struct MuaBackdropBlurState
   GLint blur_uv_loc = -1;
   GLint blur_tex_loc = -1;
   GLint blur_dir_loc = -1;
+  GLint blur_sigma_loc = -1;
+  GLint blur_lo_loc = -1;
+  GLint blur_hi_loc = -1;
   GLint comp_pos_loc = -1;
   GLint comp_uv_loc = -1;
   GLint comp_tex_loc = -1;
@@ -5283,17 +5286,33 @@ struct MuaBackdropBlurState
       "  gl_Position = vec4(a_pos, 0.0, 1.0);\n"
       "}\n";
 
+    // Separable true Gaussian (linear-sampled, radius 8 taps/side) whose sigma is expressed in
+    // output-pixel steps (u_dir = one output pixel in source UV space). Dash material uses
+    // sigma 5.0 full-res px (BackgroundEffectHelper sigma_high); Quicklist uses nux
+    // QRP_GetBlurTexture(sigma 1.0 x 3 passes) = ~1.73 px.
     const char* blur_fs =
       "uniform sampler2D u_tex;\n"
       "uniform vec2 u_dir;\n"
+      "uniform float u_sigma;\n"
+      "uniform vec2 u_lo;\n"
+      "uniform vec2 u_hi;\n"
       "varying vec2 v_uv;\n"
       "void main() {\n"
-      "  vec4 c = texture2D(u_tex, v_uv) * 0.227027;\n"
-      "  c += texture2D(u_tex, clamp(v_uv + u_dir * 1.384615, vec2(0.001), vec2(0.999))) * 0.316216;\n"
-      "  c += texture2D(u_tex, clamp(v_uv - u_dir * 1.384615, vec2(0.001), vec2(0.999))) * 0.316216;\n"
-      "  c += texture2D(u_tex, clamp(v_uv + u_dir * 3.230769, vec2(0.001), vec2(0.999))) * 0.070270;\n"
-      "  c += texture2D(u_tex, clamp(v_uv - u_dir * 3.230769, vec2(0.001), vec2(0.999))) * 0.070270;\n"
-      "  gl_FragColor = vec4(c.rgb, 1.0);\n"
+      "  float s2 = 2.0 * u_sigma * u_sigma;\n"
+      "  vec3 acc = texture2D(u_tex, clamp(v_uv, u_lo, u_hi)).rgb;\n"
+      "  float wsum = 1.0;\n"
+      "  for (int k = 0; k < 8; ++k) {\n"
+      "    float i1 = float(2 * k + 1);\n"
+      "    float i2 = float(2 * k + 2);\n"
+      "    float w1 = exp(-(i1 * i1) / s2);\n"
+      "    float w2 = exp(-(i2 * i2) / s2);\n"
+      "    float w = w1 + w2;\n"
+      "    float off = (i1 * w1 + i2 * w2) / w;\n"
+      "    acc += w * texture2D(u_tex, clamp(v_uv + u_dir * off, u_lo, u_hi)).rgb;\n"
+      "    acc += w * texture2D(u_tex, clamp(v_uv - u_dir * off, u_lo, u_hi)).rgb;\n"
+      "    wsum += 2.0 * w;\n"
+      "  }\n"
+      "  gl_FragColor = vec4(acc / wsum, 1.0);\n"
       "}\n";
 
     const char* comp_fs =
@@ -5318,28 +5337,35 @@ struct MuaBackdropBlurState
       "  vec3 bg = texture2D(u_tex, bg_uv).rgb;\n"
       "  float bg_lum = dot(bg, vec3(0.2126, 0.7152, 0.0722));\n"
       "  vec3 col;\n"
+      "  vec2 px_top = vec2(v_uv.x * u_size.x, (1.0 - v_uv.y) * u_size.y);\n"
       "  if (u_quicklist > 0.5) {\n"
-      "    // Authentic Unity 7 Launcher Tooltip / Quicklist obsidian blurred glass\n"
-      "    vec3 tinted = mix(bg * 0.24, u_chameleon.rgb * 0.22, 0.22);\n"
-      "    float light_scrim = smoothstep(0.25, 0.85, bg_lum);\n"
-      "    col = mix(tinted, vec3(0.035, 0.032, 0.042), 0.58 + light_scrim * 0.24);\n"
-      "    vec2 dhl = vec2((v_uv.x - 0.5) * 1.35, (1.0 - v_uv.y) * 1.75);\n"
-      "    float hl = clamp(1.0 - length(dhl), 0.0, 1.0);\n"
-      "    col += vec3(hl * hl * 0.16);\n"
+      "    // EXACT Unity 7 Launcher Quicklist / Tooltip material (QuicklistView::UpdateTexture + CairoBaseWindow):\n"
+      "    //   light ~1.7px gaussian backdrop blur, black tint alpha 0.60, 4x4 white dot dither alpha 0.03\n"
+      "    //   at (0,0)+(2,2), top-center radial white highlight alpha 0.35 radius max(w,h)/1.6, then OVER blur.\n"
+      "    vec3 cc = vec3(0.0);\n"
+      "    float ca = 0.60;\n"
+      "    vec2 ip = floor(px_top);\n"
+      "    float mx = mod(ip.x, 4.0);\n"
+      "    float my = mod(ip.y, 4.0);\n"
+      "    float dot_on = ((mx < 0.5 && my < 0.5) || (abs(mx - 2.0) < 0.5 && abs(my - 2.0) < 0.5)) ? 1.0 : 0.0;\n"
+      "    float da = 0.03 * dot_on;\n"
+      "    cc = vec3(da) + cc * (1.0 - da);\n"
+      "    ca = da + ca * (1.0 - da);\n"
+      "    float hl_r = max(u_size.x, u_size.y) / 1.6;\n"
+      "    float hl_d = length(px_top - vec2(u_size.x * 0.5, 0.0));\n"
+      "    float ha = 0.35 * clamp(1.0 - hl_d / hl_r, 0.0, 1.0);\n"
+      "    cc = vec3(ha) + cc * (1.0 - ha);\n"
+      "    ca = ha + ca * (1.0 - ha);\n"
+      "    col = cc + bg * (1.0 - ca);\n"
       "  } else {\n"
+      "    // EXACT Unity 7 Dash material (OverlayRenderer / PanelView): sigma-5 gaussian blur of the backdrop,\n"
+      "    // LAYER_BLEND_MODE_OVERLAY with BGHash average colour, darken layer x0.9, then dash_sheen\n"
+      "    // (GL_DST_COLOR, GL_ONE => col += col * sheen).\n"
       "    vec3 ov = blend_overlay(bg, u_chameleon.rgb);\n"
-      "    col = mix(bg, mix(ov, u_chameleon.rgb, 0.58), clamp(u_chameleon.a, 0.72, 0.86));\n"
-      "    col *= 0.88;\n"
-      "    // Per-pixel light-surface contrast protection: keeps white text >9:1 legible over white apps/wallpapers!\n"
-      "    float light_scrim = smoothstep(0.22, 0.76, bg_lum);\n"
-      "    vec3 deep_velvet = u_chameleon.rgb * 0.44 + vec3(0.024, 0.018, 0.032);\n"
-      "    col = mix(col, deep_velvet, light_scrim * 0.76);\n"
-      "    float out_lum = dot(col, vec3(0.2126, 0.7152, 0.0722));\n"
-      "    if (out_lum > 0.24) col *= (0.24 / out_lum);\n"
-      "    vec2 px_top = vec2(v_uv.x * u_size.x, (1.0 - v_uv.y) * u_size.y);\n"
+      "    col = ov * 0.9;\n"
       "    if (u_sheen_size.x > 2.0 && px_top.x < u_sheen_size.x && px_top.y < u_sheen_size.y) {\n"
       "      float sh = texture2D(u_sheen_tex, px_top / u_sheen_size).a;\n"
-      "      col += col * sh + vec3(sh * 0.06);\n"
+      "      col += col * sh;\n"
       "    }\n"
       "  }\n"
       "  float mask = 1.0;\n"
@@ -5352,9 +5378,9 @@ struct MuaBackdropBlurState
       "    mask = clamp(0.5 - d, 0.0, 1.0);\n"
       "    if (u_top_only < 0.5) {\n"
       "      if (u_quicklist > 0.5) {\n"
-      "        // Signature Unity Quicklist/Tooltip crisp luminous white 1px rim\n"
+      "        // Quicklist outline: 1px white alpha 0.40 (QuicklistView outline_color)\n"
       "        float rim = smoothstep(-1.8, -0.7, d) * (1.0 - smoothstep(-0.3, 0.3, d));\n"
-      "        col = mix(col, vec3(1.0), rim * 0.42);\n"
+      "        col = mix(col, vec3(1.0), rim * 0.40);\n"
       "      } else {\n"
       "        float inner_ring = smoothstep(-2.2, -1.2, d) * (1.0 - smoothstep(-1.0, -0.2, d));\n"
       "        float outer_ring = smoothstep(-0.9, -0.1, d);\n"
@@ -5378,6 +5404,9 @@ struct MuaBackdropBlurState
     blur_uv_loc = (*GL::getAttribLocation)(blur_prog, "a_uv");
     blur_tex_loc = (*GL::getUniformLocation)(blur_prog, "u_tex");
     blur_dir_loc = (*GL::getUniformLocation)(blur_prog, "u_dir");
+    blur_sigma_loc = (*GL::getUniformLocation)(blur_prog, "u_sigma");
+    blur_lo_loc = (*GL::getUniformLocation)(blur_prog, "u_lo");
+    blur_hi_loc = (*GL::getUniformLocation)(blur_prog, "u_hi");
 
     comp_pos_loc = (*GL::getAttribLocation)(comp_prog, "a_pos");
     comp_uv_loc = (*GL::getAttribLocation)(comp_prog, "a_uv");
@@ -5401,7 +5430,7 @@ struct MuaBackdropBlurState
     available = true;
   }
 
-  void ensureBuffers(int cw, int ch)
+  void ensureBuffers(int cw, int ch, bool full_res)
   {
     if (cw > src_w || ch > src_h)
     {
@@ -5415,8 +5444,8 @@ struct MuaBackdropBlurState
       glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, src_w, src_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
     }
 
-    int bw = std::max(1, cw / 2);
-    int bh = std::max(1, ch / 2);
+    int bw = full_res ? std::max(1, cw) : std::max(1, cw / 2);
+    int bh = full_res ? std::max(1, ch) : std::max(1, ch / 2);
     if (bw != blur_w || bh != blur_h)
     {
       blur_w = bw;
@@ -5614,7 +5643,7 @@ void UnityScreen::paintMuaBackdropBlur(UnityWindow* uw, CompRect const& target_r
 
   if (do_capture)
   {
-    st.ensureBuffers(cw, ch);
+    st.ensureBuffers(cw, ch, quicklist_style);
 
     if (uw->mua_blur_tex_ == 0)
       glGenTextures(1, &uw->mua_blur_tex_);
@@ -5657,28 +5686,28 @@ void UnityScreen::paintMuaBackdropBlur(UnityWindow* uw, CompRect const& target_r
 
     glViewport(0, 0, st.blur_w, st.blur_h);
 
+    // Gaussian sigma in OUTPUT-pixel steps: Dash material = 5.0 full-res px (2.5 half-res px),
+    // Quicklist material = ~1.73 full-res px (nux sigma 1.0 x 3 passes) rendered at full resolution.
+    const float blur_sigma = quicklist_style ? 1.73f : 2.5f;
+    (*GL::uniform1f)(st.blur_sigma_loc, blur_sigma);
+
+    // Pass 1 (horizontal): source capture -> fbo_a (downsample + blur in one step)
     (*GL::bindFramebuffer)(GL_FRAMEBUFFER_EXT, st.fbo_a);
     glBindTexture(GL_TEXTURE_2D, st.tex_src);
     (*GL::vertexAttribPointer)(st.blur_uv_loc, 2, GL_FLOAT, GL_FALSE, 0, src_uv);
-    (*GL::uniform2f)(st.blur_dir_loc, 1.8f / static_cast<float>(st.src_w), 0.0f);
+    (*GL::uniform2f)(st.blur_dir_loc, u_max / static_cast<float>(st.blur_w), 0.0f);
+    (*GL::uniform2f)(st.blur_lo_loc, 0.5f / static_cast<float>(st.src_w), 0.5f / static_cast<float>(st.src_h));
+    (*GL::uniform2f)(st.blur_hi_loc, u_max - 0.5f / static_cast<float>(st.src_w), v_max - 0.5f / static_cast<float>(st.src_h));
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
-    (*GL::bindFramebuffer)(GL_FRAMEBUFFER_EXT, st.fbo_b);
-    (*GL::framebufferTexture2D)(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, GL_TEXTURE_2D, st.tex_b, 0);
-    glBindTexture(GL_TEXTURE_2D, st.tex_a);
-    (*GL::vertexAttribPointer)(st.blur_uv_loc, 2, GL_FLOAT, GL_FALSE, 0, unit_uv);
-    (*GL::uniform2f)(st.blur_dir_loc, 0.0f, 1.8f / static_cast<float>(st.blur_h));
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-
-    (*GL::bindFramebuffer)(GL_FRAMEBUFFER_EXT, st.fbo_a);
-    glBindTexture(GL_TEXTURE_2D, st.tex_b);
-    (*GL::uniform2f)(st.blur_dir_loc, 3.2f / static_cast<float>(st.blur_w), 0.0f);
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-
+    // Pass 2 (vertical): fbo_a -> this window's cached blur texture
     (*GL::bindFramebuffer)(GL_FRAMEBUFFER_EXT, st.fbo_b);
     (*GL::framebufferTexture2D)(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, GL_TEXTURE_2D, uw->mua_blur_tex_, 0);
     glBindTexture(GL_TEXTURE_2D, st.tex_a);
-    (*GL::uniform2f)(st.blur_dir_loc, 0.0f, 3.2f / static_cast<float>(st.blur_h));
+    (*GL::vertexAttribPointer)(st.blur_uv_loc, 2, GL_FLOAT, GL_FALSE, 0, unit_uv);
+    (*GL::uniform2f)(st.blur_dir_loc, 0.0f, 1.0f / static_cast<float>(st.blur_h));
+    (*GL::uniform2f)(st.blur_lo_loc, 0.5f / static_cast<float>(st.blur_w), 0.5f / static_cast<float>(st.blur_h));
+    (*GL::uniform2f)(st.blur_hi_loc, 1.0f - 0.5f / static_cast<float>(st.blur_w), 1.0f - 0.5f / static_cast<float>(st.blur_h));
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
     (*GL::framebufferTexture2D)(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, GL_TEXTURE_2D, st.tex_b, 0);

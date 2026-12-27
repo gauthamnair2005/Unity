@@ -59,11 +59,13 @@ popover,
 popover.background,
 tooltip,
 tooltip.background {
-    background-image: radial-gradient(ellipse at 50% 0%, rgba(255, 255, 255, 0.14), rgba(255, 255, 255, 0.0) 68%);
-    background-color: rgba(8, 7, 10, 0.34);
+    /* Material (blur, 60% black tint, dot dither, top highlight, 1px rim, 4px radius) is rendered
+       by the compositor with the exact Launcher Quicklist algorithm - GTK paints nothing here. */
+    background-image: none;
+    background-color: transparent;
     color: #ffffff;
-    border: 1px solid rgba(255, 255, 255, 0.42);
-    border-radius: 5px;
+    border: 1px solid transparent;
+    border-radius: 4px;
     box-shadow: none;
     margin: 0;
     padding: 5px;
