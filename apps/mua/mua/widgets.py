@@ -25,7 +25,7 @@ except Exception:
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
 
 from .chameleon import ChameleonEngine
-from .theme import UNITY_ICON_DIR, install_mua_css, paint_mua_glass
+from .theme import UNITY_ICON_DIR, install_mua_css, paint_mua_glass, update_mua_accent_css
 
 
 def _find_unity_asset(filename):
@@ -230,7 +230,8 @@ class MuaApplication(Gtk.Application):
 
     def do_startup(self):
         Gtk.Application.do_startup(self)
-        install_mua_css()
+        install_mua_css(self.chameleon.accent_hex)
+        self.chameleon.connect("changed", lambda ch: update_mua_accent_css(ch.accent_hex))
 
 
 class MuaWindow(Gtk.ApplicationWindow):

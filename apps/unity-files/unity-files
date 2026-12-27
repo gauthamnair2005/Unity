@@ -32,6 +32,7 @@ gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
 
 from mua import MuaApplication, MuaDialog, MuaSearchBar, MuaWindow
+from mua import cloud_drive
 
 ACCOUNTS_INI = os.path.join(GLib.get_user_config_dir(), "unity-7.8", "online-accounts.ini")
 ARCHIVE_EXTS = (".zip", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".tar.zst", ".7z", ".rar")
@@ -90,6 +91,9 @@ class FilesWindow(MuaWindow):
         self._back = []
         self._forward = []
         self._current_file = None
+        self._cloud_uri = None
+        self._cloud_crumbs = []
+        self._cloud_items = {}
         self._dir_monitor = None
         self._acc_monitor = None
         self._vol_monitor = Gio.VolumeMonitor.get()
@@ -109,8 +113,11 @@ class FilesWindow(MuaWindow):
         self._reload_mounts()
         self._reload_cloud_drives()
 
-        start = self._resolve_arg(initial_uri)
-        self.navigate_to(start, record=False)
+        if initial_uri and str(initial_uri).startswith("unity-cloud://"):
+            self.navigate_cloud(str(initial_uri), record=False)
+        else:
+            start = self._resolve_arg(initial_uri)
+            self.navigate_to(start, record=False)
 
     def _resolve_arg(self, arg):
         if arg:
@@ -375,6 +382,10 @@ class FilesWindow(MuaWindow):
         uri = getattr(row, "_uri", None)
         if not uri:
             return
+        if uri.startswith("unity-cloud://"):
+            lbl = getattr(row, "_cloud_label", None)
+            self.navigate_cloud(uri, label=lbl, reset_crumbs=True)
+            return
         gfile = Gio.File.new_for_uri(uri)
         if gfile.query_exists(None):
             self.navigate_to(gfile)
@@ -433,7 +444,10 @@ class FilesWindow(MuaWindow):
                     uri = cp.get(sec, "Uri", fallback="").strip()
                     name = cp.get(sec, "Name", fallback=sec).strip()
                     if uri:
-                        self.cloud_list.add(self._make_sidebar_row(name, "folder-remote-symbolic", uri))
+                        ic_name = "weather-overcast-symbolic" if uri.startswith("unity-cloud://") else "folder-remote-symbolic"
+                        row = self._make_sidebar_row(name, ic_name, uri)
+                        row._cloud_label = name
+                        self.cloud_list.add(row)
                         added += 1
             except Exception:
                 pass
@@ -461,12 +475,21 @@ class FilesWindow(MuaWindow):
             return False
         return True
 
+    def _current_location(self):
+        return self._cloud_uri if self._cloud_uri else self._current_file
+
     def navigate_to(self, gfile, record=True):
         if gfile is None:
             return
-        if record and self._current_file is not None and self._current_file.get_uri() != gfile.get_uri():
-            self._back.append(self._current_file)
-            self._forward.clear()
+        cur = self._current_location()
+        if record and cur is not None:
+            cur_u = cur if isinstance(cur, str) else cur.get_uri()
+            if cur_u != gfile.get_uri():
+                self._back.append(cur)
+                self._forward.clear()
+        self._cloud_uri = None
+        self._cloud_crumbs = []
+        self._cloud_items = {}
         self._current_file = gfile
         self._rebuild_breadcrumbs()
         self._update_nav_buttons()
@@ -492,10 +515,71 @@ class FilesWindow(MuaWindow):
 
         self.refresh_dir()
 
+    def navigate_cloud(self, uri, label=None, record=True, reset_crumbs=False):
+        parsed = cloud_drive.parse_cloud_uri(uri)
+        if not parsed:
+            self.show_toast(f"Invalid cloud URI: {uri}", 2800)
+            return
+        prov, acc_id, folder_id = parsed
+        cur = self._current_location()
+        if record and cur is not None:
+            cur_u = cur if isinstance(cur, str) else cur.get_uri()
+            if cur_u != uri:
+                self._back.append(cur)
+                self._forward.clear()
+        if self._dir_monitor:
+            try:
+                self._dir_monitor.cancel()
+            except Exception:
+                pass
+            self._dir_monitor = None
+
+        self._current_file = None
+        self._cloud_uri = uri
+        root_lbl = label or ("Google Drive" if prov == "google" else "OneDrive")
+        if reset_crumbs or not self._cloud_crumbs or folder_id == "root":
+            toks = cloud_drive.load_tokens()
+            rec = toks.get(acc_id, {})
+            email = rec.get("email") or acc_id.split(":", 1)[-1]
+            base_name = f"Google Drive ({email})" if prov == "google" else f"OneDrive ({email})"
+            self._cloud_crumbs = [(label or base_name, cloud_drive.make_cloud_uri(prov, acc_id, "root"))]
+            if folder_id != "root":
+                self._cloud_crumbs.append((label or folder_id, uri))
+        else:
+            # Trim if navigating to an ancestor crumb, else append
+            idx = next((i for i, (_l, u) in enumerate(self._cloud_crumbs) if u == uri), None)
+            if idx is not None:
+                self._cloud_crumbs = self._cloud_crumbs[: idx + 1]
+            else:
+                self._cloud_crumbs.append((root_lbl, uri))
+
+        disp = self._cloud_crumbs[-1][0]
+        ttl = f"{disp} — Files"
+        self.set_title(ttl)
+        if getattr(self, "title_label", None):
+            self.title_label.set_text(ttl)
+
+        self._rebuild_breadcrumbs()
+        self._update_nav_buttons()
+        self.refresh_dir()
+
     def _rebuild_breadcrumbs(self):
         for c in self.path_box.get_children():
             self.path_box.remove(c)
-        path = self._current_file.get_path()
+        if self._cloud_uri:
+            crumbs = self._cloud_crumbs[-5:]
+            for i, (lbl, u) in enumerate(crumbs):
+                b = Gtk.Button(label=lbl)
+                b.get_style_context().add_class("mua-icon-btn")
+                b.connect("clicked", lambda _w, cu=u, cl=lbl: self.navigate_cloud(cu, label=cl))
+                self.path_box.pack_start(b, False, False, 0)
+                if i < len(crumbs) - 1:
+                    sep = Gtk.Label(label="›")
+                    sep.get_style_context().add_class("mua-dim")
+                    self.path_box.pack_start(sep, False, False, 0)
+            self.path_box.show_all()
+            return
+        path = self._current_file.get_path() if self._current_file else None
         if path:
             parts = [p for p in path.split("/") if p]
             crumbs = [("/", "/")]
@@ -512,7 +596,7 @@ class FilesWindow(MuaWindow):
                     sep = Gtk.Label(label="›")
                     sep.get_style_context().add_class("mua-dim")
                     self.path_box.pack_start(sep, False, False, 0)
-        else:
+        elif self._current_file:
             b = Gtk.Button(label=self._current_file.get_uri())
             b.get_style_context().add_class("mua-icon-btn")
             self.path_box.pack_start(b, False, False, 0)
@@ -521,9 +605,76 @@ class FilesWindow(MuaWindow):
     def _update_nav_buttons(self):
         self.btn_back.set_sensitive(bool(self._back))
         self.btn_fwd.set_sensitive(bool(self._forward))
-        self.btn_up.set_sensitive(self._current_file is not None and self._current_file.get_parent() is not None)
+        if self._cloud_uri:
+            self.btn_up.set_sensitive(len(self._cloud_crumbs) > 1)
+        else:
+            self.btn_up.set_sensitive(self._current_file is not None and self._current_file.get_parent() is not None)
+
+    @staticmethod
+    def _cloud_item_gicon(item):
+        if item.is_dir:
+            return Gio.ThemedIcon.new("folder")
+        mt = (item.mime_type or "").lower()
+        if "google-apps.document" in mt or "word" in mt:
+            return Gio.ThemedIcon.new("x-office-document")
+        if "google-apps.spreadsheet" in mt or "sheet" in mt or "excel" in mt:
+            return Gio.ThemedIcon.new("x-office-spreadsheet")
+        if "google-apps.presentation" in mt or "presentation" in mt or "powerpoint" in mt:
+            return Gio.ThemedIcon.new("x-office-presentation")
+        if mt:
+            try:
+                return Gio.content_type_get_icon(mt)
+            except Exception:
+                pass
+        return Gio.ThemedIcon.new("text-x-generic")
 
     def refresh_dir(self):
+        if self._cloud_uri:
+            self._load_gen += 1
+            gen = self._load_gen
+            uri = self._cloud_uri
+            parsed = cloud_drive.parse_cloud_uri(uri)
+            if not parsed:
+                return False
+            prov, acc_id, folder_id = parsed
+            self.status_lbl.set_text("Loading cloud folder…")
+
+            def c_worker():
+                rows = []
+                item_map = {}
+                err = None
+                try:
+                    citems = cloud_drive.list_folder(acc_id, folder_id)
+                    for it in citems:
+                        cu = cloud_drive.make_cloud_uri(prov, acc_id, it.item_id)
+                        item_map[cu] = it
+                        gicon = self._cloud_item_gicon(it)
+                        ty = "Folder" if it.is_dir else (it.mime_type.split("/")[-1] if it.mime_type else "Cloud File")
+                        ms = time.strftime("%Y-%m-%d %H:%M", time.localtime(it.modified_ts)) if it.modified_ts else ""
+                        rows.append((gicon, it.name, cu, "" if it.is_dir else _fmt_size(it.size), it.size, ty, ms, it.modified_ts, it.is_dir))
+                except Exception as e:
+                    err = str(e)
+
+                def apply_c():
+                    if gen != self._load_gen:
+                        return False
+                    self._cloud_items = item_map
+                    self.store.clear()
+                    for gicon, name, cu, sz_s, sz_b, ty, ms, mt, is_dir in rows:
+                        pb_l = self._icons.get(gicon, 48)
+                        pb_s = self._icons.get(gicon, 20)
+                        self.store.append([pb_l, pb_s, name, cu, sz_s, sz_b, ty, ms, mt, is_dir])
+                    if err:
+                        self.status_lbl.set_text(f"Cloud error: {err}")
+                    else:
+                        self._update_status()
+                    return False
+
+                GLib.idle_add(apply_c)
+
+            threading.Thread(target=c_worker, daemon=True).start()
+            return False
+
         if self._current_file is None:
             return False
         self._load_gen += 1
@@ -597,6 +748,26 @@ class FilesWindow(MuaWindow):
         return uris
 
     def _activate_uri(self, uri):
+        if uri.startswith("unity-cloud://"):
+            item = self._cloud_items.get(uri)
+            if not item:
+                self.navigate_cloud(uri)
+                return
+            if item.is_dir:
+                self.navigate_cloud(uri, label=item.name)
+                return
+            self.status_lbl.set_text(f"Downloading {item.name}…")
+            self.show_toast(f"Opening {item.name}…", 2000)
+
+            def dl_worker():
+                try:
+                    local_path = cloud_drive.download_item(item.account_id, item)
+                    GLib.idle_add(lambda: (self._update_status(), Gio.AppInfo.launch_default_for_uri(Gio.File.new_for_path(local_path).get_uri(), None), False)[2])
+                except Exception as e:
+                    GLib.idle_add(lambda: (self.status_lbl.set_text(f"Download failed: {e}"), self.show_toast(f"Open failed: {e}", 3200), False)[2])
+
+            threading.Thread(target=dl_worker, daemon=True).start()
+            return
         gfile = Gio.File.new_for_uri(uri)
         try:
             info = gfile.query_info("standard::type", Gio.FileQueryInfoFlags.NONE, None)
@@ -637,6 +808,27 @@ class FilesWindow(MuaWindow):
             mi = Gtk.MenuItem(label=lbl)
             mi.connect("activate", lambda *_: cb())
             m.append(mi)
+
+        if self._cloud_uri:
+            if sel:
+                add_i("Open", lambda: [self._activate_uri(u) for u in sel])
+                if len(sel) == 1:
+                    it = self._cloud_items.get(sel[0])
+                    if it and not it.is_dir:
+                        add_i("Download Copy…", lambda item=it: self.action_cloud_download(item))
+                    if it and it.web_url:
+                        add_i("Open in Browser", lambda url=it.web_url: subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                    add_i("Rename…", self.action_rename)
+                m.append(Gtk.SeparatorMenuItem())
+                add_i("Move to Trash / Delete", self.action_trash)
+            else:
+                add_i("Upload File…", self.action_cloud_upload)
+                add_i("New Folder…", self.action_new_folder)
+                m.append(Gtk.SeparatorMenuItem())
+                add_i("Refresh Cloud Folder", self.refresh_dir)
+            m.show_all()
+            m.popup_at_pointer(ev)
+            return
 
         if sel:
             add_i("Open", lambda: [self._activate_uri(u) for u in sel])
@@ -682,7 +874,75 @@ class FilesWindow(MuaWindow):
         dlg.destroy()
         return val
 
+    def action_cloud_upload(self):
+        if not self._cloud_uri:
+            return
+        parsed = cloud_drive.parse_cloud_uri(self._cloud_uri)
+        if not parsed:
+            return
+        _prov, acc_id, folder_id = parsed
+        dlg = Gtk.FileChooserDialog(
+            title="Upload File to Cloud Drive",
+            transient_for=self,
+            action=Gtk.FileChooserAction.OPEN,
+        )
+        dlg.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_Upload", Gtk.ResponseType.OK)
+        path = dlg.get_filename() if dlg.run() == Gtk.ResponseType.OK else None
+        dlg.destroy()
+        if not path or not os.path.isfile(path):
+            return
+        fname = os.path.basename(path)
+        self.status_lbl.set_text(f"Uploading {fname}…")
+
+        def worker():
+            try:
+                cloud_drive.upload_file(acc_id, folder_id, path)
+                GLib.idle_add(lambda: (self.refresh_dir(), self.show_toast(f"Uploaded {fname}"), False)[2])
+            except Exception as e:
+                GLib.idle_add(lambda: (self.status_lbl.set_text(f"Upload failed: {e}"), self.show_toast(f"Upload failed: {e}", 3200), False)[2])
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def action_cloud_download(self, item):
+        dlg = Gtk.FileChooserDialog(
+            title=f"Save {item.name}",
+            transient_for=self,
+            action=Gtk.FileChooserAction.SAVE,
+        )
+        dlg.set_current_folder(os.path.expanduser("~/Downloads"))
+        dlg.set_current_name(item.name)
+        dlg.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_Save", Gtk.ResponseType.OK)
+        dest = dlg.get_filename() if dlg.run() == Gtk.ResponseType.OK else None
+        dlg.destroy()
+        if not dest:
+            return
+        self.status_lbl.set_text(f"Downloading {item.name}…")
+
+        def worker():
+            try:
+                cloud_drive.download_item(item.account_id, item, dest_path=dest)
+                GLib.idle_add(lambda: (self._update_status(), self.show_toast(f"Saved to {os.path.basename(dest)}"), False)[2])
+            except Exception as e:
+                GLib.idle_add(lambda: (self.status_lbl.set_text(f"Download failed: {e}"), self.show_toast(f"Download failed: {e}", 3200), False)[2])
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def action_new_folder(self):
+        if self._cloud_uri:
+            parsed = cloud_drive.parse_cloud_uri(self._cloud_uri)
+            if not parsed:
+                return
+            _prov, acc_id, folder_id = parsed
+            name = self._prompt_text("New Cloud Folder", "New Folder")
+            if name:
+                def worker():
+                    try:
+                        cloud_drive.create_folder(acc_id, folder_id, name)
+                        GLib.idle_add(lambda: (self.refresh_dir(), self.show_toast(f"Created folder {name}"), False)[2])
+                    except Exception as e:
+                        GLib.idle_add(lambda: (self.show_toast(f"Failed: {e}", 2800), False)[1])
+                threading.Thread(target=worker, daemon=True).start()
+            return
         base = self._current_file.get_path() if self._current_file else None
         if not base:
             return
@@ -709,6 +969,20 @@ class FilesWindow(MuaWindow):
     def action_rename(self):
         sel = self.get_selected_uris()
         if len(sel) != 1:
+            return
+        if sel[0].startswith("unity-cloud://"):
+            item = self._cloud_items.get(sel[0])
+            if not item:
+                return
+            new_name = self._prompt_text("Rename Cloud Item", item.name)
+            if new_name and new_name != item.name:
+                def worker():
+                    try:
+                        cloud_drive.rename_item(item.account_id, item.item_id, new_name)
+                        GLib.idle_add(lambda: (self.refresh_dir(), self.show_toast(f"Renamed to {new_name}"), False)[2])
+                    except Exception as e:
+                        GLib.idle_add(lambda: (self.show_toast(f"Rename failed: {e}", 2800), False)[1])
+                threading.Thread(target=worker, daemon=True).start()
             return
         f = Gio.File.new_for_uri(sel[0])
         old = f.get_basename() or ""
@@ -763,6 +1037,21 @@ class FilesWindow(MuaWindow):
     def action_trash(self):
         sel = self.get_selected_uris()
         if not sel:
+            return
+        if self._cloud_uri:
+            items = [self._cloud_items.get(u) for u in sel if u in self._cloud_items]
+            if not items:
+                return
+            def worker():
+                cnt = 0
+                for it in items:
+                    try:
+                        cloud_drive.delete_item(it.account_id, it.item_id)
+                        cnt += 1
+                    except Exception:
+                        pass
+                GLib.idle_add(lambda: (self.refresh_dir(), self.show_toast(f"Removed {cnt} cloud item(s)"), False)[2])
+            threading.Thread(target=worker, daemon=True).start()
             return
         cnt = 0
         for u in sel:
@@ -853,15 +1142,31 @@ class FilesWindow(MuaWindow):
 
     def go_back(self):
         if self._back:
-            self._forward.append(self._current_file)
-            self.navigate_to(self._back.pop(), record=False)
+            cur = self._current_location()
+            if cur is not None:
+                self._forward.append(cur)
+            prev = self._back.pop()
+            if isinstance(prev, str) and prev.startswith("unity-cloud://"):
+                self.navigate_cloud(prev, record=False)
+            else:
+                self.navigate_to(prev, record=False)
 
     def go_forward(self):
         if self._forward:
-            self._back.append(self._current_file)
-            self.navigate_to(self._forward.pop(), record=False)
+            cur = self._current_location()
+            if cur is not None:
+                self._back.append(cur)
+            nxt = self._forward.pop()
+            if isinstance(nxt, str) and nxt.startswith("unity-cloud://"):
+                self.navigate_cloud(nxt, record=False)
+            else:
+                self.navigate_to(nxt, record=False)
 
     def go_up(self):
+        if self._cloud_uri and len(self._cloud_crumbs) > 1:
+            lbl, parent_u = self._cloud_crumbs[-2]
+            self.navigate_cloud(parent_u, label=lbl)
+            return
         if self._current_file:
             p = self._current_file.get_parent()
             if p:

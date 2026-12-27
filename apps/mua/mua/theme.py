@@ -22,6 +22,8 @@ UNITY_ICON_DIR = "/opt/unity-7.8/share/unity/icons"
 _NOISE_SURFACE = None
 _SHEEN_SURFACE = None
 _CSS_INSTALLED = False
+_ACCENT_PROVIDER = None
+_LAST_ACCENT_HEX = None
 
 
 def _load_textures():
@@ -595,15 +597,170 @@ window.mua-window scrollbar slider:hover {
 """
 
 
-def install_mua_css():
-    global _CSS_INSTALLED
-    if _CSS_INSTALLED:
+def _lighten_hex(hex_color, factor=0.14):
+    s = (hex_color or "#DD4814").strip().lstrip("#")
+    if len(s) != 6:
+        return "#E95420"
+    r = int(s[0:2], 16)
+    g = int(s[2:4], 16)
+    b = int(s[4:6], 16)
+    lr = min(255, int(r + (255 - r) * factor))
+    lg = min(255, int(g + (255 - g) * factor))
+    lb = min(255, int(b + (255 - b) * factor))
+    return f"#{lr:02X}{lg:02X}{lb:02X}"
+
+
+def _hex_rgba(hex_color, alpha):
+    s = (hex_color or "#DD4814").strip().lstrip("#")
+    if len(s) != 6:
+        return f"rgba(221, 72, 20, {alpha:.2f})"
+    r = int(s[0:2], 16)
+    g = int(s[2:4], 16)
+    b = int(s[4:6], 16)
+    return f"rgba({r}, {g}, {b}, {alpha:.2f})"
+
+
+def _build_accent_css(accent_hex):
+    hover = _lighten_hex(accent_hex, 0.14)
+    border = _lighten_hex(accent_hex, 0.42)
+    return f"""
+/* Dynamic Unity 7.8 Accent Color ({accent_hex}) */
+button.mua-btn-accent,
+button.suggested-action,
+.sw-action-install,
+.sw-backend-pill-default,
+.sw-filter-btn:checked,
+.sw-filter-btn:hover {{
+    background-color: {_hex_rgba(accent_hex, 0.88)};
+    border-color: {_hex_rgba(border, 0.58)};
+    color: #FFFFFF;
+}}
+button.mua-btn-accent:hover,
+button.suggested-action:hover,
+.sw-action-install:hover {{
+    background-color: {hover};
+    border-color: {_hex_rgba(border, 0.85)};
+}}
+switch.mua-switch:checked,
+switch:checked {{
+    background-color: {accent_hex};
+    border-color: {_hex_rgba(border, 0.60)};
+}}
+scale.mua-slider highlight,
+scale highlight {{
+    background-color: {hover};
+}}
+scale.mua-slider slider:hover,
+scale slider:hover {{
+    border-color: {hover};
+}}
+progressbar progress {{
+    background-color: {accent_hex};
+}}
+checkbutton check:checked,
+radiobutton radio:checked {{
+    background-color: {accent_hex};
+    border-color: {_hex_rgba(border, 0.70)};
+}}
+button.mua-tile:active {{
+    background-color: {_hex_rgba(accent_hex, 0.34)};
+    border-color: {_hex_rgba(hover, 0.85)};
+}}
+button.mua-circle-btn:active {{
+    background-color: {_hex_rgba(accent_hex, 0.55)};
+    border-color: {hover};
+}}
+button.mua-icon-btn:active,
+button.mua-icon-btn:checked {{
+    background-color: {_hex_rgba(accent_hex, 0.80)};
+    border-color: {_hex_rgba(border, 0.58)};
+}}
+window.mua-window entry:not(.mua-search):focus {{
+    border-color: {_hex_rgba(hover, 0.92)};
+}}
+window.mua-window list row:selected,
+window.mua-window treeview.view:selected,
+window.mua-window iconview.view:selected {{
+    background-color: {_hex_rgba(accent_hex, 0.80)};
+    color: #FFFFFF;
+}}
+window.mua-window notebook header tab:checked {{
+    border-bottom-color: {hover};
+}}
+window.mua-window textview.mua-editor,
+window.mua-window textview.mua-editor text {{
+    caret-color: {hover};
+}}
+"""
+
+
+def sync_gtk3_user_accent_css(accent_hex):
+    """Persist accent CSS for standard GTK3 apps via ~/.config/gtk-3.0/unity-accent.css."""
+    try:
+        gtk_dir = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "gtk-3.0")
+        os.makedirs(gtk_dir, exist_ok=True)
+        accent_file = os.path.join(gtk_dir, "unity-accent.css")
+        hover = _lighten_hex(accent_hex, 0.14)
+        css = (
+            f"/* Managed by Unity 7.8 Tweaks (Accent Color: {accent_hex}) */\n"
+            f"@define-color theme_selected_bg_color {accent_hex};\n"
+            f"@define-color accent_bg_color {accent_hex};\n"
+            f"scale highlight, progressbar progress, switch:checked {{ background-color: {accent_hex}; }}\n"
+            f"button.suggested-action {{ background-color: {accent_hex}; border-color: {hover}; color: #ffffff; }}\n"
+            f"button.suggested-action:hover {{ background-color: {hover}; }}\n"
+            f"selection, *:selected {{ background-color: {accent_hex}; color: #ffffff; }}\n"
+        )
+        with open(accent_file, "w", encoding="utf-8") as f:
+            f.write(css)
+        gtk_css = os.path.join(gtk_dir, "gtk.css")
+        imp = '@import url("unity-accent.css");'
+        existing = ""
+        if os.path.isfile(gtk_css):
+            with open(gtk_css, "r", encoding="utf-8") as f:
+                existing = f.read()
+        if imp not in existing:
+            with open(gtk_css, "w", encoding="utf-8") as f:
+                f.write((existing.rstrip() + "\n" + imp + "\n").lstrip())
+    except Exception:
+        pass
+
+
+def update_mua_accent_css(accent_hex, sync_gtk3=False):
+    global _ACCENT_PROVIDER, _LAST_ACCENT_HEX
+    if not accent_hex:
         return
-    prov = Gtk.CssProvider()
-    prov.load_from_data(MUA_CSS)
-    Gtk.StyleContext.add_provider_for_screen(
-        Gdk.Screen.get_default(),
-        prov,
-        Gtk.STYLE_PROVIDER_PRIORITY_USER,
-    )
-    _CSS_INSTALLED = True
+    hx = accent_hex.upper()
+    if sync_gtk3:
+        sync_gtk3_user_accent_css(hx)
+    if hx == _LAST_ACCENT_HEX and _ACCENT_PROVIDER is not None:
+        return
+    screen = Gdk.Screen.get_default()
+    if screen is None:
+        return
+    if _ACCENT_PROVIDER is None:
+        _ACCENT_PROVIDER = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_screen(
+            screen,
+            _ACCENT_PROVIDER,
+            Gtk.STYLE_PROVIDER_PRIORITY_USER + 10,
+        )
+    try:
+        _ACCENT_PROVIDER.load_from_data(_build_accent_css(hx).encode("utf-8"))
+        _LAST_ACCENT_HEX = hx
+    except Exception:
+        pass
+
+
+def install_mua_css(accent_hex=None):
+    global _CSS_INSTALLED
+    if not _CSS_INSTALLED:
+        prov = Gtk.CssProvider()
+        prov.load_from_data(MUA_CSS)
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(),
+            prov,
+            Gtk.STYLE_PROVIDER_PRIORITY_USER,
+        )
+        _CSS_INSTALLED = True
+    if accent_hex:
+        update_mua_accent_css(accent_hex)

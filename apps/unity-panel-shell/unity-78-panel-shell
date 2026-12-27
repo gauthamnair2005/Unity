@@ -436,8 +436,51 @@ def _read_network_summary():
         return True, "none", "Disconnected"
 
 
+def _read_upower_bt_map(bus):
+    res = {}
+    try:
+        paths = bus.call_sync(
+            "org.freedesktop.UPower",
+            "/org/freedesktop/UPower",
+            "org.freedesktop.UPower",
+            "EnumerateDevices",
+            None,
+            None,
+            Gio.DBusCallFlags.NONE,
+            700,
+            None,
+        ).unpack()[0]
+        for up_path in paths:
+            low_p = up_path.lower()
+            if not any(k in low_p for k in ("bluez", "hid", "headset", "mouse", "keyboard")):
+                continue
+            props = bus.call_sync(
+                "org.freedesktop.UPower",
+                up_path,
+                "org.freedesktop.DBus.Properties",
+                "GetAll",
+                GLib.Variant("(s)", ("org.freedesktop.UPower.Device",)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                500,
+                None,
+            ).unpack()[0]
+            if not props.get("IsPresent", True):
+                continue
+            pct = int(round(float(props.get("Percentage", -1))))
+            if pct < 0:
+                continue
+            for field in ("Serial", "NativePath", "Model"):
+                raw = str(props.get(field, "") or "").lower().replace("_", ":").replace("-", ":")
+                if raw:
+                    res[raw] = pct
+    except Exception:
+        pass
+    return res
+
+
 def _read_bt_summary():
-    """Zero-fork in-process D-Bus BlueZ query (0 subprocess spawns!)."""
+    """Zero-fork in-process D-Bus BlueZ query (0 subprocess spawns!) with BT battery percentage."""
     try:
         bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
         objs = bus.call_sync(
@@ -453,6 +496,7 @@ def _read_bt_summary():
         ).unpack()[0]
         powered = None
         connected_name = None
+        connected_bat = None
         for _path, ifaces in objs.items():
             if "org.bluez.Adapter1" in ifaces:
                 powered = bool(ifaces["org.bluez.Adapter1"].get("Powered", False))
@@ -460,10 +504,17 @@ def _read_bt_summary():
                 dev = ifaces["org.bluez.Device1"]
                 if dev.get("Connected", False) and not connected_name:
                     connected_name = str(dev.get("Alias") or dev.get("Name") or "Connected")
+                    if "org.bluez.Battery1" in ifaces and "Percentage" in ifaces["org.bluez.Battery1"]:
+                        try:
+                            connected_bat = int(ifaces["org.bluez.Battery1"]["Percentage"])
+                        except Exception:
+                            connected_bat = None
         if powered is None:
             return False, "Unavailable"
         if not powered:
             return False, "Off"
+        if connected_name and connected_bat is not None:
+            return True, f"{connected_name} • {connected_bat}%"
         return True, (connected_name or "On")
     except Exception:
         return False, "Off"
@@ -1630,13 +1681,26 @@ class ControlCenterPopup(BaseGlassPopup):
                     "org.freedesktop.DBus.ObjectManager", "GetManagedObjects",
                     None, None, Gio.DBusCallFlags.NONE, 1200, None,
                 ).unpack()[0]
+                upower_map = _read_upower_bt_map(bus)
                 for path, ifaces in objs.items():
                     if "org.bluez.Device1" in ifaces:
                         d = ifaces["org.bluez.Device1"]
                         if d.get("Paired", False) or d.get("Connected", False):
+                            addr = str(d.get("Address") or "").lower()
                             name = str(d.get("Alias") or d.get("Name") or d.get("Address") or "Device")
-                            devs.append((bool(d.get("Connected", False)), path, name))
-                devs.sort(key=lambda x: not x[0])
+                            bat_pct = None
+                            if "org.bluez.Battery1" in ifaces and "Percentage" in ifaces["org.bluez.Battery1"]:
+                                try:
+                                    bat_pct = int(ifaces["org.bluez.Battery1"]["Percentage"])
+                                except Exception:
+                                    bat_pct = None
+                            if bat_pct is None and upower_map:
+                                for k, v in upower_map.items():
+                                    if (addr and addr in k) or (name and name.lower() in k):
+                                        bat_pct = v
+                                        break
+                            devs.append((bool(d.get("Connected", False)), path, name, bat_pct))
+                devs.sort(key=lambda x: (not x[0], x[2].lower()))
             except Exception:
                 pass
             GLib.idle_add(self._render_bt, devs)
@@ -1665,7 +1729,7 @@ class ControlCenterPopup(BaseGlassPopup):
             l = Gtk.Label(label="No paired Bluetooth devices", xalign=0)
             l.get_style_context().add_class("cc-dim")
             self.bt_list.pack_start(l, False, False, 4)
-        for is_conn, obj_path, name in devs:
+        for is_conn, obj_path, name, bat_pct in devs:
             b = Gtk.Button()
             b.get_style_context().add_class("cc-row-btn")
             if is_conn:
@@ -1677,6 +1741,14 @@ class ControlCenterPopup(BaseGlassPopup):
             tl = Gtk.Label(label=name, xalign=0)
             tl.set_ellipsize(Pango.EllipsizeMode.END)
             hb.pack_start(tl, True, True, 0)
+            if bat_pct is not None:
+                lvl = max(0, min(100, (int(bat_pct) // 10) * 10))
+                bi = Gtk.Image.new_from_icon_name(f"battery-level-{lvl}-symbolic", Gtk.IconSize.MENU)
+                bi.set_pixel_size(14)
+                bl = Gtk.Label(label=f"{bat_pct}%")
+                bl.get_style_context().add_class("cc-dim")
+                hb.pack_start(bi, False, False, 0)
+                hb.pack_start(bl, False, False, 2)
             st = Gtk.Label(label="Connected" if is_conn else "Connect")
             st.get_style_context().add_class("cc-dim")
             hb.pack_end(st, False, False, 0)

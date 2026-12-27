@@ -6,6 +6,7 @@ root property, computing the EXACT same Chameleon color as Unity 7's `BGHash::Ma
 """
 
 import colorsys
+import json
 import os
 import subprocess
 import threading
@@ -36,6 +37,80 @@ UNITY_BGHASH_PALETTE = [
 DEFAULT_CHAMELEON_RGB = (0x2C / 255.0, 0x00 / 255.0, 0x1E / 255.0)
 # Exact Unity 7 BGHash::MatchColor alpha (0.72f) layered over live Compiz GPU Gaussian blur
 DEFAULT_DASH_OPACITY = 0.72
+
+# Default Ubuntu Unity accent color
+DEFAULT_ACCENT_HEX = "#DD4814"
+
+ACCENT_PRESETS = [
+    ("Ubuntu Orange", "#DD4814"),
+    ("Cobalt Blue", "#2A7BDE"),
+    ("Teal Glass", "#16A085"),
+    ("Emerald", "#27AE60"),
+    ("Unity Aubergine", "#9B3B7A"),
+    ("Orchid Purple", "#8E44AD"),
+    ("Crimson", "#E74C3C"),
+    ("Warm Amber", "#E67E22"),
+    ("Rose Pink", "#D63384"),
+]
+
+TWEAK_JSON_PATH = os.path.join(
+    os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")),
+    "unity-7.8",
+    "tweak.json",
+)
+
+
+def hex_to_rgb(hex_str):
+    s = (hex_str or DEFAULT_ACCENT_HEX).strip().lstrip("#")
+    if len(s) == 3:
+        s = "".join(c * 2 for c in s)
+    if len(s) != 6:
+        return (0xDD / 255.0, 0x48 / 255.0, 0x14 / 255.0)
+    try:
+        return (int(s[0:2], 16) / 255.0, int(s[2:4], 16) / 255.0, int(s[4:6], 16) / 255.0)
+    except Exception:
+        return (0xDD / 255.0, 0x48 / 255.0, 0x14 / 255.0)
+
+
+def rgb_to_hex(rgb):
+    r, g, b = rgb
+    return f"#{max(0, min(255, int(round(r * 255)))):02X}{max(0, min(255, int(round(g * 255)))):02X}{max(0, min(255, int(round(b * 255)))):02X}"
+
+
+def compute_chameleon_accent(rgb):
+    """
+    Derive a vibrant, readable UI control accent color from the wallpaper's Chameleon RGB
+    for sliders, switches, buttons, active tabs, and selection highlights.
+    """
+    r, g, b = rgb
+    h, s, v = colorsys.rgb_to_hsv(r, g, b)
+    if s < 0.08:
+        # Monochrome wallpaper -> crisp modern slate-blue accent
+        return (0x4A / 255.0, 0x90 / 255.0, 0xD9 / 255.0)
+    acc_s = min(0.86, max(0.60, s * 1.15))
+    acc_v = min(0.88, max(0.74, v * 1.65))
+    return colorsys.hsv_to_rgb(h, acc_s, acc_v)
+
+
+def load_accent_settings():
+    """Read accent_mode ('chameleon' | 'custom') and accent_color from tweak.json."""
+    mode = "custom"
+    color = DEFAULT_ACCENT_HEX
+    if os.path.isfile(TWEAK_JSON_PATH):
+        try:
+            with open(TWEAK_JSON_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                m = str(data.get("accent_mode", "")).strip().lower()
+                if m in ("chameleon", "custom"):
+                    mode = m
+                c = str(data.get("accent_color", "")).strip()
+                if c.startswith("#") and len(c) in (4, 7):
+                    color = c.upper()
+        except Exception:
+            pass
+    return mode, color
+
 
 CHAMELEON_PRESETS = {
     "Live Wallpaper (Auto)": None,
@@ -141,6 +216,8 @@ class ChameleonEngine(GObject.Object):
         self._show_noise = False
         self._preset = "Live Wallpaper (Auto)"
         self._anim_id = 0
+        self._accent_mode, self._custom_accent_hex = load_accent_settings()
+        self._tweak_monitor = None
 
         try:
             self._bg = Gio.Settings.new("org.gnome.desktop.background")
@@ -149,7 +226,59 @@ class ChameleonEngine(GObject.Object):
         except Exception:
             self._bg = None
 
+        try:
+            cfg_dir = os.path.dirname(TWEAK_JSON_PATH)
+            os.makedirs(cfg_dir, exist_ok=True)
+            self._tweak_monitor = Gio.File.new_for_path(cfg_dir).monitor_directory(Gio.FileMonitorFlags.NONE, None)
+            self._tweak_monitor.connect("changed", self._on_tweak_file_changed)
+        except Exception:
+            self._tweak_monitor = None
+
         self.refresh(animate=False)
+
+    def _on_tweak_file_changed(self, _mon, gfile, _other, _ev):
+        if gfile and gfile.get_path() == TWEAK_JSON_PATH:
+            GLib.idle_add(self.reload_accent)
+
+    def reload_accent(self):
+        mode, color = load_accent_settings()
+        if mode != self._accent_mode or color != self._custom_accent_hex:
+            self._accent_mode = mode
+            self._custom_accent_hex = color
+            self.emit("changed")
+        return False
+
+    @property
+    def accent_mode(self):
+        return self._accent_mode
+
+    @property
+    def custom_accent_hex(self):
+        return self._custom_accent_hex
+
+    @property
+    def chameleon_accent_rgb(self):
+        return compute_chameleon_accent(self._raw_rgb if self._preset == "Live Wallpaper (Auto)" else self._rgb)
+
+    @property
+    def chameleon_accent_hex(self):
+        return rgb_to_hex(self.chameleon_accent_rgb)
+
+    @property
+    def accent_rgb(self):
+        if self._accent_mode == "chameleon":
+            return self.chameleon_accent_rgb
+        return hex_to_rgb(self._custom_accent_hex)
+
+    @property
+    def accent_hex(self):
+        return rgb_to_hex(self.accent_rgb)
+
+    def set_accent(self, mode, hex_color=None):
+        self._accent_mode = "chameleon" if mode == "chameleon" else "custom"
+        if hex_color:
+            self._custom_accent_hex = hex_color.upper()
+        self.emit("changed")
 
     def _delayed_refresh(self):
         if self._preset == "Live Wallpaper (Auto)":

@@ -847,11 +847,11 @@ class SettingsWindow(MuaWindow):
     def _build_online_accounts(self):
         vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
 
-        # Card 1: OAuth 2.0 & 2FA Quick Sign-In Providers
+        # Card 1: Normal-User Browser Sign-In for Google Drive & Microsoft OneDrive
         c_oauth = MuaGlassCard(spacing=10)
-        c_oauth.pack_start(MuaSectionHeader("Sign In with OAuth 2.0 & Two-Factor Authentication (2FA)", "unity-online-accounts"), False, False, 0)
+        c_oauth.pack_start(MuaSectionHeader("Sign In to Cloud Accounts (Google Drive & OneDrive)", "unity-online-accounts"), False, False, 0)
         desc = Gtk.Label(
-            label="Connect cloud accounts securely using browser OAuth 2.0 PKCE or 2FA Device Codes (Authenticator, Passkeys, TOTP). Tokens are stored privately (chmod 600) and synced with MUA Files.",
+            label="Sign in directly in your web browser with your normal Google or Microsoft account (2FA & Passkeys supported). Your Google Drive or OneDrive will appear automatically in the native Files app.",
             xalign=0,
         )
         desc.set_line_wrap(True)
@@ -859,15 +859,15 @@ class SettingsWindow(MuaWindow):
         c_oauth.pack_start(desc, False, False, 0)
 
         prov_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        for lbl, fn in (
-            ("Google (OAuth 2.0 PKCE)", lambda: self._open_oauth_dialog("google")),
-            ("Microsoft (OAuth 2.0 / 2FA)", lambda: self._open_oauth_dialog("microsoft")),
-            ("GitHub (2FA Device Code)", lambda: self._open_oauth_dialog("github")),
-            ("Nextcloud (2FA Login v2)", self._open_nextcloud_v2_dialog),
+        for lbl, fn, accent in (
+            ("Sign in with Google", lambda: self._start_normal_cloud_signin("google"), True),
+            ("Sign in with Microsoft", lambda: self._start_normal_cloud_signin("microsoft"), True),
+            ("GitHub (2FA)", lambda: self._open_oauth_dialog("github"), False),
+            ("Nextcloud", self._open_nextcloud_v2_dialog, False),
         ):
             b = Gtk.Button(label=lbl)
             b.get_style_context().add_class("mua-btn")
-            if "Google" in lbl or "Microsoft" in lbl:
+            if accent:
                 b.get_style_context().add_class("mua-btn-accent")
             b.connect("clicked", lambda _w, f=fn: f())
             prov_row.pack_start(b, True, True, 0)
@@ -918,6 +918,100 @@ class SettingsWindow(MuaWindow):
 
         self._refresh_online_accounts()
         return vb
+
+    def _start_normal_cloud_signin(self, provider):
+        """1-click normal-user browser sign-in for Google Drive or Microsoft OneDrive."""
+        from mua import cloud_drive
+
+        label = "Google" if provider == "google" else "Microsoft"
+        drive_name = "Google Drive" if provider == "google" else "OneDrive"
+
+        def _launch_browser_flow():
+            self.oauth_status_lbl.set_text(
+                f"Opening browser for {label} sign-in… Complete sign-in and click Allow to connect {drive_name}."
+            )
+
+            def worker():
+                ok, msg = cloud_drive.sign_in_normal_user(
+                    provider,
+                    on_status=lambda s: GLib.idle_add(self.oauth_status_lbl.set_text, s),
+                )
+
+                def finish():
+                    if ok:
+                        self.oauth_status_lbl.set_text(f"Connected {drive_name}: {msg} — now accessible in Files!")
+                        self.show_toast(f"{drive_name} connected ({msg})!", 3200)
+                        self._refresh_online_accounts()
+                    else:
+                        self.oauth_status_lbl.set_text(f"{label} sign-in did not complete: {msg}")
+                        self.show_toast(f"{label} sign-in cancelled or failed", 3000)
+                    return False
+
+                GLib.idle_add(finish)
+
+            EXECUTOR.submit(worker)
+
+        if cloud_drive.is_rclone_available():
+            _launch_browser_flow()
+            return
+
+        # One-time setup dialog for normal users when rclone isn't installed yet
+        dlg = Gtk.Dialog(
+            title=f"Sign in with {label}",
+            transient_for=self,
+            flags=Gtk.DialogFlags.MODAL | Gtk.DialogFlags.DESTROY_WITH_PARENT,
+        )
+        dlg.set_default_size(480, 210)
+        box = dlg.get_content_area()
+        box.set_border_width(16)
+        box.set_spacing(10)
+
+        lbl = Gtk.Label(
+            label=(
+                f"One-time setup to sign in with your normal {label} account in the browser:\n\n"
+                f"Click 'Install & Sign In' to install the open-source Cloud Sign-In helper (rclone) "
+                f"so your browser can sign in to {drive_name} with zero developer configuration."
+            ),
+            xalign=0,
+        )
+        lbl.set_line_wrap(True)
+        box.pack_start(lbl, False, False, 0)
+
+        adv = Gtk.Expander(label="Advanced: Use Custom OAuth Client ID instead")
+        adv_btn = Gtk.Button(label=f"Enter Custom {label} OAuth Client ID…")
+        adv_btn.connect("clicked", lambda *_: dlg.response(100))
+        adv.add(adv_btn)
+        box.pack_start(adv, False, False, 2)
+
+        dlg.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_Install & Sign In", Gtk.ResponseType.OK)
+        dlg.show_all()
+        resp = dlg.run()
+        dlg.destroy()
+
+        if resp == 100:
+            self._open_oauth_dialog(provider)
+            return
+        if resp != Gtk.ResponseType.OK:
+            return
+
+        self.oauth_status_lbl.set_text("Installing cloud sign-in helper (rclone)…")
+
+        def install_worker():
+            ok, msg = cloud_drive.install_rclone_helper(
+                on_status=lambda s: GLib.idle_add(self.oauth_status_lbl.set_text, s)
+            )
+
+            def after_install():
+                if ok:
+                    _launch_browser_flow()
+                else:
+                    self.oauth_status_lbl.set_text(f"Helper setup failed: {msg}")
+                    self.show_toast("Could not install cloud helper", 3200)
+                return False
+
+            GLib.idle_add(after_install)
+
+        EXECUTOR.submit(install_worker)
 
     def _open_oauth_dialog(self, provider):
         saved = oauth_helper.load_oauth_clients().get(provider, {})
@@ -1117,14 +1211,32 @@ class SettingsWindow(MuaWindow):
             shown += 1
             row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
-            title = rec.get("display_name") or acc_id
-            method = rec.get("auth_method", "oauth2")
+            prov = rec.get("provider", "").lower()
+            title = rec.get("display_name") or rec.get("email") or acc_id
+            drive_lbl = "Google Drive" if prov == "google" else ("OneDrive" if prov == "microsoft" else prov.title())
             vb.pack_start(Gtk.Label(label=f"✓ {title}", xalign=0), False, False, 0)
             sub = Gtk.Label(xalign=0)
             sub.get_style_context().add_class("mua-dim")
-            sub.set_markup(f"<small>{GLib.markup_escape_text(rec.get('provider', '').title())} • {GLib.markup_escape_text(method)}</small>")
+            sub.set_markup(f"<small>{GLib.markup_escape_text(drive_lbl)} • Accessible in Files app</small>")
             vb.pack_start(sub, False, False, 0)
             row.pack_start(vb, True, True, 0)
+
+            if prov in ("google", "microsoft"):
+                scheme_p = "gdrive" if prov == "google" else "onedrive"
+                cloud_uri = f"unity-cloud://{scheme_p}/{acc_id}/root"
+                btn_open = Gtk.Button(label="Open in Files")
+                btn_open.get_style_context().add_class("mua-btn")
+                btn_open.get_style_context().add_class("mua-btn-accent")
+                btn_open.connect(
+                    "clicked",
+                    lambda _w, u=cloud_uri: subprocess.Popen(
+                        ["/opt/unity-7.8/bin/unity-files", u],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    ),
+                )
+                row.pack_start(btn_open, False, False, 0)
+
             rm = Gtk.Button(label="Sign Out")
             rm.get_style_context().add_class("mua-btn")
             rm.connect("clicked", lambda _w, aid=acc_id: (oauth_helper.remove_oauth_account(aid), self._refresh_online_accounts(), self.show_toast("Signed out")))
@@ -1319,6 +1431,126 @@ class SettingsWindow(MuaWindow):
         return vb
 
     def _build_tweaks_theme(self):
+        from mua.chameleon import ACCENT_PRESETS, DEFAULT_ACCENT_HEX
+        from mua.theme import update_mua_accent_css
+
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+
+        # Card 1: Accent Color & Chameleon Controls
+        acc_card = MuaGlassCard(spacing=10)
+        acc_card.pack_start(MuaSectionHeader("Accent Color & Wallpaper Chameleon", "preferences-desktop-theme"), False, False, 0)
+
+        cur_mode = str(self.tweak.get("accent_mode", "custom")).strip().lower()
+        if cur_mode not in ("chameleon", "custom"):
+            cur_mode = "custom"
+        cur_hex = str(self.tweak.get("accent_color", DEFAULT_ACCENT_HEX)).strip().upper()
+
+        self._accent_info_lbl = Gtk.Label(xalign=0)
+        self._accent_info_lbl.get_style_context().add_class("mua-dim")
+
+        def _apply_accent(mode, hex_col=None, toast=True):
+            use_mode = "chameleon" if mode == "chameleon" else "custom"
+            self._save_tweak("accent_mode", use_mode)
+            if hex_col:
+                self._save_tweak("accent_color", hex_col.upper())
+            self.chameleon.set_accent(use_mode, hex_col)
+            eff = self.chameleon.accent_hex
+            update_mua_accent_css(eff, sync_gtk3=True)
+            if use_mode == "chameleon":
+                self._accent_info_lbl.set_text(
+                    f"Active Accent: Chameleon Adaptive ({eff}) — sliders, switches & buttons follow your wallpaper"
+                )
+            else:
+                self._accent_info_lbl.set_text(
+                    f"Active Accent: Custom ({eff}) — applied to sliders, switches, buttons & highlights"
+                )
+            if toast:
+                self.show_toast(f"Accent → {'Chameleon ' if use_mode == 'chameleon' else ''}{eff}", 1600)
+
+        self._accent_cham_sw = MuaSwitchRow(
+            "Wallpaper Chameleon Accent",
+            "Automatically derive slider, switch, and button accent colors from the active wallpaper Chameleon tint",
+            cur_mode == "chameleon",
+            lambda v: _apply_accent("chameleon" if v else "custom", self.tweak.get("accent_color", DEFAULT_ACCENT_HEX)),
+        )
+        acc_card.pack_start(self._accent_cham_sw, False, False, 0)
+
+        # Curated color swatches + custom color picker
+        sw_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        sw_row.set_margin_top(2)
+        for name, hx in ACCENT_PRESETS:
+            b = Gtk.Button()
+            b.set_tooltip_text(f"{name} ({hx})")
+            b.set_size_request(28, 28)
+            p = Gtk.CssProvider()
+            p.load_from_data(
+                f"button {{ background-image: none; background-color: {hx}; border-radius: 14px; "
+                f"border: 2px solid rgba(255,255,255,0.55); min-width: 26px; min-height: 26px; padding: 0; }}"
+                f"button:hover {{ border-color: #ffffff; }}".encode("utf-8")
+            )
+            b.get_style_context().add_provider(p, Gtk.STYLE_PROVIDER_PRIORITY_USER + 20)
+
+            def _pick_preset(_w, col=hx):
+                self._accent_cham_sw.switch.set_active(False)
+                _apply_accent("custom", col)
+
+            b.connect("clicked", _pick_preset)
+            sw_row.pack_start(b, False, False, 0)
+
+        # Custom color picker button
+        rgba = Gdk.RGBA()
+        rgba.parse(cur_hex)
+        cp = Gtk.ColorButton.new_with_rgba(rgba)
+        cp.set_title("Choose Custom Accent Color")
+        cp.set_tooltip_text("Pick any custom accent color")
+
+        def _on_color_set(w):
+            c = w.get_rgba()
+            hx = f"#{int(round(c.red * 255)):02X}{int(round(c.green * 255)):02X}{int(round(c.blue * 255)):02X}"
+            self._accent_cham_sw.switch.set_active(False)
+            _apply_accent("custom", hx)
+
+        cp.connect("color-set", _on_color_set)
+        sw_row.pack_end(cp, False, False, 0)
+        acc_card.pack_start(sw_row, False, False, 0)
+
+        # Live Control Preview Row (Switch + Slider + Accent Button)
+        prev = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        prev.set_margin_top(4)
+        p_lbl = Gtk.Label(label="Preview:", xalign=0)
+        p_lbl.get_style_context().add_class("mua-dim")
+        prev.pack_start(p_lbl, False, False, 0)
+
+        p_sw = Gtk.Switch()
+        p_sw.set_active(True)
+        p_sw.set_valign(Gtk.Align.CENTER)
+        p_sw.get_style_context().add_class("mua-switch")
+        prev.pack_start(p_sw, False, False, 0)
+
+        p_sc = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+        p_sc.set_draw_value(False)
+        p_sc.set_value(68)
+        p_sc.set_size_request(140, -1)
+        p_sc.get_style_context().add_class("mua-slider")
+        prev.pack_start(p_sc, True, True, 0)
+
+        p_btn = Gtk.Button(label="Accent Button")
+        p_btn.get_style_context().add_class("mua-btn")
+        p_btn.get_style_context().add_class("mua-btn-accent")
+        prev.pack_end(p_btn, False, False, 0)
+        acc_card.pack_start(prev, False, False, 0)
+        acc_card.pack_start(self._accent_info_lbl, False, False, 0)
+
+        _apply_accent(cur_mode, cur_hex, toast=False)
+        self.chameleon.connect(
+            "changed",
+            lambda ch: self._accent_info_lbl.set_text(
+                f"Active Accent: {'Chameleon Adaptive' if ch.accent_mode == 'chameleon' else 'Custom'} ({ch.accent_hex})"
+            ),
+        )
+        vb.pack_start(acc_card, False, False, 0)
+
+        # Card 2: GTK Theme, Icons & Cursor Theme
         card = MuaGlassCard(spacing=12)
         card.pack_start(MuaSectionHeader("GTK Theme, Icons & Cursor Theme", "unity-tweak-theme"), False, False, 0)
 
@@ -1347,7 +1579,8 @@ class SettingsWindow(MuaWindow):
         btn_def.set_halign(Gtk.Align.START)
         btn_def.connect("clicked", lambda *_: self._restore_chameleon_defaults())
         card.pack_start(btn_def, False, False, 4)
-        return card
+        vb.pack_start(card, False, False, 0)
+        return vb
 
     def _build_tweaks_fonts(self):
         card = MuaGlassCard(spacing=12)
@@ -2098,17 +2331,79 @@ class SettingsWindow(MuaWindow):
         c.pack_start(self.bt_box, False, False, 0)
         return c
 
+    def _read_upower_bt_batteries(self, bus):
+        """Map normalized Bluetooth MAC -> battery percentage from UPower for HID/audio devices."""
+        res = {}
+        try:
+            paths = bus.call_sync(
+                "org.freedesktop.UPower",
+                "/org/freedesktop/UPower",
+                "org.freedesktop.UPower",
+                "EnumerateDevices",
+                None,
+                None,
+                Gio.DBusCallFlags.NONE,
+                900,
+                None,
+            ).unpack()[0]
+            for up_path in paths:
+                if "bluez" not in up_path.lower() and "hid" not in up_path.lower() and "headset" not in up_path.lower() and "mouse" not in up_path.lower() and "keyboard" not in up_path.lower():
+                    continue
+                props = bus.call_sync(
+                    "org.freedesktop.UPower",
+                    up_path,
+                    "org.freedesktop.DBus.Properties",
+                    "GetAll",
+                    GLib.Variant("(s)", ("org.freedesktop.UPower.Device",)),
+                    None,
+                    Gio.DBusCallFlags.NONE,
+                    600,
+                    None,
+                ).unpack()[0]
+                if not props.get("IsPresent", True):
+                    continue
+                pct = int(round(float(props.get("Percentage", -1))))
+                if pct < 0:
+                    continue
+                for key_field in ("Serial", "NativePath", "Model"):
+                    raw = str(props.get(key_field, "") or "").lower().replace("_", ":").replace("-", ":")
+                    if raw:
+                        res[raw] = pct
+        except Exception:
+            pass
+        return res
+
+    @staticmethod
+    def _bt_battery_icon(pct):
+        lvl = max(0, min(100, (int(pct) // 10) * 10))
+        return f"battery-level-{lvl}-symbolic"
+
     def _refresh_bt(self):
         def worker():
             devs = []
             try:
                 bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
                 objs = bus.call_sync("org.bluez", "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", None, None, Gio.DBusCallFlags.NONE, 1200, None).unpack()[0]
+                upower_map = self._read_upower_bt_batteries(bus)
                 for path, ifaces in objs.items():
                     if "org.bluez.Device1" in ifaces:
                         d = ifaces["org.bluez.Device1"]
                         if d.get("Paired") or d.get("Connected"):
-                            devs.append((bool(d.get("Connected")), path, str(d.get("Alias") or d.get("Name") or d.get("Address"))))
+                            addr = str(d.get("Address") or "").lower()
+                            name = str(d.get("Alias") or d.get("Name") or d.get("Address") or "Device")
+                            bat_pct = None
+                            if "org.bluez.Battery1" in ifaces and "Percentage" in ifaces["org.bluez.Battery1"]:
+                                try:
+                                    bat_pct = int(ifaces["org.bluez.Battery1"]["Percentage"])
+                                except Exception:
+                                    bat_pct = None
+                            if bat_pct is None and upower_map:
+                                for k, v in upower_map.items():
+                                    if (addr and addr in k) or (name and name.lower() in k):
+                                        bat_pct = v
+                                        break
+                            devs.append((bool(d.get("Connected")), path, name, addr, bat_pct))
+                devs.sort(key=lambda x: (not x[0], x[2].lower()))
             except Exception:
                 pass
 
@@ -2119,9 +2414,33 @@ class SettingsWindow(MuaWindow):
                     l = Gtk.Label(label="No paired Bluetooth devices found", xalign=0)
                     l.get_style_context().add_class("mua-dim")
                     self.bt_box.pack_start(l, False, False, 4)
-                for conn, path, name in devs:
-                    row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-                    row.pack_start(Gtk.Label(label=name, xalign=0), True, True, 0)
+                for conn, path, name, addr, bat_pct in devs:
+                    row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+                    ic = Gtk.Image.new_from_icon_name("bluetooth-active-symbolic" if conn else "bluetooth-symbolic", Gtk.IconSize.MENU)
+                    ic.set_pixel_size(18)
+                    row.pack_start(ic, False, False, 0)
+
+                    col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+                    nl = Gtk.Label(label=name, xalign=0)
+                    col.pack_start(nl, False, False, 0)
+                    sub_txt = ("Connected" if conn else "Paired") + (f" • {addr.upper()}" if addr else "")
+                    sl = Gtk.Label(xalign=0)
+                    sl.get_style_context().add_class("mua-dim")
+                    sl.set_markup(f"<small>{GLib.markup_escape_text(sub_txt)}</small>")
+                    col.pack_start(sl, False, False, 0)
+                    row.pack_start(col, True, True, 0)
+
+                    if bat_pct is not None:
+                        bat_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+                        bat_box.set_valign(Gtk.Align.CENTER)
+                        bi = Gtk.Image.new_from_icon_name(self._bt_battery_icon(bat_pct), Gtk.IconSize.MENU)
+                        bi.set_pixel_size(16)
+                        bl = Gtk.Label(label=f"{bat_pct}%")
+                        bl.set_tooltip_text(f"Bluetooth device battery: {bat_pct}%")
+                        bat_box.pack_start(bi, False, False, 0)
+                        bat_box.pack_start(bl, False, False, 0)
+                        row.pack_start(bat_box, False, False, 4)
+
                     btn = Gtk.Button(label="Disconnect" if conn else "Connect")
                     btn.get_style_context().add_class("mua-btn")
                     if conn:

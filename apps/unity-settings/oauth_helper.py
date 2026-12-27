@@ -107,6 +107,12 @@ def save_oauth_account(account_id, record, files_uri=None):
 
 
 def remove_oauth_account(account_id):
+    try:
+        from mua import cloud_drive
+        cloud_drive.remove_cloud_account(account_id)
+        return
+    except Exception:
+        pass
     tokens = load_oauth_tokens()
     if account_id in tokens:
         del tokens[account_id]
@@ -292,22 +298,22 @@ def run_browser_pkce_oauth(provider, client_id, client_secret="", on_status=None
             info = _http_get_json(GOOGLE_USERINFO_URL, bearer=access_token)
             email = info.get("email", "")
             name = info.get("name", "") or email
-            files_uri = f"google-drive://{email}/" if email else None
         else:
             info = _http_get_json(MS_GRAPH_ME, bearer=access_token)
             email = info.get("mail") or info.get("userPrincipalName") or ""
             name = info.get("displayName") or email
-            files_uri = f"onedrive://{email}/" if email else None
     except Exception:
         name = f"{provider.title()} Account"
-        files_uri = None
 
     acc_id = f"{provider}:{email or secrets.token_hex(4)}"
+    scheme_prov = "gdrive" if provider == "google" else "onedrive"
+    files_uri = f"unity-cloud://{scheme_prov}/{acc_id}/root"
     record = {
         "provider": provider,
         "auth_method": "oauth2-pkce-2fa",
+        "client_id": client_id.strip(),
         "email": email,
-        "display_name": f"{provider.title()} ({email or name})",
+        "display_name": f"{'Google Drive' if provider == 'google' else 'OneDrive'} ({email or name})",
         "name": name,
         "access_token": access_token,
         "refresh_token": tok.get("refresh_token", ""),
