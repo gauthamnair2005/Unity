@@ -1549,7 +1549,7 @@ def run_chat(query, mode="local", style="concise"):
                     "  - chat:write a bash command to find the 10 largest files\n"
                     "  - what causes the northern lights?"
                 ),
-                "icon": "/usr/share/unity/icons/lens-nav-gwibber.svg",
+                "icon": "/opt/unity-7.8/share/unity/icons/lens-nav-gwibber.svg",
                 "image": "",
                 "category": 0,
                 "info": [
@@ -1603,7 +1603,7 @@ def run_chat(query, mode="local", style="concise"):
                     "The free anonymous AI endpoints took too long or are temporarily rate-limited. "
                     "Click 'Ask Again' to retry or 'Search Web'."
                 ),
-                "icon": "/usr/share/unity/icons/lens-nav-gwibber.svg",
+                "icon": "/opt/unity-7.8/share/unity/icons/lens-nav-gwibber.svg",
                 "image": "",
                 "category": 0,
                 "info": [["Status", "Retry available"]],

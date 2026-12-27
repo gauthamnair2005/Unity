@@ -1,7 +1,7 @@
 [Scope]
 GroupName=com.canonical.Unity.Scope.Home
 UniqueName=/com/canonical/unity/masterscope/music
-Icon=/usr/share/unity/icons/lens-nav-music.svg
+Icon=/opt/unity-7.8/share/unity/icons/lens-nav-music.svg
 CategoryIcon=/usr/share/icons/unity-icon-theme/places/svg/group-music.svg
 Name=Music
 SearchHint=Search music

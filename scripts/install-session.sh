@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 # Installs the self-contained Unity 7.8 build (optionally from STAGE_DIR),
-# LightDM session (/usr/share/xsessions/unity-7.8.desktop), and unity-78-* systemd units.
-# Runs cleanly alongside Host Ubuntu Unity (/usr) and Bleeding Edge Unity Legacy (/opt/unity-legacy).
+# Display Manager session entries, and standalone unity-78-* systemd user units.
+# Works identically on a bare-bones server install OR alongside another DE.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PREFIX="${PREFIX:-/opt/unity-7.8}"
 STAGE_DIR="${STAGE_DIR:-/tmp/unity-7.8-stage}"
 TARGET_USER="${SUDO_USER:-$USER}"
-TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
+TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6 || true)"
+INSTALL_X11_SESSION="${INSTALL_X11_SESSION:-1}"
 
-# If pre-built staged prefix exists, deploy it into /opt/unity-7.8
+# If pre-built staged prefix exists, deploy it into PREFIX
 if [ -d "$STAGE_DIR$PREFIX" ]; then
   echo "Deploying pre-built Unity 7.8 from $STAGE_DIR$PREFIX -> $PREFIX ..."
   mkdir -p "$PREFIX"
@@ -21,12 +22,14 @@ install -d "$PREFIX/bin" "$PREFIX/libexec" "$PREFIX/etc/compizconfig" "$PREFIX/e
 install -m 755 "$ROOT/session/unity-7.8-session" "$PREFIX/bin/unity-7.8-session"
 install -m 755 "$ROOT/session/unity-7.8-compiz-launcher" "$PREFIX/libexec/unity-7.8-compiz-launcher"
 install -m 755 "$ROOT/session/unity-78-session-manager" "$PREFIX/libexec/unity-78-session-manager"
+install -m 755 "$ROOT/session/unity-78-settings-daemon" "$PREFIX/libexec/unity-78-settings-daemon"
+install -m 755 "$ROOT/session/unity-78-media-keys" "$PREFIX/libexec/unity-78-media-keys"
+install -m 755 "$ROOT/session/unity-78-wellbeing" "$PREFIX/libexec/unity-78-wellbeing"
 install -m 644 "$ROOT/session/unity-7.8.conf" "$PREFIX/etc/compizconfig/config"
 install -m 644 "$ROOT/session/unity-7.8.ini" "$PREFIX/etc/compizconfig/unity-7.8.ini"
-install -m 644 "$ROOT/session/autostart/nemo-unity-autostart.desktop" "$PREFIX/etc/xdg/autostart/nemo-unity-autostart.desktop"
+install -m 644 "$ROOT/session/autostart"/*.desktop "$PREFIX/etc/xdg/autostart/"
 
-# Populate isolated Compiz plugin & metadata dirs inside /opt/unity-7.8
-# (keeps Unity 7.8's own libunityshell.so, libunitymtgrabhandles.so, and their XMLs!)
+# Populate isolated Compiz plugin & metadata dirs inside PREFIX (multi-arch & multi-distro safe)
 if [ ! -f "$PREFIX/share/compiz/unityshell.xml" ]; then
   intltool-merge -x -u --no-translations "$ROOT/unity/plugins/unityshell/unityshell.xml.in" "$PREFIX/share/compiz/unityshell.xml" 2>/dev/null \
     || sed -E 's|<_([a-zA-Z0-9_-]+)>|<\1>|g; s|</_([a-zA-Z0-9_-]+)>|</\1>|g' "$ROOT/unity/plugins/unityshell/unityshell.xml.in" > "$PREFIX/share/compiz/unityshell.xml"
@@ -35,13 +38,16 @@ if [ ! -f "$PREFIX/share/compiz/unitymtgrabhandles.xml" ]; then
   intltool-merge -x -u --no-translations "$ROOT/unity/plugins/unity-mt-grab-handles/unitymtgrabhandles.xml.in" "$PREFIX/share/compiz/unitymtgrabhandles.xml" 2>/dev/null \
     || sed -E 's|<_([a-zA-Z0-9_-]+)>|<\1>|g; s|</_([a-zA-Z0-9_-]+)>|</\1>|g' "$ROOT/unity/plugins/unity-mt-grab-handles/unitymtgrabhandles.xml.in" > "$PREFIX/share/compiz/unitymtgrabhandles.xml"
 fi
-for p in /usr/lib/x86_64-linux-gnu/compiz/*.so; do
-  [ -e "$p" ] || continue
-  base="$(basename "$p")"
-  case "$base" in
-    libunityshell.so|libunitymtgrabhandles.so) continue ;;
-  esac
-  ln -sf "$p" "$PREFIX/lib/compiz/$base"
+for cdir in /usr/lib/x86_64-linux-gnu/compiz /usr/lib/aarch64-linux-gnu/compiz /usr/lib64/compiz /usr/lib/compiz; do
+  [ -d "$cdir" ] || continue
+  for p in "$cdir"/*.so; do
+    [ -e "$p" ] || continue
+    base="$(basename "$p")"
+    case "$base" in
+      libunityshell.so|libunitymtgrabhandles.so) continue ;;
+    esac
+    ln -sf "$p" "$PREFIX/lib/compiz/$base"
+  done
 done
 for m in /usr/share/compiz/*; do
   [ -e "$m" ] || continue
@@ -53,47 +59,67 @@ for m in /usr/share/compiz/*; do
 done
 
 # Register isolated CompizConfig profile where libcompizconfig reads it (/etc/compizconfig/)
-# Never touches host unity.conf/unity.ini or Bleeding Edge unity-legacy.conf/unity-legacy.ini!
 install -d /etc/compizconfig
 install -m 644 "$ROOT/session/unity-7.8.conf" /etc/compizconfig/unity-7.8.conf
 install -m 644 "$ROOT/session/unity-7.8.ini" /etc/compizconfig/unity-7.8.ini
 install -m 644 "$ROOT/session/unity-7.8.ini" /etc/compizconfig/unity-7.8-lowgfx.ini
 
-# Compile GSettings schemas & refresh icon cache inside /opt/unity-7.8
+# Compile GSettings schemas & refresh icon/desktop caches inside PREFIX
 if [ -d "$PREFIX/share/glib-2.0/schemas" ]; then
   glib-compile-schemas "$PREFIX/share/glib-2.0/schemas" || true
 fi
 gtk-update-icon-cache -f -t "$PREFIX/share/icons/hicolor" 2>/dev/null || true
+gtk-update-icon-cache -f -t "$PREFIX/share/icons/Unity-Mono-Flat" 2>/dev/null || true
+update-desktop-database "$PREFIX/share/applications" 2>/dev/null || true
 
 if id "$TARGET_USER" >/dev/null 2>&1; then
   chown -R "$TARGET_USER:$TARGET_USER" "$PREFIX"
 fi
 
-# Unified Unity 7.8 Wayland DRM/KMS + hardware GLAMOR Xwayland session
-# (Pure X11 Unity 7.8 session is phased out; Host 'unity.desktop' and Bleeding Edge 'unity-legacy.desktop' remain untouched!)
+# Wayland DRM/KMS + GLAMOR Xwayland session entry
 install -d /usr/share/wayland-sessions
-rm -f /usr/share/xsessions/unity-7.8.desktop /usr/share/wayland-sessions/unity-7.8.1-wayland.desktop
-install -m 644 "$ROOT/wayland/unity-7.8-wayland.desktop" /usr/share/wayland-sessions/unity-7.8-wayland.desktop
-install -m 755 "$ROOT/wayland/unity-7.8-wayland-session" "$PREFIX/bin/unity-7.8-wayland-session"
-install -m 755 "$ROOT/apps/unity-gestures/unity-78-gestures" "$PREFIX/libexec/unity-78-gestures"
-if [ -x "$ROOT/wayland-rs/target/release/unity-compositor" ]; then
-  install -m 755 "$ROOT/wayland-rs/target/release/unity-compositor" "$PREFIX/bin/unity-compositor"
+if [ -x "$PREFIX/bin/unity-compositor" ] || [ -x "$ROOT/wayland-rs/target/release/unity-compositor" ]; then
+  install -m 644 "$ROOT/wayland/unity-7.8-wayland.desktop" /usr/share/wayland-sessions/unity-7.8-wayland.desktop
+  install -m 755 "$ROOT/wayland/unity-7.8-wayland-session" "$PREFIX/bin/unity-7.8-wayland-session"
+  if [ -x "$ROOT/wayland-rs/target/release/unity-compositor" ]; then
+    install -m 755 "$ROOT/wayland-rs/target/release/unity-compositor" "$PREFIX/bin/unity-compositor"
+  fi
 fi
 
-# Dedicated unity-78-* systemd user units
+# Standalone X11 fallback session entry (for bare-bones VMs/servers without DRM KMS)
+if [ "$INSTALL_X11_SESSION" = "1" ]; then
+  install -d /usr/share/xsessions
+  cat > /usr/share/xsessions/unity-7.8-x11.desktop <<X11EOF
+[Desktop Entry]
+Name=Unity 7.8 (X11)
+Comment=Standalone Unity 7.8 Desktop Environment over Xorg
+Exec=${PREFIX}/bin/unity-7.8-session
+TryExec=${PREFIX}/bin/unity-7.8-session
+Type=Application
+DesktopNames=Unity;Unity78;Unity7
+X11EOF
+fi
+
+# Dedicated standalone unity-78-* systemd user units
 install -d /usr/lib/systemd/user /usr/lib/systemd/user/unity-78-scope-home.service.d
 install -m 644 "$ROOT/session/systemd"/unity-78-*.service /usr/lib/systemd/user/
 install -m 644 "$ROOT/session/systemd"/unity-78-session.target /usr/lib/systemd/user/
 install -m 644 "$ROOT/session/systemd/unity-78-scope-home.service.d/order.conf" \
   /usr/lib/systemd/user/unity-78-scope-home.service.d/order.conf
 
-# Enable all unity-78-* units under unity-78-session.target and install D-Bus scope activation for TARGET_USER
-if [ -n "$TARGET_HOME" ]; then
+# Enable standalone unity-78-* units under unity-78-session.target and install D-Bus scope activation
+if [ -n "$TARGET_HOME" ] && [ -d "$TARGET_HOME" ]; then
   WANTS="$TARGET_HOME/.config/systemd/user/unity-78-session.target.wants"
   DBUS_USER_DIR="$TARGET_HOME/.local/share/dbus-1/services"
   install -d -o "$TARGET_USER" -g "$TARGET_USER" "$WANTS" "$DBUS_USER_DIR"
   for unit in "$ROOT/session/systemd"/unity-78-*.service; do
     base="$(basename "$unit")"
+    case "$base" in
+      unity-78-indicator-bluetooth.service|unity-78-indicator-datetime.service|unity-78-indicator-keyboard.service|unity-78-indicator-network.service|unity-78-indicator-power.service|unity-78-indicator-printers.service|unity-78-indicator-session.service|unity-78-indicator-sound.service)
+        rm -f "$WANTS/$base"
+        continue
+        ;;
+    esac
     ln -sf "/usr/lib/systemd/user/$base" "$WANTS/$base"
   done
   if [ -d "$ROOT/scopes/dbus-services" ]; then
@@ -101,7 +127,7 @@ if [ -n "$TARGET_HOME" ]; then
       "$ROOT/scopes/dbus-services"/com.canonical.Unity.Scope.Unity78.*.service \
       "$DBUS_USER_DIR/"
   fi
-  chown -h "$TARGET_USER:$TARGET_USER" "$WANTS"/*
+  chown -h "$TARGET_USER:$TARGET_USER" "$WANTS"/* 2>/dev/null || true
 fi
 
-echo "Unity 7.8 installed cleanly to $PREFIX with LightDM session 'Unity 7.8'!"
+echo "Unity 7.8 standalone desktop installed cleanly to $PREFIX!"

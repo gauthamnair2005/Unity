@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""
+Unity 7.8 Standalone Settings & Environment Daemon (unity-78-settings-daemon)
+Replaces legacy unity-settings-daemon / gnome-settings-daemon on bare-bones installs:
+  - Synchronizes GTK/Icon/Cursor/Font GSettings to X11 root resources & xsettingsd (if available)
+  - Launches unity-78-media-keys for volume, brightness, media, screenshot, and lock hotkeys
+  - Launches an available Polkit authentication agent so pkexec works on bare-bones servers
+  - Zero dependency on unity-settings-daemon, gnome-settings-daemon, or gnome-session.
+"""
+
+import os
+import shutil
+import signal
+import subprocess
+import sys
+
+from gi.repository import Gio, GLib
+
+PREFIX = os.environ.get("UNITY_78_PREFIX", "/opt/unity-7.8")
+XSETTINGSD_CFG = os.path.join(
+    os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")),
+    "unity-7.8",
+    "xsettingsd.conf",
+)
+
+POLKIT_AGENTS = [
+    "/usr/libexec/polkit-mate-authentication-agent-1",
+    "/usr/lib/x86_64-linux-gnu/polkit-mate/polkit-mate-authentication-agent-1",
+    "/usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1",
+    "/usr/libexec/polkit-gnome-authentication-agent-1",
+    "/usr/bin/lxpolkit",
+    "/usr/lib/policykit-1-gnome/polkit-gnome-authentication-agent-1",
+]
+
+
+class StandaloneSettingsDaemon:
+    def __init__(self):
+        self._children = []
+        self._xsettingsd = None
+        try:
+            self._iface = Gio.Settings.new("org.gnome.desktop.interface")
+        except Exception:
+            self._iface = None
+
+    def _spawn(self, cmd):
+        try:
+            p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self._children.append(p)
+            return p
+        except Exception:
+            return None
+
+    def _start_polkit_agent(self):
+        for path in POLKIT_AGENTS:
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                self._spawn([path])
+                return
+
+    def _start_media_keys(self):
+        mk = os.path.join(PREFIX, "libexec", "unity-78-media-keys")
+        if os.path.isfile(mk):
+            self._spawn([sys.executable, mk])
+
+    def _sync_xsettings(self, *_args):
+        if not self._iface:
+            return
+        theme = self._iface.get_string("gtk-theme") or "Unity-Chameleon"
+        icon = self._iface.get_string("icon-theme") or "Unity-Mono-Flat"
+        cursor = self._iface.get_string("cursor-theme") or "DMZ-White"
+        csize = self._iface.get_int("cursor-size") or 24
+        font = self._iface.get_string("font-name") or "Ubuntu 11"
+        scale = float(self._iface.get_double("text-scaling-factor") or 1.0)
+        dpi = int(round(96.0 * scale * 1024))
+
+        # Merge Xcursor resources into X11 root for legacy X11/Qt/Electron apps
+        if shutil.which("xrdb"):
+            try:
+                p = subprocess.Popen(["xrdb", "-merge"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                p.communicate(f"Xcursor.theme: {cursor}\nXcursor.size: {csize}\nXft.dpi: {int(round(96.0 * scale))}\n".encode("utf-8"), timeout=2)
+            except Exception:
+                pass
+
+        # Write xsettingsd config and SIGHUP / start xsettingsd if installed
+        if shutil.which("xsettingsd"):
+            try:
+                os.makedirs(os.path.dirname(XSETTINGSD_CFG), exist_ok=True)
+                with open(XSETTINGSD_CFG, "w", encoding="utf-8") as f:
+                    f.write(
+                        f'Net/ThemeName "{theme}"\n'
+                        f'Net/IconThemeName "{icon}"\n'
+                        f'Gtk/CursorThemeName "{cursor}"\n'
+                        f'Gtk/CursorThemeSize {csize}\n'
+                        f'Gtk/FontName "{font}"\n'
+                        f'Gtk/Modules "appmenu-gtk-module"\n'
+                        f'Xft/Antialias 1\n'
+                        f'Xft/Hinting 1\n'
+                        f'Xft/HintStyle "hintslight"\n'
+                        f'Xft/RGBA "rgb"\n'
+                        f'Xft/DPI {dpi}\n'
+                    )
+                if self._xsettingsd and self._xsettingsd.poll() is None:
+                    self._xsettingsd.send_signal(signal.SIGHUP)
+                else:
+                    self._xsettingsd = self._spawn(["xsettingsd", "-c", XSETTINGSD_CFG])
+            except Exception:
+                pass
+
+    def run(self):
+        self._start_polkit_agent()
+        self._start_media_keys()
+        self._sync_xsettings()
+        if self._iface:
+            for key in ("gtk-theme", "icon-theme", "cursor-theme", "cursor-size", "font-name", "text-scaling-factor"):
+                self._iface.connect(f"changed::{key}", self._sync_xsettings)
+
+        loop = GLib.MainLoop()
+
+        def _stop(*_args):
+            for p in self._children:
+                try:
+                    p.terminate()
+                except Exception:
+                    pass
+            loop.quit()
+
+        signal.signal(signal.SIGTERM, _stop)
+        signal.signal(signal.SIGINT, _stop)
+        loop.run()
+
+
+if __name__ == "__main__":
+    StandaloneSettingsDaemon().run()

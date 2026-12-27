@@ -1,7 +1,7 @@
 [Scope]
 GroupName=com.canonical.Unity.Scope.Home
 UniqueName=/com/canonical/unity/masterscope/files
-Icon=/usr/share/unity/icons/lens-nav-file.svg
+Icon=/opt/unity-7.8/share/unity/icons/lens-nav-file.svg
 CategoryIcon=/usr/share/icons/unity-icon-theme/places/svg/group-files.svg
 Name=Files & Folders
 SearchHint=Search files & folders

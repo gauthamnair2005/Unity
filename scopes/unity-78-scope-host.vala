@@ -379,7 +379,7 @@ public class LegacyScopeHost : GLib.Object {
             scope.unique_name = "/com/canonical/unity/scope/unity78/chat";
             scope.search_hint = "Ask AI anything (e.g. chat:explain linux permissions)...";
             var ccat = new Unity.Category ("chat", "AI Chat (Free, No-Context)",
-                svg_icon ("/usr/share/unity/icons/lens-nav-gwibber.svg", "dialog-information"), Unity.CategoryRenderer.DEFAULT);
+                svg_icon ("/opt/unity-7.8/share/unity/icons/lens-nav-gwibber.svg", "dialog-information"), Unity.CategoryRenderer.DEFAULT);
             ccat.content_type = Unity.CategoryContentType.SOCIAL;
             cats.add (ccat);
 
