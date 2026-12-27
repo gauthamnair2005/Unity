@@ -107,6 +107,12 @@ Log out and select **Unity 7.8 (Wayland)** or **Unity 7.8** in your Display Mana
 
 ---
 
+## AI-Assisted Development Acknowledgement
+
+> **Transparency Note:** The codebase, scripts, shaders, MUA applications, icon generators, and documentation in Unity 7.8.1 were created with **AI-generated code and AI assistance**. Every component was guided by a structured engineering roadmap, deliberate human prompts, design specifications, and iterative feedback, and has been thoroughly reviewed, visually verified, and tested end-to-end on real Unity 7.8 sessions and automated standalone audits (`scripts/verify-standalone.sh`).
+
+---
+
 ## Privacy & Credentials
 
 - **Zero API keys or secrets** are stored in this repository.

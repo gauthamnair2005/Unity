@@ -51,3 +51,7 @@ systemctl --user list-units "unity-legacy*"
 # Verify Unix socket scope daemon is running
 ls -la "$XDG_RUNTIME_DIR/unity-78-scopes.sock"
 ```
+
+---
+
+> **AI-Assisted Development Note:** This build guide and the Unity 7.8 build/installation scripts were developed with AI-generated assistance guided by a clear roadmap, deliberate prompts, and human inputs, and have been thoroughly checked and validated with automated standalone audits (`scripts/verify-standalone.sh`).

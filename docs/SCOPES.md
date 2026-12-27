@@ -51,3 +51,7 @@ When a web resource (especially News articles) has no thumbnail:
 
 - `scopes/unity-78-dash-cleaner` monitors `com.canonical.Unity.Scope.SetViewType` per D-Bus scope path.
 - Switching lenses does **not** clear caches; closing the Dash triggers `scopes/unity-78-dash-clean`, which clears any stray files, sends `SIGUSR1` to `unity-78-scope-daemon` (wiping RAM + `gc.collect()`) and all scope hosts, and stops non-background audio while preserving active background Dash music until playback stops.
+
+---
+
+> **AI-Assisted Development Note:** The Unity 7.8 Dash scopes pipeline and this reference were developed with AI-generated assistance following a structured roadmap, careful prompts, and human review, and have been thoroughly tested and verified.

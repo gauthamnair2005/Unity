@@ -48,3 +48,7 @@ unity-78-scope-daemon (Python ThreadingMixIn)
 ## 5. Wallpaper & Accent Synchronization (`unity-78-bghash-sync`)
 
 Mirrors `org.gnome.desktop.background` changes (from `unity-control-center` Appearance) to `picture-uri-dark` and `org.cinnamon.desktop.background` (when `nemo-desktop` manages desktop icons) and publishes `_GNOME_BACKGROUND_REPRESENTATIVE_COLORS` on the X11 root window so the Unity Launcher and Dash dynamically tint to match the wallpaper.
+
+---
+
+> **AI-Assisted Development Note:** This architecture document and the corresponding Unity 7.8 implementation were developed with AI-generated assistance under a structured roadmap, deliberate human prompts, and iterative inputs, and have been thoroughly checked and verified against live Unity 7.8 builds.

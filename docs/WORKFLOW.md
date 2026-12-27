@@ -22,3 +22,7 @@ Unity 7.8 uses a **3-tier development & release workflow** so you can experiment
 1. **Experiment in Tier 1 (Bleeding Edge)**: Prototype new ideas in your local `unity-legacy` tree (`/opt/unity-legacy`). Never push experimental code directly to GitHub.
 2. **Integrate & Test in Tier 2 (Unity 7.8 Local)**: Port verified changes into `~/Projects/Unity`, rebuild into `/opt/unity-7.8` via `./scripts/build-all.sh`, log into **Unity 7.8** in LightDM, and verify everything end-to-end.
 3. **Promote to Tier 3 (Stable on GitHub)**: Once verified in Tier 2, commit cleanly in `~/Projects/Unity`, tag a release (e.g. `git tag -a v7.8.0 -m "Unity 7.8.0"`), and `git push origin main --tags`.
+
+---
+
+> **AI-Assisted Development Note:** This workflow documentation and the Unity 7.8 project were developed with AI-generated assistance following a structured roadmap, deliberate prompts, and human-directed inputs, with thorough verification before every release promotion.

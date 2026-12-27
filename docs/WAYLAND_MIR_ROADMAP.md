@@ -24,3 +24,7 @@ Instead of rewriting 250,000+ lines of Compiz/Nux/Unity UI from scratch (which b
 - **Default LightDM Wayland session**: `/opt/unity-7.8/bin/unity-7.8-wayland-session` → `exec /opt/unity-7.8/bin/unity-compositor --drm --host-unity`
 - **Nested Wayland test window**: `unity-compositor --nested --host-unity`
 - **Experimental Pure-Rust Shell (no Xwayland)**: `unity-compositor --drm --native-shell` or `unity-compositor --nested --native-shell`
+
+---
+
+> **AI-Assisted Development Note:** The Rust Wayland compositor (`wayland-rs/`) and this roadmap were created with AI-generated assistance guided by a structured architectural roadmap, deliberate human prompts, and iterative inputs, and have been thoroughly checked and tested on live DRM/KMS and nested sessions.
