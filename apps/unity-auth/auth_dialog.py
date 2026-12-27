@@ -388,7 +388,7 @@ class MuaAuthDialog(Gtk.Window):
 
     # ---------- Window & Glass Helpers ----------
     def _on_realize(self, *_args):
-        _set_x11_mua_glass_property(self.get_window(), 1, radius=12)
+        _set_x11_mua_glass_property(self.get_window(), 1 if self.chameleon.glass_enabled else 0, radius=12)
 
     def _on_draw(self, widget, cr):
         alloc = widget.get_allocation()
@@ -397,6 +397,8 @@ class MuaAuthDialog(Gtk.Window):
 
     def _on_chameleon_change(self, *_args):
         update_mua_accent_css(self.chameleon.accent_hex)
+        if self.get_realized():
+            _set_x11_mua_glass_property(self.get_window(), 1 if self.chameleon.glass_enabled else 0, radius=12)
         self.queue_draw()
 
     def _on_drag_start(self, _w, ev):

@@ -644,7 +644,7 @@ def _setup_chameleon_glass_window(win, chameleon, radius=12):
     if visual is not None and screen.is_composited():
         win.set_visual(visual)
     win.set_app_paintable(True)
-    win.connect("realize", lambda *_: _set_x11_mua_glass_property(win.get_window(), 1, radius=radius))
+    win.connect("realize", lambda *_: _set_x11_mua_glass_property(win.get_window(), 1 if chameleon.glass_enabled else 0, radius=radius))
     win.connect("draw", lambda w, cr: (paint_mua_glass(cr, w.get_allocation().width, w.get_allocation().height, chameleon, radius=float(radius), draw_border=True), False)[1])
     def _sync_contrast(*_args):
         sc = win.get_style_context()
@@ -652,6 +652,8 @@ def _setup_chameleon_glass_window(win, chameleon, radius=12):
             sc.add_class("mua-light")
         else:
             sc.remove_class("mua-light")
+        if win.get_realized():
+            _set_x11_mua_glass_property(win.get_window(), 1 if chameleon.glass_enabled else 0, radius=radius)
         win.queue_draw()
 
     _sync_contrast()

@@ -72,8 +72,10 @@ def paint_mua_glass(cr, width, height, chameleon, radius=0.0, draw_border=True):
       - When custom presets/opacity/software-fallback are explicitly requested, falls
         back cleanly to software Cairo tinting over the GPU blur.
     """
+    glass_enabled = getattr(chameleon, "glass_enabled", True)
     use_gpu_only = (
-        os.environ.get("MUA_SOFTWARE_GLASS") != "1"
+        glass_enabled
+        and os.environ.get("MUA_SOFTWARE_GLASS") != "1"
         and chameleon.preset == "Live Wallpaper (Auto)"
         and abs(chameleon.opacity - 0.72) < 0.015
         and chameleon.show_sheen
@@ -88,7 +90,7 @@ def paint_mua_glass(cr, width, height, chameleon, radius=0.0, draw_border=True):
 
     _load_textures()
     r, g, b = chameleon.rgb
-    alpha = chameleon.opacity
+    alpha = chameleon.opacity if glass_enabled else 1.0
 
     # Unity OverlayRenderer.cpp bg_darken_layer_ = nux::Color(0.9f, 0.9f, 0.9f, 1.0f)
     dr = r * 0.90

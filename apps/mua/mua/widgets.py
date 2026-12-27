@@ -345,7 +345,11 @@ class MuaWindow(Gtk.ApplicationWindow):
         self._overlay.add_overlay(self._toast_lbl)
 
     def _on_realize(self, _widget):
-        _set_x11_mua_glass_property(self.get_window(), 1, radius=self._radius)
+        _set_x11_mua_glass_property(
+            self.get_window(),
+            1 if getattr(self.chameleon, "glass_enabled", True) else 0,
+            radius=self._radius,
+        )
 
     def _sync_contrast_class(self):
         sc = self.get_style_context()
@@ -356,6 +360,12 @@ class MuaWindow(Gtk.ApplicationWindow):
 
     def _on_chameleon_changed(self, *_args):
         self._sync_contrast_class()
+        if self.get_realized():
+            _set_x11_mua_glass_property(
+                self.get_window(),
+                1 if getattr(self.chameleon, "glass_enabled", True) else 0,
+                radius=self._radius,
+            )
         self.queue_draw()
 
     def _on_window_state(self, _widget, event):
@@ -777,9 +787,18 @@ class MuaDialog(Gtk.Window):
         if visual is not None and screen.is_composited():
             self.set_visual(visual)
         self.set_app_paintable(True)
-        self.connect("realize", lambda *_: _set_x11_mua_glass_property(self.get_window(), 1, radius=10))
+        self.connect(
+            "realize",
+            lambda *_: _set_x11_mua_glass_property(
+                self.get_window(),
+                1 if getattr(self.chameleon, "glass_enabled", True) else 0,
+                radius=10,
+            ),
+        )
         self.connect("draw", self._on_draw)
         self.connect("key-press-event", self._on_key)
+        self._cham_hid = self.chameleon.connect("changed", self._on_chameleon_changed)
+        self.connect("destroy", lambda *_: self.chameleon.disconnect(self._cham_hid) if self._cham_hid else None)
 
         vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
         vb.set_border_width(22)
@@ -807,6 +826,15 @@ class MuaDialog(Gtk.Window):
         vb.pack_start(row, True, True, 0)
 
         self.show_all()
+
+    def _on_chameleon_changed(self, *_args):
+        if self.get_realized():
+            _set_x11_mua_glass_property(
+                self.get_window(),
+                1 if getattr(self.chameleon, "glass_enabled", True) else 0,
+                radius=10,
+            )
+        self.queue_draw()
 
     def _on_draw(self, widget, cr):
         alloc = widget.get_allocation()

@@ -931,7 +931,7 @@ class BaseGlassPopup(Gtk.Window):
 
     def _on_realize(self, *_args):
         win = self.get_window()
-        _set_x11_mua_glass_property(win, 1, radius=int(self._radius))
+        _set_x11_mua_glass_property(win, 1 if self.chameleon.glass_enabled else 0, radius=int(self._radius))
         if self._current_clip_h > 0:
             _set_x11_cardinal_property(win, "_UNITY_MUA_CLIP_H", self._current_clip_h)
 
@@ -944,6 +944,8 @@ class BaseGlassPopup(Gtk.Window):
 
     def _on_chameleon_changed(self, *_args):
         self._sync_contrast()
+        if self.get_realized():
+            _set_x11_mua_glass_property(self.get_window(), 1 if self.chameleon.glass_enabled else 0, radius=int(self._radius))
         self.queue_draw()
 
     def _stop_anim(self):

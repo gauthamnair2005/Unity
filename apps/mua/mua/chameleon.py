@@ -112,6 +112,22 @@ def load_accent_settings():
     return mode, color
 
 
+def load_mua_glass_enabled():
+    """Read mua_blur_transparency (default True) from tweak.json. Does not affect Unity Dash."""
+    if os.path.isfile(TWEAK_JSON_PATH):
+        try:
+            with open(TWEAK_JSON_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and "mua_blur_transparency" in data:
+                val = data.get("mua_blur_transparency")
+                if isinstance(val, bool):
+                    return val
+                return str(val).strip().lower() not in ("false", "0", "no", "off")
+        except Exception:
+            pass
+    return True
+
+
 CHAMELEON_PRESETS = {
     "Live Wallpaper (Auto)": None,
     "Unity Aubergine": (0x3D / 255.0, 0x07 / 255.0, 0x31 / 255.0),
@@ -217,6 +233,7 @@ class ChameleonEngine(GObject.Object):
         self._preset = "Live Wallpaper (Auto)"
         self._anim_id = 0
         self._accent_mode, self._custom_accent_hex = load_accent_settings()
+        self._glass_enabled = load_mua_glass_enabled()
         self._tweak_monitor = None
 
         try:
@@ -242,11 +259,23 @@ class ChameleonEngine(GObject.Object):
 
     def reload_accent(self):
         mode, color = load_accent_settings()
-        if mode != self._accent_mode or color != self._custom_accent_hex:
+        glass_en = load_mua_glass_enabled()
+        if mode != self._accent_mode or color != self._custom_accent_hex or glass_en != self._glass_enabled:
             self._accent_mode = mode
             self._custom_accent_hex = color
+            self._glass_enabled = glass_en
             self.emit("changed")
         return False
+
+    @property
+    def glass_enabled(self):
+        return self._glass_enabled
+
+    def set_glass_enabled(self, enabled):
+        val = bool(enabled)
+        if val != self._glass_enabled:
+            self._glass_enabled = val
+            self.emit("changed")
 
     @property
     def accent_mode(self):

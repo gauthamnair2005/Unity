@@ -1354,6 +1354,10 @@ class SettingsWindow(MuaWindow):
             self.iface_s.set_string("icon-theme", "Unity-Mono-Flat")
             self.iface_s.set_string("cursor-theme", "DMZ-White")
             self.iface_s.set_int("cursor-size", 24)
+        self._save_tweak("mua_blur_transparency", "true")
+        self.chameleon.set_glass_enabled(True)
+        if hasattr(self, "_mua_glass_sw"):
+            self._mua_glass_sw.switch.set_active(True)
         self.show_toast("Restored Unity-Chameleon + Unity-Mono-Flat + DMZ-White")
 
     def _build_tweaks_launcher(self):
@@ -1518,6 +1522,24 @@ class SettingsWindow(MuaWindow):
             lambda v: _apply_accent("chameleon" if v else "custom", self.tweak.get("accent_color", DEFAULT_ACCENT_HEX)),
         )
         acc_card.pack_start(self._accent_cham_sw, False, False, 0)
+
+        cur_mua_glass = str(self.tweak.get("mua_blur_transparency", "true")).strip().lower() not in ("false", "0", "no", "off")
+
+        def _toggle_mua_glass(val):
+            self._save_tweak("mua_blur_transparency", "true" if val else "false")
+            self.chameleon.set_glass_enabled(val)
+            self.show_toast(
+                "MUA blur & transparency enabled" if val else "MUA blur & transparency disabled (opaque mode; Unity Dash unchanged)",
+                1800,
+            )
+
+        self._mua_glass_sw = MuaSwitchRow(
+            "MUA App Blur & Transparency",
+            "Enable GPU backdrop blur and translucent Chameleon glass in MUA apps (Unity Dash stays blurred)",
+            cur_mua_glass,
+            _toggle_mua_glass,
+        )
+        acc_card.pack_start(self._mua_glass_sw, False, False, 0)
 
         # Curated color swatches + custom color picker
         sw_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
