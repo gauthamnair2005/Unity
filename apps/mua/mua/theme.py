@@ -627,21 +627,41 @@ def _build_accent_css(accent_hex):
     border = _lighten_hex(accent_hex, 0.42)
     return f"""
 /* Dynamic Unity 7.8 Accent Color ({accent_hex}) */
+@define-color mua_accent {accent_hex};
+@define-color mua_accent_hover {hover};
+@define-color mua_accent_border {border};
+
 button.mua-btn-accent,
 button.suggested-action,
 .sw-action-install,
 .sw-backend-pill-default,
 .sw-filter-btn:checked,
-.sw-filter-btn:hover {{
-    background-color: {_hex_rgba(accent_hex, 0.88)};
-    border-color: {_hex_rgba(border, 0.58)};
+.sw-filter-btn:hover,
+.cc-tile.cc-active,
+.cc-media-play,
+.cc-cal-today {{
+    background-color: {_hex_rgba(hover, 0.90)};
+    border-color: {_hex_rgba(border, 0.65)};
     color: #FFFFFF;
 }}
 button.mua-btn-accent:hover,
 button.suggested-action:hover,
-.sw-action-install:hover {{
+.sw-action-install:hover,
+.cc-tile.cc-active:hover,
+.cc-media-play:hover,
+.cc-cal-today:hover,
+.cc-toast-close:hover,
+.cc-toast-action:hover {{
     background-color: {hover};
-    border-color: {_hex_rgba(border, 0.85)};
+    border-color: {_hex_rgba(border, 0.88)};
+    color: #FFFFFF;
+}}
+.cc-row-btn.cc-connected {{
+    background-color: {_hex_rgba(hover, 0.30)};
+    border-color: {_hex_rgba(hover, 0.72)};
+}}
+progressbar.cc-media-prog progress {{
+    background-color: {hover};
 }}
 switch.mua-switch:checked,
 switch:checked {{
