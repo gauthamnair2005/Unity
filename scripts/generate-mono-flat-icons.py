@@ -9,10 +9,14 @@ Unity 7.8 Flat Yaru-Inspired Icon Theme Generator (Unity-Mono-Flat)
   toolbars, sidebars, and Dash scope/lens consistency.
 """
 
+import math
 import os
+import re
 import sys
+import xml.etree.ElementTree as ET
 
 SVG_HEADER = '<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 24 24">'
+SYM_SVG_HEADER = '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24">'
 SVG_FOOTER = '</svg>\n'
 
 # =============================================================================
@@ -716,9 +720,9 @@ ALIASES = {
 
 INDEX_THEME = """[Icon Theme]
 Name=Unity-Mono-Flat
-Comment=Flat Yaru-inspired colorful rounded-corner icon theme for Unity 7.8.1 (with monochrome symbolic UI & Dash lens icons)
+Comment=Flat Yaru-inspired colorful rounded-corner icon theme for Unity 7.8.1 (with pure-filled monochrome symbolic UI & Dash lens icons)
 Inherits=Adwaita,hicolor
-Directories=scalable/apps,scalable/places,scalable/mimetypes,scalable/categories
+Directories=scalable/apps,scalable/actions,scalable/status,scalable/places,scalable/mimetypes,scalable/categories
 
 [scalable/apps]
 Size=48
@@ -726,6 +730,20 @@ MinSize=16
 MaxSize=256
 Type=Scalable
 Context=Applications
+
+[scalable/actions]
+Size=16
+MinSize=8
+MaxSize=256
+Type=Scalable
+Context=Actions
+
+[scalable/status]
+Size=16
+MinSize=8
+MaxSize=256
+Type=Scalable
+Context=Status
 
 [scalable/places]
 Size=48
@@ -748,6 +766,27 @@ MaxSize=256
 Type=Scalable
 Context=Categories
 """
+
+ACTION_KEYS = {
+    "go-previous", "go-next", "go-up", "view-refresh", "view-grid", "view-list",
+    "list-add", "list-remove", "window-close", "process-stop", "edit-paste",
+    "edit-find", "system-search", "view-reveal", "view-conceal", "document-save",
+    "folder-new", "system-shutdown", "system-reboot", "system-log-out",
+    "system-lock-screen", "application-exit", "help-about",
+    "media-playback-start", "media-playback-pause", "media-playback-stop",
+    "media-skip-forward", "media-skip-backward",
+}
+STATUS_KEYS = {
+    "bluetooth", "bluetooth-active", "bluetooth-disabled",
+    "audio-volume-high", "audio-volume-medium", "audio-volume-low", "audio-volume-muted",
+    "display-brightness", "notifications-disabled", "emblem-default",
+    "power-profile-performance", "power-profile-balanced", "power-profile-power-saver",
+    "speedometer", "network-wired", "network-wireless", "network-cellular",
+    "network-cellular-signal-excellent", "network-cellular-4g", "network-cellular-5g",
+    "network-vpn", "network-usb-tether", "software-update-available",
+    "dialog-information", "dialog-warning", "dialog-error", "dialog-question",
+    "avatar-default", "alarm", "appointment-soon", "weather-overcast",
+}
 
 PLACES_KEYS = {
     "folder", "folder-home", "user-home", "user-desktop", "folder-documents",
@@ -787,14 +826,338 @@ HICOLOR_APP_ICONS = [
 ]
 
 
+# =============================================================================
+# 4. GTK3-SAFE SYMBOLIC STROKE-TO-FILL CONVERTER
+#    GTK3's gtkicontheme.c forces `fill: <fg> !important; stroke: none !important;`
+#    on every *-symbolic.svg shape. Converting all stroked primitives into pure
+#    filled geometry guarantees zero blob artifacts and crisp light/dark recoloring.
+# =============================================================================
+
+_PATH_TOKEN_RE = re.compile(r"[MmLlHhVvCcQqAaZz]|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
+
+
+def _arc_to_points(x1, y1, rx, ry, phi_deg, large_arc, sweep, x2, y2):
+    """Flatten an SVG elliptical arc (endpoint parameterization) into polyline points."""
+    rx, ry = abs(rx), abs(ry)
+    if rx < 1e-6 or ry < 1e-6 or (abs(x1 - x2) < 1e-6 and abs(y1 - y2) < 1e-6):
+        return [(x2, y2)]
+    phi = math.radians(phi_deg % 360.0)
+    cos_p, sin_p = math.cos(phi), math.sin(phi)
+    dx2, dy2 = (x1 - x2) / 2.0, (y1 - y2) / 2.0
+    x1p = cos_p * dx2 + sin_p * dy2
+    y1p = -sin_p * dx2 + cos_p * dy2
+    lam = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry)
+    if lam > 1.0:
+        s = math.sqrt(lam)
+        rx *= s
+        ry *= s
+    num = max(0.0, rx * rx * ry * ry - rx * rx * y1p * y1p - ry * ry * x1p * x1p)
+    den = rx * rx * y1p * y1p + ry * ry * x1p * x1p
+    coef = math.sqrt(num / den) if den > 1e-12 else 0.0
+    if large_arc == sweep:
+        coef = -coef
+    cxp = coef * (rx * y1p / ry)
+    cyp = coef * (-ry * x1p / rx)
+    cx = cos_p * cxp - sin_p * cyp + (x1 + x2) / 2.0
+    cy = sin_p * cxp + cos_p * cyp + (y1 + y2) / 2.0
+
+    def _ang(ux, uy, vx, vy):
+        dot = ux * vx + uy * vy
+        mag = math.hypot(ux, uy) * math.hypot(vx, vy)
+        c = max(-1.0, min(1.0, dot / mag)) if mag > 1e-12 else 1.0
+        a = math.acos(c)
+        return -a if (ux * vy - uy * vx) < 0 else a
+
+    ux, uy = (x1p - cxp) / rx, (y1p - cyp) / ry
+    vx, vy = (-x1p - cxp) / rx, (-y1p - cyp) / ry
+    t1 = _ang(1.0, 0.0, ux, uy)
+    dt = _ang(ux, uy, vx, vy)
+    if not sweep and dt > 0:
+        dt -= 2.0 * math.pi
+    elif sweep and dt < 0:
+        dt += 2.0 * math.pi
+
+    steps = max(8, int(math.ceil(abs(dt) * max(rx, ry) / 0.75)))
+    pts = []
+    for i in range(1, steps + 1):
+        t = t1 + dt * (i / steps)
+        px = rx * math.cos(t)
+        py = ry * math.sin(t)
+        pts.append((cos_p * px - sin_p * py + cx, sin_p * px + cos_p * py + cy))
+    return pts
+
+
+def _parse_svg_path(d: str):
+    """Parse an SVG path d-string into a list of flattened subpaths: [(pts, closed), ...]."""
+    toks = _PATH_TOKEN_RE.findall(d or "")
+    idx = 0
+    n = len(toks)
+    subpaths = []
+    cur = []
+    cx = cy = sx = sy = 0.0
+    cmd = ""
+
+    def _next_f():
+        nonlocal idx
+        v = float(toks[idx])
+        idx += 1
+        return v
+
+    while idx < n:
+        if toks[idx].isalpha():
+            cmd = toks[idx]
+            idx += 1
+        if cmd in ("M", "m"):
+            if cur:
+                subpaths.append((cur, False))
+                cur = []
+            x, y = _next_f(), _next_f()
+            if cmd == "m":
+                x, y = cx + x, cy + y
+            cx, cy = sx, sy = x, y
+            cur = [(cx, cy)]
+            cmd = "L" if cmd == "M" else "l"
+        elif cmd in ("L", "l"):
+            x, y = _next_f(), _next_f()
+            if cmd == "l":
+                x, y = cx + x, cy + y
+            cx, cy = x, y
+            cur.append((cx, cy))
+        elif cmd in ("H", "h"):
+            x = _next_f()
+            cx = (cx + x) if cmd == "h" else x
+            cur.append((cx, cy))
+        elif cmd in ("V", "v"):
+            y = _next_f()
+            cy = (cy + y) if cmd == "v" else y
+            cur.append((cx, cy))
+        elif cmd in ("C", "c"):
+            x1, y1, x2, y2, x3, y3 = (_next_f() for _ in range(6))
+            if cmd == "c":
+                x1, y1, x2, y2, x3, y3 = cx + x1, cy + y1, cx + x2, cy + y2, cx + x3, cy + y3
+            x0, y0 = cx, cy
+            for i in range(1, 13):
+                t = i / 12.0
+                mt = 1.0 - t
+                px = mt**3 * x0 + 3 * mt**2 * t * x1 + 3 * mt * t**2 * x2 + t**3 * x3
+                py = mt**3 * y0 + 3 * mt**2 * t * y1 + 3 * mt * t**2 * y2 + t**3 * y3
+                cur.append((px, py))
+            cx, cy = x3, y3
+        elif cmd in ("Q", "q"):
+            x1, y1, x2, y2 = (_next_f() for _ in range(4))
+            if cmd == "q":
+                x1, y1, x2, y2 = cx + x1, cy + y1, cx + x2, cy + y2
+            x0, y0 = cx, cy
+            for i in range(1, 11):
+                t = i / 10.0
+                mt = 1.0 - t
+                px = mt * mt * x0 + 2 * mt * t * x1 + t * t * x2
+                py = mt * mt * y0 + 2 * mt * t * y1 + t * t * y2
+                cur.append((px, py))
+            cx, cy = x2, y2
+        elif cmd in ("A", "a"):
+            rx, ry, rot = _next_f(), _next_f(), _next_f()
+            la, sw = int(_next_f()), int(_next_f())
+            x2, y2 = _next_f(), _next_f()
+            if cmd == "a":
+                x2, y2 = cx + x2, cy + y2
+            cur.extend(_arc_to_points(cx, cy, rx, ry, rot, la, sw, x2, y2))
+            cx, cy = x2, y2
+        elif cmd in ("Z", "z"):
+            if cur:
+                if math.hypot(cur[-1][0] - sx, cur[-1][1] - sy) > 1e-4:
+                    cur.append((sx, sy))
+                subpaths.append((cur, True))
+                cur = []
+            cx, cy = sx, sy
+            cmd = ""
+        else:
+            idx += 1
+
+    if cur:
+        subpaths.append((cur, False))
+    return subpaths
+
+
+def _capsule_subpath(x1, y1, x2, y2, r):
+    """Return a single closed SVG subpath for a rounded-cap stadium capsule of radius r."""
+    dx, dy = x2 - x1, y2 - y1
+    dist = math.hypot(dx, dy)
+    if dist < 1e-4:
+        return f"M{x1 - r:.2f} {y1:.2f}A{r:.2f} {r:.2f} 0 1 0 {x1 + r:.2f} {y1:.2f}A{r:.2f} {r:.2f} 0 1 0 {x1 - r:.2f} {y1:.2f}Z"
+    nx, ny = -dy / dist * r, dx / dist * r
+    ax, ay = x1 + nx, y1 + ny
+    bx, by = x2 + nx, y2 + ny
+    cx, cy = x2 - nx, y2 - ny
+    ex, ey = x1 - nx, y1 - ny
+    return (
+        f"M{ax:.2f} {ay:.2f}L{bx:.2f} {by:.2f}"
+        f"A{r:.2f} {r:.2f} 0 1 0 {cx:.2f} {cy:.2f}"
+        f"L{ex:.2f} {ey:.2f}"
+        f"A{r:.2f} {r:.2f} 0 1 0 {ax:.2f} {ay:.2f}Z"
+    )
+
+
+def _dash_polyline(pts, dash_vals):
+    """Split a polyline into dashed sub-polylines according to dash_vals."""
+    if not dash_vals or len(pts) < 2:
+        return [pts]
+    pat = [float(v) for v in dash_vals if float(v) > 0]
+    if not pat:
+        return [pts]
+    if len(pat) % 2 == 1:
+        pat = pat * 2
+    out = []
+    drawing = True
+    pi = 0
+    rem = pat[0]
+    cur = [pts[0]]
+    for i in range(len(pts) - 1):
+        x0, y0 = pts[i]
+        x1, y1 = pts[i + 1]
+        seg_len = math.hypot(x1 - x0, y1 - y0)
+        if seg_len < 1e-5:
+            continue
+        pos = 0.0
+        while pos < seg_len - 1e-5:
+            step = min(rem, seg_len - pos)
+            pos += step
+            t = pos / seg_len
+            nx, ny = x0 + (x1 - x0) * t, y0 + (y1 - y0) * t
+            if drawing:
+                cur.append((nx, ny))
+            rem -= step
+            if rem <= 1e-5:
+                if drawing and len(cur) >= 2:
+                    out.append(cur)
+                drawing = not drawing
+                pi = (pi + 1) % len(pat)
+                rem = pat[pi]
+                cur = [(nx, ny)] if drawing else []
+    if drawing and len(cur) >= 2:
+        out.append(cur)
+    return out
+
+
+def _rounded_rect_subpath(x, y, w, h, rx, cw=True):
+    rx = max(0.0, min(rx, w / 2.0, h / 2.0))
+    if cw:
+        return (
+            f"M{x + rx:.2f} {y:.2f}H{x + w - rx:.2f}"
+            f"A{rx:.2f} {rx:.2f} 0 0 1 {x + w:.2f} {y + rx:.2f}V{y + h - rx:.2f}"
+            f"A{rx:.2f} {rx:.2f} 0 0 1 {x + w - rx:.2f} {y + h:.2f}H{x + rx:.2f}"
+            f"A{rx:.2f} {rx:.2f} 0 0 1 {x:.2f} {y + h - rx:.2f}V{y + rx:.2f}"
+            f"A{rx:.2f} {rx:.2f} 0 0 1 {x + rx:.2f} {y:.2f}Z"
+        )
+    return (
+        f"M{x + rx:.2f} {y:.2f}A{rx:.2f} {rx:.2f} 0 0 0 {x:.2f} {y + rx:.2f}"
+        f"V{y + h - rx:.2f}A{rx:.2f} {rx:.2f} 0 0 0 {x + rx:.2f} {y + h:.2f}"
+        f"H{x + w - rx:.2f}A{rx:.2f} {rx:.2f} 0 0 0 {x + w:.2f} {y + h - rx:.2f}"
+        f"V{y + rx:.2f}A{rx:.2f} {rx:.2f} 0 0 0 {x + w - rx:.2f} {y:.2f}Z"
+    )
+
+
+def symbolic_stroke_to_fill(inner_svg: str) -> str:
+    """Convert all stroked SVG elements into pure filled geometry safe for GTK3 load_symbolic()."""
+    root = ET.fromstring(f"<g>{inner_svg}</g>")
+    out = []
+
+    for el in root:
+        tag = el.tag.split("}")[-1]
+        fill = el.attrib.get("fill", "#ffffff")
+        stroke = el.attrib.get("stroke", "none")
+        sw = float(el.attrib.get("stroke-width", "1.9"))
+        r = sw / 2.0
+        fill_op = el.attrib.get("fill-opacity")
+        stroke_op = el.attrib.get("stroke-opacity")
+        dash = el.attrib.get("stroke-dasharray", "").replace(",", " ").split()
+
+        # Skip black negative cutouts on symbolic icons (GTK3 would force-fill them white!)
+        if fill.lower() in ("#000", "#000000") and stroke == "none":
+            continue
+
+        # 1. Preserve genuinely filled shapes (strip stroke so GTK3 doesn't misrender)
+        if fill != "none" and fill.lower() not in ("#000", "#000000"):
+            attrs = {k: v for k, v in el.attrib.items() if not k.startswith("stroke")}
+            attrs["fill"] = "#bebebe"
+            attr_s = " ".join(f'{k}="{v}"' for k, v in attrs.items())
+            out.append(f"<{tag} {attr_s}/>")
+
+        # 2. Convert stroked shapes into pure filled geometry
+        if stroke == "none":
+            continue
+        op_attr = f' fill-opacity="{stroke_op}"' if stroke_op else ""
+
+        if tag == "line":
+            x1, y1 = float(el.attrib["x1"]), float(el.attrib["y1"])
+            x2, y2 = float(el.attrib["x2"]), float(el.attrib["y2"])
+            out.append(f'<path d="{_capsule_subpath(x1, y1, x2, y2, r)}" fill="#bebebe"{op_attr}/>')
+        elif tag == "circle":
+            cx, cy, cr = float(el.attrib["cx"]), float(el.attrib["cy"]), float(el.attrib["r"])
+            ro, ri = cr + r, max(0.2, cr - r)
+            d = (
+                f"M{cx - ro:.2f} {cy:.2f}A{ro:.2f} {ro:.2f} 0 1 0 {cx + ro:.2f} {cy:.2f}A{ro:.2f} {ro:.2f} 0 1 0 {cx - ro:.2f} {cy:.2f}Z"
+                f"M{cx - ri:.2f} {cy:.2f}A{ri:.2f} {ri:.2f} 0 1 1 {cx + ri:.2f} {cy:.2f}A{ri:.2f} {ri:.2f} 0 1 1 {cx - ri:.2f} {cy:.2f}Z"
+            )
+            out.append(f'<path d="{d}" fill="#bebebe" fill-rule="evenodd"{op_attr}/>')
+        elif tag == "ellipse":
+            cx, cy = float(el.attrib["cx"]), float(el.attrib["cy"])
+            rx, ry = float(el.attrib["rx"]), float(el.attrib["ry"])
+            rxo, ryo = rx + r, ry + r
+            rxi, ryi = max(0.2, rx - r), max(0.2, ry - r)
+            d = (
+                f"M{cx - rxo:.2f} {cy:.2f}A{rxo:.2f} {ryo:.2f} 0 1 0 {cx + rxo:.2f} {cy:.2f}A{rxo:.2f} {ryo:.2f} 0 1 0 {cx - rxo:.2f} {cy:.2f}Z"
+                f"M{cx - rxi:.2f} {cy:.2f}A{rxi:.2f} {ryi:.2f} 0 1 1 {cx + rxi:.2f} {cy:.2f}A{rxi:.2f} {ryi:.2f} 0 1 1 {cx - rxi:.2f} {cy:.2f}Z"
+            )
+            out.append(f'<path d="{d}" fill="#bebebe" fill-rule="evenodd"{op_attr}/>')
+        elif tag == "rect":
+            x, y = float(el.attrib["x"]), float(el.attrib["y"])
+            w, h = float(el.attrib["width"]), float(el.attrib["height"])
+            rx = float(el.attrib.get("rx", "0"))
+            if dash:
+                # Flatten rounded rect perimeter & dash it
+                rr = _parse_svg_path(_rounded_rect_subpath(x, y, w, h, rx, cw=True))
+                caps = []
+                for pts, _cl in rr:
+                    for seg in _dash_polyline(pts, dash):
+                        for i in range(len(seg) - 1):
+                            caps.append(_capsule_subpath(seg[i][0], seg[i][1], seg[i + 1][0], seg[i + 1][1], r))
+                if caps:
+                    out.append(f'<path d="{"".join(caps)}" fill="#bebebe"{op_attr}/>')
+            else:
+                d = (
+                    _rounded_rect_subpath(x - r, y - r, w + 2 * r, h + 2 * r, rx + r, cw=True)
+                    + _rounded_rect_subpath(x + r, y + r, max(0.4, w - 2 * r), max(0.4, h - 2 * r), max(0.0, rx - r), cw=False)
+                )
+                out.append(f'<path d="{d}" fill="#bebebe" fill-rule="evenodd"{op_attr}/>')
+        elif tag == "polygon":
+            raw = [float(v) for v in re.findall(r"[-+]?(?:\d+\.?\d*|\.\d+)", el.attrib.get("points", ""))]
+            pts = [(raw[i], raw[i + 1]) for i in range(0, len(raw) - 1, 2)]
+            if len(pts) >= 2:
+                pts.append(pts[0])
+                caps = [_capsule_subpath(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], r) for i in range(len(pts) - 1)]
+                out.append(f'<path d="{"".join(caps)}" fill="#bebebe"{op_attr}/>')
+        elif tag == "path":
+            subpaths = _parse_svg_path(el.attrib.get("d", ""))
+            caps = []
+            for pts, _closed in subpaths:
+                for seg in (_dash_polyline(pts, dash) if dash else [pts]):
+                    for i in range(len(seg) - 1):
+                        caps.append(_capsule_subpath(seg[i][0], seg[i][1], seg[i + 1][0], seg[i + 1][1], r))
+            if caps:
+                out.append(f'<path d="{"".join(caps)}" fill="#bebebe"{op_attr}/>')
+
+    return "".join(out)
+
+
 def generate(out_root: str, hicolor_apps_dir: str | None = None) -> int:
-    for sub in ("scalable/apps", "scalable/places", "scalable/mimetypes", "scalable/categories"):
+    for sub in ("scalable/apps", "scalable/actions", "scalable/status", "scalable/places", "scalable/mimetypes", "scalable/categories"):
         os.makedirs(os.path.join(out_root, sub), exist_ok=True)
     with open(os.path.join(out_root, "index.theme"), "w", encoding="utf-8") as f:
         f.write(INDEX_THEME)
 
     color_map = {name: build_color_icon(name) for name in SYMBOLIC_ICONS}
-    sym_map = dict(SYMBOLIC_ICONS)
+    sym_map = {name: symbolic_stroke_to_fill(glyph) for name, glyph in SYMBOLIC_ICONS.items()}
     for alias, target in ALIASES.items():
         color_map[alias] = color_map[target]
         sym_map[alias] = sym_map[target]
@@ -804,14 +1167,18 @@ def generate(out_root: str, hicolor_apps_dir: str | None = None) -> int:
             sub = "scalable/places"
         elif name in MIME_KEYS:
             sub = "scalable/mimetypes"
+        elif name in ACTION_KEYS:
+            sub = "scalable/actions"
+        elif name in STATUS_KEYS:
+            sub = "scalable/status"
         else:
             sub = "scalable/apps"
         color_svg = SVG_HEADER + color_map[name] + SVG_FOOTER
-        sym_svg = SVG_HEADER + sym_map[name] + SVG_FOOTER
+        sym_svg = SYM_SVG_HEADER + sym_map[name] + SVG_FOOTER
         # Full-color flat Yaru rounded-corner icon
         with open(os.path.join(out_root, sub, f"{name}.svg"), "w", encoding="utf-8") as f:
             f.write(color_svg)
-        # Pure monochrome white symbolic icon (kept intact for MUA bottom tab/lens bars)
+        # Pure-filled GTK3-safe monochrome symbolic icon (zero stroke attributes!)
         with open(os.path.join(out_root, sub, f"{name}-symbolic.svg"), "w", encoding="utf-8") as f:
             f.write(sym_svg)
 

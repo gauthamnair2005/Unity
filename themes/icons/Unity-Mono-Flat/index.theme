@@ -1,8 +1,8 @@
 [Icon Theme]
 Name=Unity-Mono-Flat
-Comment=Flat Yaru-inspired colorful rounded-corner icon theme for Unity 7.8.1 (with monochrome symbolic UI & Dash lens icons)
+Comment=Flat Yaru-inspired colorful rounded-corner icon theme for Unity 7.8.1 (with pure-filled monochrome symbolic UI & Dash lens icons)
 Inherits=Adwaita,hicolor
-Directories=scalable/apps,scalable/places,scalable/mimetypes,scalable/categories
+Directories=scalable/apps,scalable/actions,scalable/status,scalable/places,scalable/mimetypes,scalable/categories
 
 [scalable/apps]
 Size=48
@@ -10,6 +10,20 @@ MinSize=16
 MaxSize=256
 Type=Scalable
 Context=Applications
+
+[scalable/actions]
+Size=16
+MinSize=8
+MaxSize=256
+Type=Scalable
+Context=Actions
+
+[scalable/status]
+Size=16
+MinSize=8
+MaxSize=256
+Type=Scalable
+Context=Status
 
 [scalable/places]
 Size=48
