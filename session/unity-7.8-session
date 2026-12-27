@@ -91,7 +91,7 @@ if [[ -z "$CUR_WM_THEME" ]] || [[ "$CUR_WM_THEME" == Yaru* ]] || [[ "$CUR_WM_THE
   gsettings set org.gnome.desktop.wm.preferences theme 'Unity-Chameleon' 2>/dev/null || true
 fi
 CUR_ICON="$(gsettings get org.gnome.desktop.interface icon-theme 2>/dev/null | tr -d "'")"
-if [[ -z "$CUR_ICON" ]] || [[ "$CUR_ICON" == Yaru* ]] || [[ "$CUR_ICON" == "Adwaita" ]] || [[ "$CUR_ICON" == ubuntu-mono* ]]; then
+if [[ -z "$CUR_ICON" ]] || [[ "$CUR_ICON" == Yaru* ]] || [[ "$CUR_ICON" == "Adwaita" ]] || [[ "$CUR_ICON" == ubuntu-mono* ]] || [[ "$CUR_ICON" == "unity-icon-theme" ]] || [[ "$CUR_ICON" == "gnome" ]] || [[ "$CUR_ICON" == Humanity* ]]; then
   gsettings set org.gnome.desktop.interface icon-theme 'Unity-Mono-Flat' 2>/dev/null || true
 fi
 

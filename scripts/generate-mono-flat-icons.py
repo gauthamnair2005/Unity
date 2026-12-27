@@ -95,6 +95,10 @@ SYMBOLIC_ICONS = {
     "gparted": '<circle cx="12" cy="12" r="8.8" fill="none" stroke="#ffffff" stroke-width="1.9"/><path d="M12 12V3.2A8.8 8.8 0 0 1 20.5 14Z" fill="#ffffff" fill-opacity="0.85"/><circle cx="12" cy="12" r="2.2" fill="#000000"/>',
     "steam": '<circle cx="12" cy="12" r="9" fill="none" stroke="#ffffff" stroke-width="1.9"/><circle cx="14.8" cy="9.5" r="2.2" fill="#ffffff"/><circle cx="8.5" cy="14.5" r="1.8" fill="#ffffff"/><line x1="13.2" y1="10.8" x2="9.8" y2="13.5" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round"/>',
     "application-x-executable": '<rect x="4" y="4" width="16" height="16" rx="2.5" fill="none" stroke="#ffffff" stroke-width="1.9"/><circle cx="12" cy="12" r="3" fill="none" stroke="#ffffff" stroke-width="1.9"/><path d="M12 7V9M12 15V17M7 12H9M15 12H17" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round"/>',
+    "dialog-information": '<circle cx="12" cy="12" r="9" fill="none" stroke="#ffffff" stroke-width="1.9"/><circle cx="12" cy="8" r="1.3" fill="#ffffff"/><line x1="12" y1="11" x2="12" y2="16.8" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round"/>',
+    "usb-creator-gtk": '<rect x="7" y="9" width="10" height="11" rx="2" fill="none" stroke="#ffffff" stroke-width="1.9"/><rect x="9" y="4" width="6" height="5" fill="none" stroke="#ffffff" stroke-width="1.8"/><path d="M12 12V17M9.8 14.5L12 12L14.2 14.5" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>',
+    "applications-games": '<rect x="3" y="7" width="18" height="11" rx="4.5" fill="none" stroke="#ffffff" stroke-width="1.9"/><path d="M8.5 10.5V14.5M6.5 12.5H10.5" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round"/><circle cx="15.5" cy="11.2" r="1.1" fill="#ffffff"/><circle cx="17.5" cy="13.2" r="1.1" fill="#ffffff"/>',
+    "computer": '<rect x="3" y="4" width="18" height="12.5" rx="2" fill="none" stroke="#ffffff" stroke-width="1.9"/><line x1="8" y1="20" x2="16" y2="20" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/><line x1="12" y1="16.5" x2="12" y2="20" stroke="#ffffff" stroke-width="1.9"/>',
 
     # ---------- Places & Folders ----------
     "folder": '<path d="M3 6C3 4.9 3.9 4 5 4H9.4L11.2 6H19C20.1 6 21 6.9 21 8V18C21 19.1 20.1 20 19 20H5C3.9 20 3 19.1 3 18V6Z" fill="#ffffff"/>',
@@ -265,6 +269,10 @@ YARU_TILE_COLORS = {
     "gparted": "#D97706",
     "steam": "#1B2838",
     "application-x-executable": "#5C6773",
+    "dialog-information": "#1C71D8",
+    "usb-creator-gtk": "#E95420",
+    "applications-games": "#7E3AF2",
+    "computer": "#334155",
 
     # Non-folder Places & Devices
     "user-desktop": "#1982C4",
@@ -548,10 +556,44 @@ ALIASES = {
     "synaptic": "org.gnome.Software",
     # Mimetype aliases
     "application-x-archive": "package-x-generic",
+    "application-zip": "package-x-generic",
+    "application-gzip": "package-x-generic",
+    "application-x-tar": "package-x-generic",
+    "application-x-7z-compressed": "package-x-generic",
+    "application-x-deb": "package-x-generic",
+    "application-x-rpm": "package-x-generic",
     "x-office-document": "libreoffice-writer",
     "x-office-spreadsheet": "libreoffice-calc",
     "x-office-presentation": "libreoffice-impress",
     "text-html": "web-browser",
+    "text-plain": "text-x-generic",
+    "text-markdown": "text-x-generic",
+    "text-x-python": "text-x-script",
+    "text-x-csrc": "text-x-script",
+    "application-json": "text-x-script",
+    "application-xml": "text-x-script",
+    "image-png": "image-x-generic",
+    "image-jpeg": "image-x-generic",
+    "audio-mpeg": "audio-x-generic",
+    "video-mp4": "video-x-generic",
+    # Places & categories aliases
+    "inode-directory": "folder",
+    "folder-publicshare": "folder",
+    "folder-templates": "folder-documents",
+    "network-server": "folder-remote",
+    "org.gnome.Mahjongg": "applications-games",
+    "org.gnome.Mines": "applications-games",
+    "org.gnome.Sudoku": "applications-games",
+    "gnome-aisleriot": "applications-games",
+    "applications-accessories": "accessories-calculator",
+    "applications-development": "code",
+    "applications-graphics": "gimp",
+    "applications-internet": "web-browser",
+    "applications-multimedia": "unity-media-player",
+    "applications-office": "libreoffice-writer",
+    "applications-other": "application-x-executable",
+    "applications-science": "libreoffice-math",
+    "applications-utilities": "utilities-terminal",
 }
 
 INDEX_THEME = """[Icon Theme]
@@ -593,13 +635,18 @@ PLACES_KEYS = {
     "folder", "folder-home", "user-home", "user-desktop", "folder-documents",
     "folder-download", "folder-music", "folder-pictures", "folder-videos",
     "folder-remote", "user-trash", "user-trash-full", "drive-harddisk",
-    "drive-removable-media", "network-workgroup",
+    "drive-removable-media", "network-workgroup", "inode-directory",
+    "folder-publicshare", "folder-templates", "computer", "network-server",
 }
 MIME_KEYS = {
     "text-x-generic", "audio-x-generic", "video-x-generic", "image-x-generic",
     "package-x-generic", "application-pdf", "text-x-script",
-    "application-x-archive", "x-office-document", "x-office-spreadsheet",
-    "x-office-presentation", "text-html",
+    "application-x-archive", "application-zip", "application-gzip",
+    "application-x-tar", "application-x-7z-compressed", "application-x-deb",
+    "application-x-rpm", "x-office-document", "x-office-spreadsheet",
+    "x-office-presentation", "text-html", "text-plain", "text-markdown",
+    "text-x-python", "text-x-csrc", "application-json", "application-xml",
+    "image-png", "image-jpeg", "audio-mpeg", "video-mp4",
 }
 
 HICOLOR_APP_ICONS = [
