@@ -45,6 +45,7 @@ CHAMELEON_PRESETS = {
     "Deep Ocean": (0x06 / 255.0, 0x2A / 255.0, 0x28 / 255.0),
     "Forest Velvet": (0x08 / 255.0, 0x2B / 255.0, 0x16 / 255.0),
     "Warm Espresso": (0x3F / 255.0, 0x19 / 255.0, 0x0B / 255.0),
+    "Bright Frost": (0.86, 0.89, 0.93),
 }
 
 
@@ -162,6 +163,36 @@ class ChameleonEngine(GObject.Object):
     @property
     def raw_rgb(self):
         return self._raw_rgb
+
+    @property
+    def luminance(self):
+        r, g, b = self._rgb
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+    @property
+    def raw_luminance(self):
+        r, g, b = self._raw_rgb
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+    @property
+    def effective_panel_luminance(self):
+        """Matches Unity PanelView's OVERLAY(wallpaper, average_color) * 0.9 luminance."""
+        rr, rg, rb = self._raw_rgb
+        ar, ag, ab = self._rgb
+        def _ov(base, blend):
+            return (2.0 * base * blend) if base < 0.5 else (1.0 - 2.0 * (1.0 - base) * (1.0 - blend))
+        er = _ov(rr, ar) * 0.90
+        eg = _ov(rg, ag) * 0.90
+        eb = _ov(rb, ab) * 0.90
+        return 0.2126 * er + 0.7152 * eg + 0.0722 * eb
+
+    @property
+    def is_light_panel(self):
+        return self.luminance > 0.50 or self.effective_panel_luminance > 0.54
+
+    @property
+    def is_light(self):
+        return self.luminance > 0.50
 
     @property
     def hex_color(self):

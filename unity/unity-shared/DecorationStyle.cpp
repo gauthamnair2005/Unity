@@ -21,6 +21,11 @@
 #include "DecorationStyle.h"
 
 #include <math.h>
+#include <cstdio>
+#include <cstring>
+#include <gdk/gdkx.h>
+#include <X11/Xatom.h>
+#include <X11/Xlib.h>
 #include <NuxCore/Colors.h>
 #include <NuxCore/Logger.h>
 #include <UnityCore/ConnectionManager.h>
@@ -29,6 +34,7 @@
 
 #include "GtkUtils.h"
 #include "ThemeSettings.h"
+#include "WindowManager.h"
 
 namespace unity
 {
@@ -145,6 +151,67 @@ nux::Color ColorFromGdkRGBA(GdkRGBA* c, nux::Color const& fallback = nux::Color(
 
   return nux::Color(c->red, c->green, c->blue, c->alpha);
 }
+
+bool ReadRootWallpaperRGB(double& out_r, double& out_g, double& out_b)
+{
+  GdkDisplay* gdpy = gdk_display_get_default();
+  if (!gdpy || !GDK_IS_X11_DISPLAY(gdpy))
+    return false;
+  Display* dpy = gdk_x11_display_get_xdisplay(gdpy);
+  if (!dpy)
+    return false;
+  static Atom rep_atom = None;
+  if (rep_atom == None)
+    rep_atom = XInternAtom(dpy, "_GNOME_BACKGROUND_REPRESENTATIVE_COLORS", False);
+  Atom actual_type = None;
+  int actual_format = 0;
+  unsigned long nitems = 0, bytes_after = 0;
+  unsigned char* prop = nullptr;
+  bool ok = false;
+  if (XGetWindowProperty(dpy, DefaultRootWindow(dpy), rep_atom, 0, 64, False,
+                         AnyPropertyType, &actual_type, &actual_format,
+                         &nitems, &bytes_after, &prop) == Success && prop)
+  {
+    const char* s = reinterpret_cast<const char*>(prop);
+    int r = 0, g = 0, b = 0;
+    if (const char* p = std::strstr(s, "rgb("))
+    {
+      if (std::sscanf(p, "rgb(%d,%d,%d)", &r, &g, &b) == 3 ||
+          std::sscanf(p, "rgb( %d , %d , %d )", &r, &g, &b) == 3)
+      {
+        out_r = std::max(0, std::min(255, r)) / 255.0;
+        out_g = std::max(0, std::min(255, g)) / 255.0;
+        out_b = std::max(0, std::min(255, b)) / 255.0;
+        ok = true;
+      }
+    }
+    XFree(prop);
+  }
+  return ok;
+}
+
+bool IsLightChameleonSurface()
+{
+  nux::Color const& avg = WindowManager::Default().average_color();
+  double avg_lum = 0.2126 * avg.red + 0.7152 * avg.green + 0.0722 * avg.blue;
+  if (avg_lum > 0.50)
+    return true;
+
+  double rr = 0.0, rg = 0.0, rb = 0.0;
+  if (ReadRootWallpaperRGB(rr, rg, rb))
+  {
+    auto ov = [](double base, double blend) {
+      return (base < 0.5) ? (2.0 * base * blend) : (1.0 - 2.0 * (1.0 - base) * (1.0 - blend));
+    };
+    double er = ov(rr, avg.red) * 0.90;
+    double eg = ov(rg, avg.green) * 0.90;
+    double eb = ov(rb, avg.blue) * 0.90;
+    double eff_lum = 0.2126 * er + 0.7152 * eg + 0.0722 * eb;
+    if (eff_lum > 0.54)
+      return true;
+  }
+  return false;
+}
 }
 
 struct Style::Impl
@@ -228,6 +295,16 @@ struct Style::Impl
     signals_.Add<void, GSettings*, const gchar*>(usettings_, "changed::" + GRAB_WAIT_KEY, [this] (GSettings*, const gchar*) {
       parent_->grab_wait = g_settings_get_uint(usettings_, GRAB_WAIT_KEY.c_str());
     });
+
+    light_surface_ = IsLightChameleonSurface();
+    connections_.Add(WindowManager::Default().average_color.changed.connect([this] (nux::Color const&) {
+      bool now_light = IsLightChameleonSurface();
+      if (now_light != light_surface_)
+      {
+        light_surface_ = now_light;
+        parent_->theme.changed.emit(parent_->theme());
+      }
+    }));
   }
 
   void UpdateThemedValues()
@@ -598,14 +675,38 @@ struct Style::Impl
     if (g_getenv("UNITY_AMBIANCE_PANEL") == nullptr)
     {
       bool focused = (ws == WidgetState::NORMAL || ws == WidgetState::PRELIGHT || ws == WidgetState::PRESSED);
-      auto draw_crisp_white = [&]() {
+      bool light_bg = IsLightChameleonSurface();
+      auto draw_adaptive_title = [&]() {
         cairo_save(cr);
-        cairo_move_to(cr, 0, 1);
-        cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, focused ? 0.55 : 0.30);
-        pango_cairo_show_layout(cr, layout);
-        cairo_move_to(cr, 0, 0);
-        cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, focused ? 0.96 : 0.60);
-        pango_cairo_show_layout(cr, layout);
+        if (light_bg)
+        {
+          // Bright glass surface: soft white readability halo + crisp deep charcoal text
+          cairo_move_to(cr, 0, 1);
+          cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, focused ? 0.78 : 0.45);
+          pango_cairo_show_layout(cr, layout);
+          cairo_move_to(cr, 1, 1);
+          cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, focused ? 0.38 : 0.20);
+          pango_cairo_show_layout(cr, layout);
+          cairo_move_to(cr, 0, 0);
+          cairo_set_source_rgba(cr, 0.08, 0.08, 0.08, focused ? 0.96 : 0.64);
+          pango_cairo_show_layout(cr, layout);
+        }
+        else
+        {
+          // Dark/medium glass surface: multi-layer dark readability shadow + crisp white text
+          cairo_move_to(cr, 0, 1);
+          cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, focused ? 0.86 : 0.48);
+          pango_cairo_show_layout(cr, layout);
+          cairo_move_to(cr, 1, 1);
+          cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, focused ? 0.45 : 0.24);
+          pango_cairo_show_layout(cr, layout);
+          cairo_move_to(cr, -1, 1);
+          cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, focused ? 0.32 : 0.16);
+          pango_cairo_show_layout(cr, layout);
+          cairo_move_to(cr, 0, 0);
+          cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, focused ? 0.98 : 0.68);
+          pango_cairo_show_layout(cr, layout);
+        }
         cairo_restore(cr);
       };
 
@@ -614,7 +715,7 @@ struct Style::Impl
         double out_pixels = extents.width - w;
         double fading_width = std::min<double>(title_fade_, out_pixels);
         cairo_push_group(cr);
-        draw_crisp_white();
+        draw_adaptive_title();
         cairo_pop_group_to_source(cr);
         std::shared_ptr<cairo_pattern_t> linpat(cairo_pattern_create_linear(w - fading_width, 0, w, 0),
                                                 cairo_pattern_destroy);
@@ -625,7 +726,7 @@ struct Style::Impl
       else
       {
         pango_layout_set_width(layout, (w >= 0) ? w * PANGO_SCALE : -1);
-        draw_crisp_white();
+        draw_adaptive_title();
       }
       return;
     }
@@ -742,6 +843,7 @@ struct Style::Impl
   unsigned title_indent_;
   unsigned title_fade_;
   unsigned glow_size_;
+  bool light_surface_;
 };
 
 Style::Ptr const& Style::Get()

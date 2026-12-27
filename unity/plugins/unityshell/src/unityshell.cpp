@@ -1893,7 +1893,11 @@ void UnityScreen::handleEvent(XEvent* event)
         mua_glass_atom_ = XInternAtom(screen->dpy(), "_UNITY_MUA_GLASS", False);
       if (mua_radius_atom_ == None)
         mua_radius_atom_ = XInternAtom(screen->dpy(), "_UNITY_MUA_RADIUS", False);
-      if (event->xproperty.atom == mua_glass_atom_ || event->xproperty.atom == mua_radius_atom_)
+      if (mua_clip_h_atom_ == None)
+        mua_clip_h_atom_ = XInternAtom(screen->dpy(), "_UNITY_MUA_CLIP_H", False);
+      if (event->xproperty.atom == mua_glass_atom_ ||
+          event->xproperty.atom == mua_radius_atom_ ||
+          event->xproperty.atom == mua_clip_h_atom_)
       {
         if (CompWindow *mw = screen->findWindow(event->xproperty.window))
         {
@@ -3313,16 +3317,22 @@ bool UnityWindow::glDraw(const GLMatrix& matrix,
   if (draw_panel_shadow == DrawPanelShadow::BELOW_WINDOW)
     uScreen->paintPanelShadow(region);
 
+  if (is_mua_glass_ && mua_clip_h_ == 1)
+    return true;
+
+  bool mua_sliding = (is_mua_glass_ && mua_clip_h_ >= 2 && mua_clip_h_ < window->height());
+
   if (is_mua_glass_ &&
       !(mask & PAINT_WINDOW_ON_TRANSFORMED_SCREEN_MASK) &&
-      window->isMapped() && !window->minimized() && attrib.opacity > 0)
+      window->isMapped() && !window->minimized() && (attrib.opacity > 0 || mua_sliding))
   {
     bool is_max_or_fs = (window_state & (CompWindowStateMaximizedHorzMask |
                                          CompWindowStateMaximizedVertMask |
                                          CompWindowStateFullscreenMask)) != 0;
     float radius = is_max_or_fs ? 0.0f : static_cast<float>(mua_corner_radius_);
     CompRect win_rect(window->x(), window->y(), window->width(), window->height());
-    uScreen->paintMuaBackdropBlur(this, win_rect, region, attrib.opacity / 65535.0f, radius, false);
+    float blur_op = mua_sliding ? 1.0f : (attrib.opacity / 65535.0f);
+    uScreen->paintMuaBackdropBlur(this, win_rect, region, blur_op, radius, false, mua_clip_h_);
   }
   else if (!is_nux_window_ &&
            g_getenv("UNITY_AMBIANCE_PANEL") == nullptr &&
@@ -3341,7 +3351,18 @@ bool UnityWindow::glDraw(const GLMatrix& matrix,
   }
 
   deco_win_->Draw(matrix, attrib, region, mask);
-  bool ret = gWindow->glDraw(matrix, attrib, region, mask);
+  bool ret;
+  if (mua_sliding)
+  {
+    GLWindowPaintAttrib slide_attrib = attrib;
+    slide_attrib.opacity = COMPIZ_COMPOSITE_OPAQUE;
+    CompRegion clip_reg = region & CompRect(window->x(), window->y(), window->width(), mua_clip_h_);
+    ret = gWindow->glDraw(matrix, slide_attrib, clip_reg, mask);
+  }
+  else
+  {
+    ret = gWindow->glDraw(matrix, attrib, region, mask);
+  }
 
   if (draw_panel_shadow == DrawPanelShadow::OVER_WINDOW)
     uScreen->paintPanelShadow(region);
@@ -4487,6 +4508,7 @@ UnityWindow::UnityWindow(CompWindow* window)
   , is_nux_window_(PluginAdapter::IsNuxWindow(window))
   , is_mua_glass_(false)
   , mua_corner_radius_(10)
+  , mua_clip_h_(0)
   , mua_blur_tex_(0)
   , mua_blur_w_(0)
   , mua_blur_h_(0)
@@ -5118,6 +5140,7 @@ struct MuaBackdropBlurState
   GLint comp_radius_loc = -1;
   GLint comp_opacity_loc = -1;
   GLint comp_top_only_loc = -1;
+  GLint comp_clip_ratio_loc = -1;
 
   GLuint tex_src = 0;
   int src_w = 0;
@@ -5272,6 +5295,7 @@ struct MuaBackdropBlurState
       "uniform float u_radius;\n"
       "uniform float u_opacity;\n"
       "uniform float u_top_only;\n"
+      "uniform float u_clip_ratio;\n"
       "varying vec2 v_uv;\n"
       "vec3 blend_overlay(vec3 base, vec3 blend) {\n"
       "  vec3 lt = 2.0 * base * blend;\n"
@@ -5279,7 +5303,8 @@ struct MuaBackdropBlurState
       "  return mix(lt, gt, step(vec3(0.5), base));\n"
       "}\n"
       "void main() {\n"
-      "  vec3 bg = texture2D(u_tex, v_uv).rgb;\n"
+      "  vec2 bg_uv = vec2(v_uv.x, 1.0 - (1.0 - v_uv.y) * u_clip_ratio);\n"
+      "  vec3 bg = texture2D(u_tex, bg_uv).rgb;\n"
       "  vec3 ov = blend_overlay(bg, u_chameleon.rgb);\n"
       "  vec3 col = mix(bg, mix(ov, u_chameleon.rgb, 0.56), clamp(u_chameleon.a, 0.70, 0.84));\n"
       "  col *= 0.90;\n"
@@ -5329,6 +5354,7 @@ struct MuaBackdropBlurState
     comp_radius_loc = (*GL::getUniformLocation)(comp_prog, "u_radius");
     comp_opacity_loc = (*GL::getUniformLocation)(comp_prog, "u_opacity");
     comp_top_only_loc = (*GL::getUniformLocation)(comp_prog, "u_top_only");
+    comp_clip_ratio_loc = (*GL::getUniformLocation)(comp_prog, "u_clip_ratio");
 
     glGenTextures(1, &tex_src);
     glGenTextures(1, &tex_a);
@@ -5392,6 +5418,8 @@ void UnityWindow::UpdateMuaGlassProperty()
     uScreen->mua_glass_atom_ = XInternAtom(dpy, "_UNITY_MUA_GLASS", False);
   if (uScreen->mua_radius_atom_ == None)
     uScreen->mua_radius_atom_ = XInternAtom(dpy, "_UNITY_MUA_RADIUS", False);
+  if (uScreen->mua_clip_h_atom_ == None)
+    uScreen->mua_clip_h_atom_ = XInternAtom(dpy, "_UNITY_MUA_CLIP_H", False);
 
   auto read_cardinal = [&](Atom atom, long& out) -> bool {
     Atom actual_type = None;
@@ -5433,11 +5461,17 @@ void UnityWindow::UpdateMuaGlassProperty()
     mua_corner_radius_ = static_cast<int>(rad);
   else
     mua_corner_radius_ = 10;
+
+  long ch_val = 0;
+  if (read_cardinal(uScreen->mua_clip_h_atom_, ch_val) && ch_val >= 0 && ch_val <= 8192)
+    mua_clip_h_ = static_cast<int>(ch_val);
+  else
+    mua_clip_h_ = 0;
 }
 
-void UnityScreen::paintMuaBackdropBlur(UnityWindow* uw, CompRect const& target_rect, CompRegion const& region, float opacity, float radius, bool top_only_corners)
+void UnityScreen::paintMuaBackdropBlur(UnityWindow* uw, CompRect const& target_rect, CompRegion const& region, float opacity, float radius, bool top_only_corners, int clip_h)
 {
-  if (!uw || !uw->window || opacity <= 0.01f || Settings::Instance().low_gfx())
+  if (!uw || !uw->window || opacity <= 0.01f || Settings::Instance().low_gfx() || clip_h == 1)
     return;
 
   int x = target_rect.x();
@@ -5617,14 +5651,19 @@ void UnityScreen::paintMuaBackdropBlur(UnityWindow* uw, CompRect const& target_r
     glViewport(vp[0], vp[1], vp[2], vp[3]);
   }
 
-  // Composite full Dash Chameleon Glass + Sheen + Rounded Border on GPU, clipped to `region`!
+  // Composite full Dash Chameleon Glass + Sheen + Rounded Border on GPU, clipped to `region` & slide `clip_h`!
+  int draw_h = (clip_h >= 2 && clip_h < ch) ? clip_h : ch;
+  int draw_y1 = cy0 + draw_h;
+  float clip_ratio = static_cast<float>(draw_h) / static_cast<float>(ch);
+  CompRegion draw_region = (draw_h < ch) ? (clipped_region & CompRect(cx0, cy0, cw, draw_h)) : clipped_region;
+
   glEnable(GL_BLEND);
   glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
   glEnable(GL_SCISSOR_TEST);
 
   float nx0 = 2.0f * static_cast<float>(cx0) / static_cast<float>(vp[2]) - 1.0f;
   float nx1 = 2.0f * static_cast<float>(cx1) / static_cast<float>(vp[2]) - 1.0f;
-  float ny0 = 2.0f * static_cast<float>(vp[3] - cy1) / static_cast<float>(vp[3]) - 1.0f;
+  float ny0 = 2.0f * static_cast<float>(vp[3] - draw_y1) / static_cast<float>(vp[3]) - 1.0f;
   float ny1 = 2.0f * static_cast<float>(vp[3] - cy0) / static_cast<float>(vp[3]) - 1.0f;
   const GLfloat quad_pos[8] = {nx0, ny0,  nx1, ny0,  nx0, ny1,  nx1, ny1};
 
@@ -5637,18 +5676,19 @@ void UnityScreen::paintMuaBackdropBlur(UnityWindow* uw, CompRect const& target_r
   glBindTexture(GL_TEXTURE_2D, uw->mua_blur_tex_);
   (*GL::uniform1i)(st.comp_tex_loc, 0);
   (*GL::uniform1i)(st.comp_sheen_loc, 1);
-  (*GL::uniform2f)(st.comp_size_loc, static_cast<float>(cw), static_cast<float>(ch));
+  (*GL::uniform2f)(st.comp_size_loc, static_cast<float>(cw), static_cast<float>(draw_h));
   (*GL::uniform2f)(st.comp_sheen_size_loc, static_cast<float>(st.sheen_w), static_cast<float>(st.sheen_h));
   (*GL::uniform4f)(st.comp_chameleon_loc, avg.red, avg.green, avg.blue, avg.alpha > 0.05f ? avg.alpha : 0.72f);
-  (*GL::uniform1f)(st.comp_radius_loc, radius);
+  (*GL::uniform1f)(st.comp_radius_loc, std::min(radius, static_cast<float>(draw_h) * 0.5f));
   (*GL::uniform1f)(st.comp_opacity_loc, opacity);
   (*GL::uniform1f)(st.comp_top_only_loc, top_only_corners ? 1.0f : 0.0f);
+  (*GL::uniform1f)(st.comp_clip_ratio_loc, clip_ratio);
   (*GL::enableVertexAttribArray)(st.comp_pos_loc);
   (*GL::enableVertexAttribArray)(st.comp_uv_loc);
   (*GL::vertexAttribPointer)(st.comp_pos_loc, 2, GL_FLOAT, GL_FALSE, 0, quad_pos);
   (*GL::vertexAttribPointer)(st.comp_uv_loc, 2, GL_FLOAT, GL_FALSE, 0, unit_uv);
 
-  for (CompRect const& r : clipped_region.rects())
+  for (CompRect const& r : draw_region.rects())
   {
     int sx = vp[0] + r.x();
     int sy = vp[1] + (vp[3] - r.y2());

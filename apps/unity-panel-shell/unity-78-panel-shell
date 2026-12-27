@@ -11,6 +11,7 @@ GPU Gaussian blur) anchored beneath Unity 7.8's Chameleon Top Panel:
     DND toggle, Clear All, large Dash clock, and interactive monthly calendar.
 """
 
+import cairo
 import calendar
 from concurrent.futures import ThreadPoolExecutor
 import datetime
@@ -38,11 +39,15 @@ from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
 
 from mua.chameleon import ChameleonEngine
 from mua.theme import install_mua_css, paint_mua_glass
-from mua.widgets import MuaActionCircle, _set_x11_mua_glass_property
+from mua.widgets import MuaActionCircle, _set_x11_cardinal_property, _set_x11_mua_glass_property
 
 BUS_NAME = "org.unity78.PanelShell"
 OBJ_PATH = "/org/unity78/PanelShell"
 IFACE_NAME = "org.unity78.PanelShell"
+
+NOTIF_BUS_NAME = "org.freedesktop.Notifications"
+NOTIF_OBJ_PATH = "/org/freedesktop/Notifications"
+NOTIF_IFACE_NAME = "org.freedesktop.Notifications"
 
 RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
 CC_PILL_SVG = os.path.join(RUNTIME_DIR, "unity78-cc-pill.svg")
@@ -69,6 +74,44 @@ INTROSPECTION_XML = f"""
 </node>
 """
 
+NOTIF_INTROSPECTION_XML = """
+<node>
+  <interface name="org.freedesktop.Notifications">
+    <method name="GetCapabilities">
+      <arg type="as" name="capabilities" direction="out"/>
+    </method>
+    <method name="Notify">
+      <arg type="s" name="app_name" direction="in"/>
+      <arg type="u" name="replaces_id" direction="in"/>
+      <arg type="s" name="app_icon" direction="in"/>
+      <arg type="s" name="summary" direction="in"/>
+      <arg type="s" name="body" direction="in"/>
+      <arg type="as" name="actions" direction="in"/>
+      <arg type="a{sv}" name="hints" direction="in"/>
+      <arg type="i" name="expire_timeout" direction="in"/>
+      <arg type="u" name="id" direction="out"/>
+    </method>
+    <method name="CloseNotification">
+      <arg type="u" name="id" direction="in"/>
+    </method>
+    <method name="GetServerInformation">
+      <arg type="s" name="name" direction="out"/>
+      <arg type="s" name="vendor" direction="out"/>
+      <arg type="s" name="version" direction="out"/>
+      <arg type="s" name="spec_version" direction="out"/>
+    </method>
+    <signal name="NotificationClosed">
+      <arg type="u" name="id"/>
+      <arg type="u" name="reason"/>
+    </signal>
+    <signal name="ActionInvoked">
+      <arg type="u" name="id"/>
+      <arg type="s" name="action_key"/>
+    </signal>
+  </interface>
+</node>
+"""
+
 PANEL_POPUP_CSS = b"""
 window.cc-popup {
     background-color: transparent;
@@ -77,9 +120,75 @@ window.cc-popup {
 }
 window.cc-popup label {
     color: #FFFFFF;
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85), 0 0 5px rgba(0, 0, 0, 0.42);
+}
+window.cc-popup button {
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.78);
 }
 .cc-dim {
-    color: rgba(255, 255, 255, 0.66);
+    color: rgba(255, 255, 255, 0.74);
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.75);
+}
+/* Adaptive light-surface contrast overrides */
+window.cc-popup.mua-light,
+window.cc-popup.mua-light label,
+window.cc-popup.mua-light button,
+window.cc-popup.mua-light button label {
+    color: #141414;
+    text-shadow: 0 1px 2px rgba(255, 255, 255, 0.85);
+}
+window.cc-popup.mua-light .cc-dim {
+    color: rgba(20, 20, 20, 0.72);
+    text-shadow: 0 1px 2px rgba(255, 255, 255, 0.72);
+}
+window.cc-popup.mua-light .cc-tile.cc-active,
+window.cc-popup.mua-light .cc-tile.cc-active label,
+window.cc-popup.mua-light .cc-cal-today,
+window.cc-popup.mua-light .cc-cal-today label {
+    color: #FFFFFF;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.65);
+}
+window.cc-popup.mua-light .cc-tile,
+window.cc-popup.mua-light .cc-row-btn,
+window.cc-popup.mua-light .cc-notif-card {
+    background-color: rgba(0, 0, 0, 0.06);
+    border-color: rgba(0, 0, 0, 0.16);
+}
+window.cc-popup.mua-light .cc-section,
+window.cc-popup.mua-light .cc-footer {
+    background-color: rgba(255, 255, 255, 0.20);
+    border-color: rgba(0, 0, 0, 0.14);
+}
+.cc-toast-close {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.10);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    border-radius: 999px;
+    min-width: 22px;
+    min-height: 22px;
+    padding: 0 5px;
+    color: #FFFFFF;
+    font-weight: 700;
+    box-shadow: none;
+}
+.cc-toast-close:hover {
+    background-color: rgba(221, 72, 20, 0.88);
+    border-color: rgba(255, 195, 165, 0.70);
+    color: #FFFFFF;
+}
+.cc-toast-action {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.12);
+    border: 1px solid rgba(255, 255, 255, 0.24);
+    border-radius: 5px;
+    padding: 3px 10px;
+    color: #FFFFFF;
+    font-size: 12px;
+    box-shadow: none;
+}
+.cc-toast-action:hover {
+    background-color: rgba(221, 72, 20, 0.82);
+    border-color: rgba(255, 195, 165, 0.65);
 }
 .cc-tile {
     background-image: none;
@@ -424,55 +533,57 @@ def _mpris_cmd(bus_name, method):
         pass
 
 
-def _write_cc_pill_svg(net_kind, vol_pct, vol_muted, has_bat, bat_pct, bat_status):
-    """Render a crisp 68x18 flat-white monochrome composite SVG for Unity's Top Panel."""
+def _write_cc_pill_svg(net_kind, vol_pct, vol_muted, has_bat, bat_pct, bat_status, dark_fg=False):
+    """Render a crisp 68x18 adaptive monochrome composite SVG for Unity's Top Panel."""
+    fg = "#141414" if dark_fg else "#ffffff"
+    bolt_fg = "#ffffff" if dark_fg else "#1a0510"
     # 1. Network glyph (x=0..18)
     if net_kind == "ethernet":
         net_svg = (
-            '<rect x="2" y="3" width="14" height="10" rx="1.5" fill="none" stroke="#ffffff" stroke-width="1.5"/>'
-            '<line x1="9" y1="13" x2="9" y2="16" stroke="#ffffff" stroke-width="1.5"/>'
-            '<line x1="5" y1="16" x2="13" y2="16" stroke="#ffffff" stroke-width="1.5" stroke-linecap="round"/>'
+            f'<rect x="2" y="3" width="14" height="10" rx="1.5" fill="none" stroke="{fg}" stroke-width="1.5"/>'
+            f'<line x1="9" y1="13" x2="9" y2="16" stroke="{fg}" stroke-width="1.5"/>'
+            f'<line x1="5" y1="16" x2="13" y2="16" stroke="{fg}" stroke-width="1.5" stroke-linecap="round"/>'
         )
     elif net_kind == "wifi":
         net_svg = (
-            '<path d="M2 6.5 A10 10 0 0 1 16 6.5" fill="none" stroke="#ffffff" stroke-width="1.6" stroke-linecap="round"/>'
-            '<path d="M4.6 9.5 A6.5 6.5 0 0 1 13.4 9.5" fill="none" stroke="#ffffff" stroke-width="1.6" stroke-linecap="round"/>'
-            '<path d="M7.2 12.4 A3 3 0 0 1 10.8 12.4" fill="none" stroke="#ffffff" stroke-width="1.6" stroke-linecap="round"/>'
-            '<circle cx="9" cy="14.8" r="1.3" fill="#ffffff"/>'
+            f'<path d="M2 6.5 A10 10 0 0 1 16 6.5" fill="none" stroke="{fg}" stroke-width="1.6" stroke-linecap="round"/>'
+            f'<path d="M4.6 9.5 A6.5 6.5 0 0 1 13.4 9.5" fill="none" stroke="{fg}" stroke-width="1.6" stroke-linecap="round"/>'
+            f'<path d="M7.2 12.4 A3 3 0 0 1 10.8 12.4" fill="none" stroke="{fg}" stroke-width="1.6" stroke-linecap="round"/>'
+            f'<circle cx="9" cy="14.8" r="1.3" fill="{fg}"/>'
         )
     else:
         net_svg = (
-            '<path d="M2 6.5 A10 10 0 0 1 16 6.5" fill="none" stroke="#ffffff" stroke-opacity="0.35" stroke-width="1.5" stroke-linecap="round"/>'
-            '<path d="M5 10 A6 6 0 0 1 13 10" fill="none" stroke="#ffffff" stroke-opacity="0.35" stroke-width="1.5" stroke-linecap="round"/>'
-            '<line x1="3" y1="15" x2="15" y2="3" stroke="#ffffff" stroke-width="1.5" stroke-linecap="round"/>'
+            f'<path d="M2 6.5 A10 10 0 0 1 16 6.5" fill="none" stroke="{fg}" stroke-opacity="0.35" stroke-width="1.5" stroke-linecap="round"/>'
+            f'<path d="M5 10 A6 6 0 0 1 13 10" fill="none" stroke="{fg}" stroke-opacity="0.35" stroke-width="1.5" stroke-linecap="round"/>'
+            f'<line x1="3" y1="15" x2="15" y2="3" stroke="{fg}" stroke-width="1.5" stroke-linecap="round"/>'
         )
 
     # 2. Volume glyph (x=23..41)
-    spkr = '<polygon points="24,6.5 27.5,6.5 31.5,3.2 31.5,14.8 27.5,11.5 24,11.5" fill="#ffffff"/>'
+    spkr = f'<polygon points="24,6.5 27.5,6.5 31.5,3.2 31.5,14.8 27.5,11.5 24,11.5" fill="{fg}"/>'
     if vol_muted or vol_pct == 0:
         waves = (
-            '<line x1="34" y1="6.5" x2="39" y2="11.5" stroke="#ffffff" stroke-width="1.5" stroke-linecap="round"/>'
-            '<line x1="39" y1="6.5" x2="34" y2="11.5" stroke="#ffffff" stroke-width="1.5" stroke-linecap="round"/>'
+            f'<line x1="34" y1="6.5" x2="39" y2="11.5" stroke="{fg}" stroke-width="1.5" stroke-linecap="round"/>'
+            f'<line x1="39" y1="6.5" x2="34" y2="11.5" stroke="{fg}" stroke-width="1.5" stroke-linecap="round"/>'
         )
     elif vol_pct < 45:
-        waves = '<path d="M34 6.5 A4 4 0 0 1 34 11.5" fill="none" stroke="#ffffff" stroke-width="1.5" stroke-linecap="round"/>'
+        waves = f'<path d="M34 6.5 A4 4 0 0 1 34 11.5" fill="none" stroke="{fg}" stroke-width="1.5" stroke-linecap="round"/>'
     else:
         waves = (
-            '<path d="M33.8 6.5 A4 4 0 0 1 33.8 11.5" fill="none" stroke="#ffffff" stroke-width="1.4" stroke-linecap="round"/>'
-            '<path d="M36.4 4.2 A7.2 7.2 0 0 1 36.4 13.8" fill="none" stroke="#ffffff" stroke-width="1.4" stroke-linecap="round"/>'
+            f'<path d="M33.8 6.5 A4 4 0 0 1 33.8 11.5" fill="none" stroke="{fg}" stroke-width="1.4" stroke-linecap="round"/>'
+            f'<path d="M36.4 4.2 A7.2 7.2 0 0 1 36.4 13.8" fill="none" stroke="{fg}" stroke-width="1.4" stroke-linecap="round"/>'
         )
     vol_svg = spkr + waves
 
     # 3. Battery glyph (x=45..66)
     if has_bat:
         fill_w = max(1.5, min(14.0, 14.0 * (bat_pct / 100.0)))
-        fill_col = "#E95420" if (bat_pct <= 15 and bat_status != "Charging") else "#ffffff"
+        fill_col = "#E95420" if (bat_pct <= 15 and bat_status != "Charging") else fg
         bolt = ""
         if bat_status == "Charging":
-            bolt = '<polygon points="54.5,3.2 51.2,9.3 53.8,9.3 52.5,14.8 56.5,8.4 53.9,8.4" fill="#1a0510"/>'
+            bolt = f'<polygon points="54.5,3.2 51.2,9.3 53.8,9.3 52.5,14.8 56.5,8.4 53.9,8.4" fill="{bolt_fg}"/>'
         bat_svg = (
-            '<rect x="45.5" y="4" width="18" height="10" rx="2" fill="none" stroke="#ffffff" stroke-width="1.4"/>'
-            '<rect x="64" y="6.8" width="2" height="4.4" rx="0.8" fill="#ffffff"/>'
+            f'<rect x="45.5" y="4" width="18" height="10" rx="2" fill="none" stroke="{fg}" stroke-width="1.4"/>'
+            f'<rect x="64" y="6.8" width="2" height="4.4" rx="0.8" fill="{fg}"/>'
             f'<rect x="47.5" y="6" width="{fill_w:.1f}" height="6" rx="1" fill="{fill_col}"/>'
             + bolt
         )
@@ -495,20 +606,21 @@ def _write_cc_pill_svg(net_kind, vol_pct, vol_muted, has_bat, bat_pct, bat_statu
     return CC_PILL_SVG
 
 
-def _write_notif_dot_svg(unread_count, dnd):
+def _write_notif_dot_svg(unread_count, dnd, dark_fg=False):
     if unread_count <= 0 and not dnd:
         return ""
+    fg = "#141414" if dark_fg else "#ffffff"
     if dnd:
         svg = (
             '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">'
-            '<path d="M11.5 10.5 A5 5 0 0 1 5.5 4.5 A5 5 0 1 0 11.5 10.5 Z" fill="#ffffff" fill-opacity="0.72"/>'
+            f'<path d="M11.5 10.5 A5 5 0 0 1 5.5 4.5 A5 5 0 1 0 11.5 10.5 Z" fill="{fg}" fill-opacity="0.78"/>'
             '</svg>'
         )
     else:
         svg = (
             '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">'
-            '<path d="M8 2.2 C5.8 2.2 4.5 3.7 4.5 6 V9.2 L3.2 10.8 V11.6 H12.8 V10.8 L11.5 9.2 V6 C11.5 3.7 10.2 2.2 8 2.2 Z" fill="#ffffff"/>'
-            '<circle cx="8" cy="13.1" r="1.3" fill="#ffffff"/>'
+            f'<path d="M8 2.2 C5.8 2.2 4.5 3.7 4.5 6 V9.2 L3.2 10.8 V11.6 H12.8 V10.8 L11.5 9.2 V6 C11.5 3.7 10.2 2.2 8 2.2 Z" fill="{fg}"/>'
+            f'<circle cx="8" cy="13.1" r="1.3" fill="{fg}"/>'
             '<circle cx="12.4" cy="4.0" r="2.8" fill="#E95420"/>'
             '</svg>'
         )
@@ -522,10 +634,39 @@ def _write_notif_dot_svg(unread_count, dnd):
     return NOTIF_DOT_SVG
 
 
-class BaseGlassPopup(Gtk.Window):
-    """Frameless MUA Dash-Glass popup window rendered 100% on GPU via Compiz blur+Chameleon shader."""
+class SlideBox(Gtk.Box):
+    """Zero-resize 60 FPS vertical drawer clipper synchronized with Compiz _UNITY_MUA_CLIP_H."""
 
-    def __init__(self, chameleon, title, width=372, radius=12.0):
+    def __init__(self):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self._clip_h = 0  # 0 = full unclipped, 1 = fully retracted, >=2 = visible top pixels
+
+    def set_clip_height(self, h):
+        h = int(h)
+        if h != self._clip_h:
+            self._clip_h = h
+            self.queue_draw()
+
+    def do_draw(self, cr):
+        alloc = self.get_allocation()
+        if self._clip_h == 1:
+            return False
+        if 1 < self._clip_h < alloc.height:
+            cr.save()
+            cr.rectangle(0, 0, alloc.width, self._clip_h)
+            cr.clip()
+            cr.translate(0, self._clip_h - alloc.height)
+            for child in self.get_children():
+                self.propagate_draw(child, cr)
+            cr.restore()
+            return False
+        return Gtk.Box.do_draw(self, cr)
+
+
+class BaseGlassPopup(Gtk.Window):
+    """Frameless MUA Dash-Glass popup window with 60 FPS GPU-synchronized slide-down / slide-up animation."""
+
+    def __init__(self, chameleon, title, width=372, radius=12.0, type_hint=Gdk.WindowTypeHint.DIALOG):
         super().__init__(type=Gtk.WindowType.TOPLEVEL, title=title)
         self.chameleon = chameleon
         self._width = width
@@ -533,13 +674,21 @@ class BaseGlassPopup(Gtk.Window):
         self._last_shown_ts = 0.0
         self._last_hidden_ts = 0.0
         self._pinned = False
+        self._anim_id = 0
+        self._anim_mode = None  # "in" | "out" | None
+        self._anim_start = 0.0
+        self._anim_dur = 0.19
+        self._anim_from_h = 2
+        self._anim_to_h = 0
+        self._current_clip_h = 0
+        self._on_dismiss_done = None
 
         self.set_decorated(False)
         self.set_resizable(False)
         self.set_keep_above(True)
         self.set_skip_taskbar_hint(True)
         self.set_skip_pager_hint(True)
-        self.set_type_hint(Gdk.WindowTypeHint.DIALOG)
+        self.set_type_hint(type_hint)
         self.set_size_request(width, -1)
         self.get_style_context().add_class("mua-window")
         self.get_style_context().add_class("cc-popup")
@@ -550,24 +699,130 @@ class BaseGlassPopup(Gtk.Window):
             self.set_visual(visual)
         self.set_app_paintable(True)
 
-        self.connect("realize", lambda *_: _set_x11_mua_glass_property(self.get_window(), 1, radius=int(self._radius)))
+        self._slide_box = SlideBox()
+        Gtk.Window.add(self, self._slide_box)
+
+        self.connect("realize", self._on_realize)
         self.connect("draw", self._on_draw)
         self.connect("key-press-event", self._on_key)
         self.connect("focus-out-event", self._on_focus_out)
-        self.chameleon.connect("changed", lambda *_: self.queue_draw())
+        self.chameleon.connect("changed", self._on_chameleon_changed)
+        self._sync_contrast()
 
-    def dismiss(self):
-        if self.get_visible():
-            self._last_hidden_ts = time.monotonic()
-            self._pinned = False
+    def add(self, widget):
+        self._slide_box.pack_start(widget, True, True, 0)
+
+    def _on_realize(self, *_args):
+        win = self.get_window()
+        _set_x11_mua_glass_property(win, 1, radius=int(self._radius))
+        if self._current_clip_h > 0:
+            _set_x11_cardinal_property(win, "_UNITY_MUA_CLIP_H", self._current_clip_h)
+
+    def _sync_contrast(self):
+        sc = self.get_style_context()
+        if self.chameleon.is_light:
+            sc.add_class("mua-light")
+        else:
+            sc.remove_class("mua-light")
+
+    def _on_chameleon_changed(self, *_args):
+        self._sync_contrast()
+        self.queue_draw()
+
+    def _stop_anim(self):
+        if self._anim_id:
+            GLib.source_remove(self._anim_id)
+            self._anim_id = 0
+        self._anim_mode = None
+
+    def _apply_clip(self, h):
+        h = int(h)
+        self._current_clip_h = h
+        self._slide_box.set_clip_height(h)
+        win = self.get_window()
+        if win is not None:
+            _set_x11_cardinal_property(win, "_UNITY_MUA_CLIP_H", h)
+
+    def is_open_or_opening(self):
+        return self.get_visible() and self._anim_mode != "out"
+
+    def _tick_slide(self):
+        alloc_h = max(32, self.get_allocation().height)
+        elapsed = time.monotonic() - self._anim_start
+        t = min(1.0, max(0.0, elapsed / self._anim_dur))
+
+        if self._anim_mode == "in":
+            # Smooth cubic ease-out: glides cleanly downward from Top Panel
+            ease = 1.0 - (1.0 - t) ** 3
+            if t >= 1.0:
+                self._stop_anim()
+                self._apply_clip(0)
+                return False
+            cur_h = max(2, int(round(alloc_h * ease)))
+            self._apply_clip(cur_h)
+            return True
+
+        if self._anim_mode == "out":
+            # Smooth quadratic ease-in: glides cleanly upward into Top Panel
+            ease = (1.0 - t) ** 2
+            if t >= 1.0:
+                cb = self._on_dismiss_done
+                self._on_dismiss_done = None
+                self._stop_anim()
+                self._apply_clip(1)
+                self.hide()
+                self._apply_clip(0)
+                if cb:
+                    cb()
+                return False
+            start_h = self._anim_from_h if self._anim_from_h > 1 else alloc_h
+            cur_h = max(2, int(round(start_h * ease)))
+            self._apply_clip(cur_h)
+            return True
+
+        self._anim_id = 0
+        return False
+
+    def dismiss(self, immediate=False, on_done=None):
+        if not self.get_visible():
+            if on_done:
+                on_done()
+            return
+        if self._anim_mode == "out" and not immediate:
+            if on_done:
+                self._on_dismiss_done = on_done
+            return
+        self._last_hidden_ts = time.monotonic()
+        self._pinned = False
+        if immediate:
+            self._stop_anim()
+            self._apply_clip(1)
             self.hide()
+            self._apply_clip(0)
+            if on_done:
+                on_done()
+            return
+        alloc_h = max(32, self.get_allocation().height)
+        cur = self._current_clip_h if self._current_clip_h >= 2 else alloc_h
+        self._stop_anim()
+        self._anim_mode = "out"
+        self._anim_start = time.monotonic()
+        self._anim_dur = 0.155
+        self._anim_from_h = cur
+        self._on_dismiss_done = on_done
+        self._anim_id = GLib.timeout_add(16, self._tick_slide)
 
-    def recently_dismissed(self, window_sec=0.38):
+    def recently_dismissed(self, window_sec=0.45):
         return (time.monotonic() - self._last_hidden_ts) < window_sec
 
     def _on_draw(self, widget, cr):
         alloc = widget.get_allocation()
-        paint_mua_glass(cr, alloc.width, alloc.height, self.chameleon, radius=self._radius, draw_border=True)
+        if self._current_clip_h == 1:
+            cr.set_operator(cairo.OPERATOR_CLEAR)
+            cr.paint()
+            return False
+        paint_h = self._current_clip_h if (1 < self._current_clip_h < alloc.height) else alloc.height
+        paint_mua_glass(cr, alloc.width, paint_h, self.chameleon, radius=self._radius, draw_border=True)
         return False
 
     def _on_key(self, _w, ev):
@@ -579,13 +834,13 @@ class BaseGlassPopup(Gtk.Window):
     def _on_focus_out(self, _w, _ev):
         if self._pinned:
             return False
-        if time.monotonic() - self._last_shown_ts < 0.30:
+        if time.monotonic() - self._last_shown_ts < 0.32:
             return False
-        GLib.timeout_add(70, self._check_hide)
+        GLib.timeout_add(75, self._check_hide)
         return False
 
     def _check_hide(self):
-        if self.get_visible() and not self.is_active() and not self._pinned:
+        if self.is_open_or_opening() and not self.is_active() and not self._pinned:
             self.dismiss()
         return False
 
@@ -599,12 +854,19 @@ class BaseGlassPopup(Gtk.Window):
         y = geo.y + margin_top
         self.move(x, y)
 
-    def show_anchored(self):
+    def show_anchored(self, margin_right=10, margin_top=28, present=True):
+        self._stop_anim()
         self._last_shown_ts = time.monotonic()
+        self._apply_clip(1)
         self.show_all()
-        self.position_top_right()
-        GLib.idle_add(self.position_top_right)
-        self.present_with_time(Gdk.CURRENT_TIME)
+        self.position_top_right(margin_right=margin_right, margin_top=margin_top)
+        GLib.idle_add(lambda: (self.position_top_right(margin_right=margin_right, margin_top=margin_top), False)[1])
+        if present:
+            self.present_with_time(Gdk.CURRENT_TIME)
+        self._anim_mode = "in"
+        self._anim_start = time.monotonic()
+        self._anim_dur = 0.195
+        self._anim_id = GLib.timeout_add(16, self._tick_slide)
 
 
 class ControlCenterPopup(BaseGlassPopup):
@@ -665,7 +927,7 @@ class ControlCenterPopup(BaseGlassPopup):
         outer.pack_end(footer, False, False, 0)
 
     def _launch_and_hide(self, cmd):
-        self.hide()
+        self.dismiss(immediate=True)
         subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def _make_split_tile(self, icon_name, title, subtitle, on_toggle, on_expand):
@@ -977,7 +1239,7 @@ class ControlCenterPopup(BaseGlassPopup):
         return vb
 
     def _session_action(self, action):
-        self.hide()
+        self.dismiss(immediate=True)
         if action == "lock":
             subprocess.Popen(["loginctl", "lock-session"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         elif action == "suspend":
@@ -1628,6 +1890,175 @@ class NotificationCalendarPopup(BaseGlassPopup):
         self._rebuild_calendar()
 
 
+class NotificationToastPopup(BaseGlassPopup):
+    """Interactive GPU Chameleon Glass notification toast popup with direct × close/dismiss & action buttons."""
+
+    def __init__(self, shell, nid, app_name, app_icon, summary, body, actions, timeout_ms, sync_key=""):
+        super().__init__(
+            shell.chameleon,
+            title="Notification",
+            width=356,
+            radius=10.0,
+            type_hint=Gdk.WindowTypeHint.NOTIFICATION,
+        )
+        self.shell = shell
+        self.nid = nid
+        self.sync_key = sync_key
+        self._timeout_ms = timeout_ms
+        self._expire_id = 0
+        self._closed = False
+
+        self.set_accept_focus(False)
+        self.set_focus_on_map(False)
+
+        self.add_events(Gdk.EventMask.ENTER_NOTIFY_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK)
+        self.connect("enter-notify-event", self._on_hover_enter)
+        self.connect("leave-notify-event", self._on_hover_leave)
+
+        self._root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self._root.set_border_width(12)
+        self.add(self._root)
+
+        # Header: app icon + app name + explicit clickable × Close / Dismiss button
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self._icon_img = Gtk.Image()
+        self._icon_img.set_valign(Gtk.Align.START)
+        top.pack_start(self._icon_img, False, False, 0)
+
+        txt_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        hdr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self._app_lbl = Gtk.Label(xalign=0)
+        self._app_lbl.get_style_context().add_class("cc-dim")
+        self._app_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        hdr_row.pack_start(self._app_lbl, True, True, 0)
+
+        btn_close = Gtk.Button(label="×")
+        btn_close.get_style_context().add_class("cc-toast-close")
+        btn_close.set_tooltip_text("Dismiss notification")
+        btn_close.set_valign(Gtk.Align.START)
+        btn_close.connect("clicked", lambda *_: self.close_toast(reason=2))
+        hdr_row.pack_end(btn_close, False, False, 0)
+        txt_col.pack_start(hdr_row, False, False, 0)
+
+        self._sum_lbl = Gtk.Label(xalign=0)
+        self._sum_lbl.set_line_wrap(True)
+        self._sum_lbl.set_max_width_chars(34)
+        txt_col.pack_start(self._sum_lbl, False, False, 0)
+
+        self._body_lbl = Gtk.Label(xalign=0)
+        self._body_lbl.set_line_wrap(True)
+        self._body_lbl.set_max_width_chars(36)
+        self._body_lbl.get_style_context().add_class("cc-dim")
+        txt_col.pack_start(self._body_lbl, False, False, 0)
+
+        top.pack_start(txt_col, True, True, 0)
+        self._root.pack_start(top, False, False, 0)
+
+        self._actions_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self._actions_box.set_halign(Gtk.Align.END)
+        self._root.pack_start(self._actions_box, False, False, 0)
+
+        self.update_content(app_name, app_icon, summary, body, actions, timeout_ms)
+
+    def _on_focus_out(self, _w, _ev):
+        return False
+
+    def _set_icon(self, app_icon):
+        if app_icon and os.path.isfile(app_icon):
+            try:
+                pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(app_icon, 32, 32, True)
+                self._icon_img.set_from_pixbuf(pb)
+                return
+            except Exception:
+                pass
+        if app_icon and app_icon.startswith("file://"):
+            p = app_icon[7:]
+            if os.path.isfile(p):
+                try:
+                    pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(p, 32, 32, True)
+                    self._icon_img.set_from_pixbuf(pb)
+                    return
+                except Exception:
+                    pass
+        icon_name = app_icon if (app_icon and "/" not in app_icon) else "preferences-system-notifications-symbolic"
+        self._icon_img.set_from_icon_name(icon_name, Gtk.IconSize.DND)
+        self._icon_img.set_pixel_size(30)
+
+    def update_content(self, app_name, app_icon, summary, body, actions, timeout_ms):
+        self._set_icon(app_icon)
+        self._app_lbl.set_markup(f"<small><b>{GLib.markup_escape_text(app_name or 'System')}</b></small>")
+        if summary:
+            self._sum_lbl.set_markup(f"<b>{GLib.markup_escape_text(summary)}</b>")
+            self._sum_lbl.show()
+        else:
+            self._sum_lbl.hide()
+        clean_body = re.sub(r"<[^>]+>", "", body or "").strip()
+        if clean_body:
+            self._body_lbl.set_text(clean_body[:240] + ("…" if len(clean_body) > 240 else ""))
+            self._body_lbl.show()
+        else:
+            self._body_lbl.hide()
+
+        for c in self._actions_box.get_children():
+            self._actions_box.remove(c)
+        has_acts = False
+        if actions and len(actions) >= 2:
+            for i in range(0, len(actions) - 1, 2):
+                akey, albl = str(actions[i]), str(actions[i + 1]).strip()
+                if not albl:
+                    continue
+                b = Gtk.Button(label=albl)
+                b.get_style_context().add_class("cc-toast-action")
+                b.connect("clicked", lambda _w, k=akey: self._invoke_action(k))
+                self._actions_box.pack_start(b, False, False, 0)
+                has_acts = True
+        if has_acts:
+            self._actions_box.show_all()
+        else:
+            self._actions_box.hide()
+
+        self._timeout_ms = timeout_ms
+        self._arm_timer(timeout_ms)
+
+    def _arm_timer(self, ms):
+        if self._expire_id:
+            GLib.source_remove(self._expire_id)
+            self._expire_id = 0
+        if ms == 0:
+            return
+        dur = 5000 if ms < 0 else max(2200, min(15000, int(ms)))
+        self._expire_id = GLib.timeout_add(dur, self._on_expire)
+
+    def _on_hover_enter(self, _w, _ev):
+        if self._expire_id:
+            GLib.source_remove(self._expire_id)
+            self._expire_id = 0
+        return False
+
+    def _on_hover_leave(self, _w, _ev):
+        if not self._closed and self._timeout_ms != 0:
+            self._arm_timer(2600)
+        return False
+
+    def _on_expire(self):
+        self._expire_id = 0
+        self.close_toast(reason=1)
+        return False
+
+    def _invoke_action(self, key):
+        self.shell.emit_action_invoked(self.nid, key)
+        self.close_toast(reason=2)
+
+    def close_toast(self, reason=2):
+        if self._closed:
+            return
+        self._closed = True
+        if self._expire_id:
+            GLib.source_remove(self._expire_id)
+            self._expire_id = 0
+        self.dismiss(on_done=lambda: self.shell._finalize_toast(self, reason))
+
+
 class UnityPanelShell:
     def __init__(self):
         install_mua_css()
@@ -1640,9 +2071,11 @@ class UnityPanelShell:
         self.chameleon = ChameleonEngine()
         self.dnd = os.path.isfile(DND_FILE)
         self.notifications = []
+        self._active_toasts = []
         self._next_nid = 1
         self._unread = 0
         self._bus = None
+        self._notif_bus = None
         self._refresh_inflight = False
         self._last_pill_key = None
         self.cached_state = {
@@ -1657,9 +2090,10 @@ class UnityPanelShell:
 
         self.cc_popup = ControlCenterPopup(self)
         self.notif_popup = NotificationCalendarPopup(self)
+        self.chameleon.connect("changed", lambda *_: self.refresh_async())
 
         self._setup_dbus()
-        self._start_notification_monitor()
+        self._setup_notification_daemon()
         self.refresh_async(force_emit=True)
         # Lightweight 15s background sync (pure D-Bus + /sys, 0 idle subprocesses when unchanged)
         GLib.timeout_add_seconds(15, self._periodic_refresh)
@@ -1703,11 +2137,11 @@ class UnityPanelShell:
         invocation.return_value(None)
 
     def toggle_control_center(self):
-        if self.notif_popup.get_visible():
+        if self.notif_popup.is_open_or_opening():
             self.notif_popup.dismiss()
-        if self.cc_popup.get_visible():
+        if self.cc_popup.is_open_or_opening():
             self.cc_popup.dismiss()
-        elif self.cc_popup.recently_dismissed(0.38):
+        elif self.cc_popup.recently_dismissed(0.45):
             # Panel click just triggered focus-out dismiss — keep closed cleanly!
             return False
         else:
@@ -1716,11 +2150,11 @@ class UnityPanelShell:
         return False
 
     def toggle_notification_center(self):
-        if self.cc_popup.get_visible():
+        if self.cc_popup.is_open_or_opening():
             self.cc_popup.dismiss()
-        if self.notif_popup.get_visible():
+        if self.notif_popup.is_open_or_opening():
             self.notif_popup.dismiss()
-        elif self.notif_popup.recently_dismissed(0.38):
+        elif self.notif_popup.recently_dismissed(0.45):
             return False
         else:
             self._unread = 0
@@ -1749,65 +2183,190 @@ class UnityPanelShell:
     def clear_notifications(self):
         self.notifications.clear()
         self._unread = 0
+        for toast in list(self._active_toasts):
+            toast.close_toast(reason=2)
         self.refresh_panel_state()
 
     def dismiss_notification(self, nid):
         self.notifications = [n for n in self.notifications if n["id"] != nid]
         self._unread = min(self._unread, len(self.notifications))
+        for toast in list(self._active_toasts):
+            if toast.nid == nid:
+                toast.close_toast(reason=2)
         self.refresh_panel_state()
 
-    def _add_notification(self, app, summary, body):
-        if not summary and not body:
-            return False
-        self.notifications.insert(0, {
-            "id": self._next_nid,
-            "app": app or "System",
-            "summary": summary,
-            "body": body,
-            "ts": time.time(),
-        })
-        self._next_nid += 1
-        self.notifications = self.notifications[:25]
-        if not self.notif_popup.get_visible():
-            self._unread += 1
+    def _setup_notification_daemon(self):
+        """Own org.freedesktop.Notifications to show interactive dismissable Chameleon toasts."""
+        node_info = Gio.DBusNodeInfo.new_for_xml(NOTIF_INTROSPECTION_XML)
+
+        def on_acquired(conn, _name):
+            self._notif_bus = conn
+            conn.register_object(
+                NOTIF_OBJ_PATH,
+                node_info.interfaces[0],
+                self._on_notif_dbus_call,
+                None,
+                None,
+            )
+
+        Gio.bus_own_name(
+            Gio.BusType.SESSION,
+            NOTIF_BUS_NAME,
+            Gio.BusNameOwnerFlags.REPLACE | Gio.BusNameOwnerFlags.ALLOW_REPLACEMENT,
+            on_acquired,
+            None,
+            None,
+        )
+
+    def _on_notif_dbus_call(self, _conn, _sender, _path, _iface, method, params, invocation):
+        if method == "GetCapabilities":
+            caps = [
+                "actions",
+                "body",
+                "body-markup",
+                "icon-static",
+                "persistence",
+                "x-canonical-private-synchronous",
+            ]
+            invocation.return_value(GLib.Variant("(as)", (caps,)))
+        elif method == "GetServerInformation":
+            invocation.return_value(GLib.Variant("(ssss)", ("Unity 7.8 Notification Shell", "Unity 7.8", "7.8.1", "1.2")))
+        elif method == "CloseNotification":
+            nid = int(params.unpack()[0])
+            GLib.idle_add(self._close_toast_by_id, nid, 3)
+            invocation.return_value(None)
+        elif method == "Notify":
+            app_name, replaces_id, app_icon, summary, body, actions, hints, expire_timeout = params.unpack()
+            replaces_id = int(replaces_id)
+            if replaces_id > 0:
+                nid = replaces_id
+            else:
+                nid = self._next_nid
+                self._next_nid += 1
+            hints_dict = dict(hints) if isinstance(hints, dict) else {}
+            GLib.idle_add(
+                self._handle_notify,
+                nid,
+                str(app_name or "System"),
+                replaces_id,
+                str(app_icon or ""),
+                str(summary or ""),
+                str(body or ""),
+                list(actions or []),
+                hints_dict,
+                int(expire_timeout),
+            )
+            invocation.return_value(GLib.Variant("(u)", (nid,)))
         else:
-            self.notif_popup.refresh_ui()
-        self.refresh_panel_state()
-        return False
+            invocation.return_value(None)
 
-    def _start_notification_monitor(self):
-        """Passively monitors org.freedesktop.Notifications.Notify calls on session D-Bus."""
-        def worker():
+    def emit_action_invoked(self, nid, action_key):
+        if self._notif_bus is not None:
             try:
-                proc = subprocess.Popen(
-                    [
-                        "dbus-monitor", "--session",
-                        "type='method_call',interface='org.freedesktop.Notifications',member='Notify'",
-                    ],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                    bufsize=1,
+                self._notif_bus.emit_signal(
+                    None,
+                    NOTIF_OBJ_PATH,
+                    NOTIF_IFACE_NAME,
+                    "ActionInvoked",
+                    GLib.Variant("(us)", (int(nid), str(action_key))),
                 )
             except Exception:
-                return
-            collecting = False
-            strings = []
-            for raw in proc.stdout:
-                line = raw.strip()
-                if line.startswith("method call") and "member=Notify" in line:
-                    if collecting and len(strings) >= 4:
-                        GLib.idle_add(self._add_notification, strings[0], strings[2], strings[3])
-                    collecting = True
-                    strings = []
-                elif collecting and line.startswith('string "'):
-                    val = line[8:-1] if line.endswith('"') else line[8:]
-                    strings.append(val)
-                    if len(strings) == 4:
-                        GLib.idle_add(self._add_notification, strings[0], strings[2], strings[3])
-                        collecting = False
+                pass
 
-        threading.Thread(target=worker, daemon=True).start()
+    def _emit_notif_closed(self, nid, reason):
+        if self._notif_bus is not None:
+            try:
+                self._notif_bus.emit_signal(
+                    None,
+                    NOTIF_OBJ_PATH,
+                    NOTIF_IFACE_NAME,
+                    "NotificationClosed",
+                    GLib.Variant("(uu)", (int(nid), int(reason))),
+                )
+            except Exception:
+                pass
+
+    def _close_toast_by_id(self, nid, reason=3):
+        for t in list(self._active_toasts):
+            if t.nid == nid:
+                t.close_toast(reason=reason)
+        return False
+
+    def _restack_toasts(self):
+        y = 32
+        for t in self._active_toasts:
+            if not t.get_visible():
+                continue
+            t.position_top_right(margin_right=12, margin_top=y)
+            alloc_h = max(76, t.get_allocation().height)
+            y += alloc_h + 8
+        return False
+
+    def _finalize_toast(self, toast, reason):
+        if toast in self._active_toasts:
+            self._active_toasts.remove(toast)
+        try:
+            toast.destroy()
+        except Exception:
+            pass
+        self._emit_notif_closed(toast.nid, reason)
+        self._restack_toasts()
+
+    def _handle_notify(self, nid, app_name, replaces_id, app_icon, summary, body, actions, hints, expire_timeout):
+        if not summary and not body:
+            return False
+
+        sync_key = str(hints.get("x-canonical-private-synchronous") or "")
+        is_transient = bool(hints.get("transient", False)) or bool(sync_key)
+        urgency = int(hints.get("urgency", 1)) if str(hints.get("urgency", "1")).isdigit() else 1
+        img_hint = str(hints.get("image-path") or hints.get("image_path") or "")
+        eff_icon = img_hint or app_icon
+
+        if not is_transient:
+            # Replace existing history entry if replaces_id matches, otherwise prepend
+            self.notifications = [n for n in self.notifications if n["id"] != nid]
+            self.notifications.insert(0, {
+                "id": nid,
+                "app": app_name or "System",
+                "summary": summary,
+                "body": body,
+                "ts": time.time(),
+            })
+            self.notifications = self.notifications[:25]
+            if not self.notif_popup.is_open_or_opening():
+                self._unread += 1
+            else:
+                self.notif_popup.refresh_ui()
+            self.refresh_panel_state()
+
+        # Respect Do Not Disturb (still logs to Notification Center above; suppresses non-critical popups)
+        if self.dnd and urgency < 2 and not sync_key:
+            return False
+
+        # Update existing toast in-place when replaces_id or synchronous OSD key matches
+        for t in self._active_toasts:
+            if (replaces_id > 0 and t.nid == nid) or (sync_key and t.sync_key == sync_key):
+                t.nid = nid
+                t.update_content(app_name, eff_icon, summary, body, actions, expire_timeout)
+                GLib.idle_add(self._restack_toasts)
+                return False
+
+        # Keep at most 4 stacked toasts on screen
+        while len(self._active_toasts) >= 4:
+            oldest = self._active_toasts[0]
+            oldest.close_toast(reason=1)
+
+        toast = NotificationToastPopup(
+            self, nid, app_name, eff_icon, summary, body, actions, expire_timeout, sync_key=sync_key
+        )
+        self._active_toasts.append(toast)
+        y = 32
+        for prev in self._active_toasts[:-1]:
+            if prev.get_visible():
+                y += max(76, prev.get_allocation().height) + 8
+        toast.show_anchored(margin_right=12, margin_top=y, present=False)
+        GLib.timeout_add(40, self._restack_toasts)
+        return False
 
     def _periodic_refresh(self):
         self.refresh_async()
@@ -1839,11 +2398,12 @@ class UnityPanelShell:
                 vol, muted = snap["volume"]
                 has_bat, bat_pct, bat_st = snap["battery"]
                 vol_bucket = 0 if (muted or vol == 0) else (1 if vol < 45 else 2)
-                pill_key = (net_kind, vol_bucket, muted, has_bat, bat_pct, bat_st, self._unread > 0, self.dnd)
+                dark_fg = self.chameleon.is_light_panel
+                pill_key = (net_kind, vol_bucket, muted, has_bat, bat_pct, bat_st, self._unread > 0, self.dnd, dark_fg)
                 changed = force_emit or (pill_key != self._last_pill_key)
                 if changed:
-                    cc_svg = _write_cc_pill_svg(net_kind, vol, muted, has_bat, bat_pct, bat_st)
-                    notif_svg = _write_notif_dot_svg(self._unread, self.dnd)
+                    cc_svg = _write_cc_pill_svg(net_kind, vol, muted, has_bat, bat_pct, bat_st, dark_fg=dark_fg)
+                    notif_svg = _write_notif_dot_svg(self._unread, self.dnd, dark_fg=dark_fg)
                     clock_str = datetime.datetime.now().strftime("%b %-d  %-I:%M %p")
                 else:
                     cc_svg = notif_svg = clock_str = ""

@@ -127,9 +127,11 @@ private:
   bool overlay_showing_;
   bool disabled_;
   bool focused_;
+  bool light_bg_;
   int padding_;
 
   EMConverter::Ptr cv_;
+  sigc::connection avg_color_conn_;
 };
 
 }

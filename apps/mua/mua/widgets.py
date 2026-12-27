@@ -56,17 +56,15 @@ def _load_icon_widget(icon_spec, size=32):
     return img
 
 
-def _set_x11_cardinal_property(gdk_window, prop_name, value):
-    """Sets a 32-bit XA_CARDINAL X11 property on a top-level GdkWindow."""
-    if gdk_window is None or GdkX11 is None:
-        return False
-    try:
-        xid = int(gdk_window.get_xid())
-    except Exception:
-        return False
-    if xid <= 0:
-        return False
+_X11_LIB = None
+_X11_DPY = None
+_X11_ATOMS = {}
 
+
+def _get_x11_handle():
+    global _X11_LIB, _X11_DPY
+    if _X11_DPY:
+        return _X11_LIB, _X11_DPY
     try:
         x11 = ctypes.CDLL("libX11.so.6")
         x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
@@ -85,17 +83,39 @@ def _set_x11_cardinal_property(gdk_window, prop_name, value):
         ]
         x11.XChangeProperty.restype = ctypes.c_int
         x11.XFlush.argtypes = [ctypes.c_void_p]
-        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
-
         dpy = x11.XOpenDisplay(None)
         if dpy:
-            atom = x11.XInternAtom(dpy, prop_name.encode("ascii"), 0)
+            _X11_LIB = x11
+            _X11_DPY = dpy
+            return x11, dpy
+    except Exception:
+        pass
+    return None, None
+
+
+def _set_x11_cardinal_property(gdk_window, prop_name, value):
+    """Sets a 32-bit XA_CARDINAL X11 property on a top-level GdkWindow (cached Display* for 60 FPS animations)."""
+    if gdk_window is None or GdkX11 is None:
+        return False
+    try:
+        xid = int(gdk_window.get_xid())
+    except Exception:
+        return False
+    if xid <= 0:
+        return False
+
+    try:
+        x11, dpy = _get_x11_handle()
+        if x11 and dpy:
+            atom = _X11_ATOMS.get(prop_name)
+            if not atom:
+                atom = x11.XInternAtom(dpy, prop_name.encode("ascii"), 0)
+                _X11_ATOMS[prop_name] = atom
             xa_cardinal = 6
             prop_mode_replace = 0
             data = ctypes.c_ulong(int(value))
             x11.XChangeProperty(dpy, xid, atom, xa_cardinal, 32, prop_mode_replace, ctypes.byref(data), 1)
             x11.XFlush(dpy)
-            x11.XCloseDisplay(dpy)
             return True
     except Exception:
         pass
@@ -251,7 +271,8 @@ class MuaWindow(Gtk.ApplicationWindow):
         self.connect("draw", self._on_draw)
         self.connect("window-state-event", self._on_window_state)
         self.connect("key-press-event", self._on_key_press)
-        self.chameleon.connect("changed", lambda *_: self.queue_draw())
+        self.chameleon.connect("changed", self._on_chameleon_changed)
+        self._sync_contrast_class()
 
         self._overlay = Gtk.Overlay()
         self.add(self._overlay)
@@ -322,6 +343,17 @@ class MuaWindow(Gtk.ApplicationWindow):
 
     def _on_realize(self, _widget):
         _set_x11_mua_glass_property(self.get_window(), 1, radius=self._radius)
+
+    def _sync_contrast_class(self):
+        sc = self.get_style_context()
+        if self.chameleon.is_light:
+            sc.add_class("mua-light")
+        else:
+            sc.remove_class("mua-light")
+
+    def _on_chameleon_changed(self, *_args):
+        self._sync_contrast_class()
+        self.queue_draw()
 
     def _on_window_state(self, _widget, event):
         is_max = bool(event.new_window_state & (Gdk.WindowState.MAXIMIZED | Gdk.WindowState.FULLSCREEN))

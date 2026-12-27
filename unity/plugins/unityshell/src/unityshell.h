@@ -368,9 +368,10 @@ private:
   Atom dash_pip_atom_ = None;
   Atom mua_glass_atom_ = None;
   Atom mua_radius_atom_ = None;
+  Atom mua_clip_h_atom_ = None;
   std::unordered_set<Window> dash_pip_xids_;
   std::unordered_set<UnityWindow*> mua_glass_windows_;
-  void paintMuaBackdropBlur(UnityWindow* uw, CompRect const& target_rect, CompRegion const& region, float opacity, float radius, bool top_only_corners = false);
+  void paintMuaBackdropBlur(UnityWindow* uw, CompRect const& target_rect, CompRegion const& region, float opacity, float radius, bool top_only_corners = false, int clip_h = 0);
 
   /* keyboard-nav mode */
   CompWindow* newFocusedWindow;
@@ -573,6 +574,7 @@ private:
   bool is_nux_window_;
   bool is_mua_glass_;
   int mua_corner_radius_;
+  int mua_clip_h_;
   GLuint mua_blur_tex_;
   int mua_blur_w_;
   int mua_blur_h_;

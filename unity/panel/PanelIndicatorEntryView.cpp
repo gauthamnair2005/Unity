@@ -23,6 +23,11 @@
 #include <UnityCore/ConnectionManager.h>
 #include <UnityCore/GLibWrapper.h>
 
+#include <cstdio>
+#include <cstring>
+#include <gdk/gdkx.h>
+#include <X11/Xatom.h>
+#include <X11/Xlib.h>
 #include <gdk-pixbuf/gdk-pixbuf.h>
 #include <gtk/gtk.h>
 
@@ -44,6 +49,57 @@ namespace
 DECLARE_LOGGER(logger, "unity.panel.indicator.entry");
 const int DEFAULT_SPACING = 3;
 const std::string IMAGE_MISSING = "image-missing";
+
+bool IsLightPanelSurface()
+{
+  nux::Color const& avg = WindowManager::Default().average_color();
+  double avg_lum = 0.2126 * avg.red + 0.7152 * avg.green + 0.0722 * avg.blue;
+  if (avg_lum > 0.50)
+    return true;
+
+  GdkDisplay* gdpy = gdk_display_get_default();
+  if (!gdpy || !GDK_IS_X11_DISPLAY(gdpy))
+    return false;
+  Display* dpy = gdk_x11_display_get_xdisplay(gdpy);
+  if (!dpy)
+    return false;
+  static Atom rep_atom = None;
+  if (rep_atom == None)
+    rep_atom = XInternAtom(dpy, "_GNOME_BACKGROUND_REPRESENTATIVE_COLORS", False);
+  Atom actual_type = None;
+  int actual_format = 0;
+  unsigned long nitems = 0, bytes_after = 0;
+  unsigned char* prop = nullptr;
+  bool light = false;
+  if (XGetWindowProperty(dpy, DefaultRootWindow(dpy), rep_atom, 0, 64, False,
+                         AnyPropertyType, &actual_type, &actual_format,
+                         &nitems, &bytes_after, &prop) == Success && prop)
+  {
+    const char* s = reinterpret_cast<const char*>(prop);
+    int r = 0, g = 0, b = 0;
+    if (const char* p = std::strstr(s, "rgb("))
+    {
+      if (std::sscanf(p, "rgb(%d,%d,%d)", &r, &g, &b) == 3 ||
+          std::sscanf(p, "rgb( %d , %d , %d )", &r, &g, &b) == 3)
+      {
+        double rr = std::max(0, std::min(255, r)) / 255.0;
+        double rg = std::max(0, std::min(255, g)) / 255.0;
+        double rb = std::max(0, std::min(255, b)) / 255.0;
+        auto ov = [](double base, double blend) {
+          return (base < 0.5) ? (2.0 * base * blend) : (1.0 - 2.0 * (1.0 - base) * (1.0 - blend));
+        };
+        double er = ov(rr, avg.red) * 0.90;
+        double eg = ov(rg, avg.green) * 0.90;
+        double eb = ov(rb, avg.blue) * 0.90;
+        double eff_lum = 0.2126 * er + 0.7152 * eg + 0.0722 * eb;
+        if (eff_lum > 0.54)
+          light = true;
+      }
+    }
+    XFree(prop);
+  }
+  return light;
+}
 }
 
 using namespace indicator;
@@ -60,12 +116,22 @@ PanelIndicatorEntryView::PanelIndicatorEntryView(Entry::Ptr const& proxy, int pa
   , overlay_showing_(false)
   , disabled_(false)
   , focused_(true)
+  , light_bg_(IsLightPanelSurface())
   , padding_(padding < 0 ? 0 : padding)
   , cv_(unity::Settings::Instance().em(monitor_))
 {
   proxy_->active_changed.connect(sigc::mem_fun(this, &PanelIndicatorEntryView::OnActiveChanged));
   proxy_->show_now_changed.connect(sigc::mem_fun(&show_now_changed, &sigc::signal<void, bool>::emit));
   proxy_->updated.connect(sigc::mem_fun(this, &PanelIndicatorEntryView::Refresh));
+
+  avg_color_conn_ = WindowManager::Default().average_color.changed.connect([this](nux::Color const&) {
+    bool now_light = IsLightPanelSurface();
+    if (now_light != light_bg_)
+    {
+      light_bg_ = now_light;
+      Refresh();
+    }
+  });
 
   InputArea::mouse_down.connect(sigc::mem_fun(this, &PanelIndicatorEntryView::OnMouseDown));
   InputArea::mouse_up.connect(sigc::mem_fun(this, &PanelIndicatorEntryView::OnMouseUp));
@@ -317,7 +383,9 @@ void PanelIndicatorEntryView::DrawEntryContent(cairo_t *cr, unsigned int width, 
   gtk_style_context_add_class(style_context, GTK_STYLE_CLASS_MENUBAR);
   gtk_style_context_add_class(style_context, GTK_STYLE_CLASS_MENUITEM);
 
-  auto draw_glass_pill = [&](double r, double g, double b, double fill_a, double border_a) {
+  bool light_bg = (!overlay_showing_ && g_getenv("UNITY_AMBIANCE_PANEL") == nullptr && light_bg_);
+
+  auto draw_glass_pill = [&](double r, double g, double b, double fill_a, double br, double bg_c, double bb, double border_a) {
     double px = 1.5, py = 2.0, pw = width - 3.0, ph = height - 4.0, rad = 4.0;
     if (pw <= 4.0 || ph <= 4.0) return;
     cairo_save(cr);
@@ -330,7 +398,7 @@ void PanelIndicatorEntryView::DrawEntryContent(cairo_t *cr, unsigned int width, 
     cairo_set_source_rgba(cr, r, g, b, fill_a);
     cairo_fill_preserve(cr);
     cairo_set_line_width(cr, 1.0);
-    cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, border_a);
+    cairo_set_source_rgba(cr, br, bg_c, bb, border_a);
     cairo_stroke(cr);
     cairo_restore(cr);
   };
@@ -339,7 +407,7 @@ void PanelIndicatorEntryView::DrawEntryContent(cairo_t *cr, unsigned int width, 
   {
     if (g_getenv("UNITY_AMBIANCE_PANEL") == nullptr)
     {
-      draw_glass_pill(0.867, 0.282, 0.078, 0.52, 0.42);
+      draw_glass_pill(0.867, 0.282, 0.078, 0.56, 1.0, 1.0, 1.0, 0.42);
     }
     else
     {
@@ -350,7 +418,10 @@ void PanelIndicatorEntryView::DrawEntryContent(cairo_t *cr, unsigned int width, 
   }
   else if (hovered_ && IsSensitive() && !IsDisabled())
   {
-    draw_glass_pill(1.0, 1.0, 1.0, 0.16, 0.28);
+    if (light_bg)
+      draw_glass_pill(0.0, 0.0, 0.0, 0.13, 0.0, 0.0, 0.0, 0.24);
+    else
+      draw_glass_pill(1.0, 1.0, 1.0, 0.16, 1.0, 1.0, 1.0, 0.28);
   }
 
   if (!IsFocused())
@@ -390,6 +461,19 @@ void PanelIndicatorEntryView::DrawEntryContent(cairo_t *cr, unsigned int width, 
     }
     else
     {
+      if (g_getenv("UNITY_AMBIANCE_PANEL") == nullptr && !IsActive())
+      {
+        // Subtle 1px contrast drop-shadow under panel icons for universal visibility
+        cairo_push_group(cr);
+        gdk_cairo_set_source_pixbuf(cr, pixbuf, x, y + 1);
+        cairo_paint_with_alpha(cr, (IsIconSensitive() && IsFocused()) ? 1.0 : 0.5);
+        std::shared_ptr<cairo_pattern_t> shadow_pat(cairo_pop_group(cr), cairo_pattern_destroy);
+        if (light_bg)
+          cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.55);
+        else
+          cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.50);
+        cairo_mask(cr, shadow_pat.get());
+      }
       cairo_push_group(cr);
       gtk_render_icon(style_context, cr, pixbuf, x, y);
       cairo_pop_group_to_source(cr);
@@ -414,17 +498,41 @@ void PanelIndicatorEntryView::DrawEntryContent(cairo_t *cr, unsigned int width, 
     if ((overlay_showing_ || g_getenv("UNITY_AMBIANCE_PANEL") == nullptr) && !IsActive())
     {
       cairo_save(cr);
-      cairo_move_to(cr, x, y + 1);
-      cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.45);
-      pango_cairo_show_layout(cr, layout);
-      cairo_move_to(cr, x, y);
-      cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, IsFocused() ? 0.96 : 0.65);
-      pango_cairo_show_layout(cr, layout);
+      if (light_bg)
+      {
+        cairo_move_to(cr, x, y + 1);
+        cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.78);
+        pango_cairo_show_layout(cr, layout);
+        cairo_move_to(cr, x + 1, y + 1);
+        cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.36);
+        pango_cairo_show_layout(cr, layout);
+        cairo_move_to(cr, x, y);
+        cairo_set_source_rgba(cr, 0.08, 0.08, 0.08, IsFocused() ? 0.96 : 0.64);
+        pango_cairo_show_layout(cr, layout);
+      }
+      else
+      {
+        cairo_move_to(cr, x, y + 1);
+        cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.85);
+        pango_cairo_show_layout(cr, layout);
+        cairo_move_to(cr, x + 1, y + 1);
+        cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.42);
+        pango_cairo_show_layout(cr, layout);
+        cairo_move_to(cr, x - 1, y + 1);
+        cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.30);
+        pango_cairo_show_layout(cr, layout);
+        cairo_move_to(cr, x, y);
+        cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, IsFocused() ? 0.98 : 0.68);
+        pango_cairo_show_layout(cr, layout);
+      }
       cairo_restore(cr);
     }
     else if (g_getenv("UNITY_AMBIANCE_PANEL") == nullptr)
     {
       cairo_save(cr);
+      cairo_move_to(cr, x, y + 1);
+      cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.55);
+      pango_cairo_show_layout(cr, layout);
       cairo_move_to(cr, x, y);
       cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 1.0);
       pango_cairo_show_layout(cr, layout);

@@ -168,6 +168,40 @@ dialog.mua-dialog {
 window.mua-window label,
 dialog.mua-dialog label {
     color: #FFFFFF;
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85), 0 0 5px rgba(0, 0, 0, 0.42);
+}
+
+window.mua-window button,
+dialog.mua-dialog button {
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.78);
+}
+
+/* Adaptive Light-Surface Contrast (auto-toggled when Chameleon luminance > 0.50) */
+window.mua-window.mua-light,
+window.mua-window.mua-light label,
+dialog.mua-dialog.mua-light,
+dialog.mua-dialog.mua-light label {
+    color: #141414;
+    text-shadow: 0 1px 2px rgba(255, 255, 255, 0.85);
+}
+window.mua-window.mua-light .mua-dim,
+window.mua-window.mua-light .mua-subtitle {
+    color: rgba(20, 20, 20, 0.72);
+    text-shadow: 0 1px 2px rgba(255, 255, 255, 0.70);
+}
+window.mua-window.mua-light button,
+window.mua-window.mua-light button label {
+    color: #141414;
+    text-shadow: 0 1px 2px rgba(255, 255, 255, 0.80);
+}
+window.mua-window.mua-light button.mua-btn-accent,
+window.mua-window.mua-light button.mua-btn-accent label {
+    color: #FFFFFF;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.65);
+}
+window.mua-window.mua-light .mua-card {
+    background-color: rgba(0, 0, 0, 0.06);
+    border-color: rgba(0, 0, 0, 0.16);
 }
 
 .mua-subtitle,

@@ -8,6 +8,7 @@ After=unity-78-shell.service unity-78-panel-service.service
 Environment=PATH=/opt/unity-7.8/bin:/usr/local/bin:/usr/bin:/bin:/snap/bin
 Environment=LD_LIBRARY_PATH=/opt/unity-7.8/lib
 Environment=XDG_DATA_DIRS=/opt/unity-7.8/share:/usr/share/ubuntu:/usr/local/share:/usr/share:/var/lib/snapd/desktop:/var/lib/flatpak/exports/share
+ExecStartPre=-/usr/bin/pkill -x notify-osd
 ExecStart=/usr/bin/python3 /opt/unity-7.8/libexec/unity-78-panel-shell
 Restart=always
 RestartSec=1
