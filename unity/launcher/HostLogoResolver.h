@@ -218,6 +218,25 @@ inline std::string ResolveHostOsLogo(const std::string& pkgdatadir)
   //    over base Ubuntu's generic logo.
   if (id == "ubuntu" || id_like.find("ubuntu") != std::string::npos)
   {
+    // Optional Ubuntu-only tweak: Classic Canonical Unity Ubuntu BFB logo
+    if (const char* cfg_dir = g_get_user_config_dir())
+    {
+      std::string flag = std::string(cfg_dir) + "/unity-7.8/classic-ubuntu-bfb";
+      if (g_file_test(flag.c_str(), G_FILE_TEST_EXISTS))
+      {
+        const std::vector<std::string> classic_paths = {
+          pkgdatadir + "/launcher_bfb.png",
+          "/opt/unity-7.8/share/unity/icons/launcher_bfb.png",
+          "/usr/share/unity/icons/launcher_bfb.png",
+        };
+        for (const auto& cp : classic_paths)
+        {
+          if (g_file_test(cp.c_str(), G_FILE_TEST_IS_REGULAR))
+            return cp;
+        }
+      }
+    }
+
     std::string flavor_logo = ResolveUbuntuFlavorLogo();
     if (!flavor_logo.empty())
       return flavor_logo;

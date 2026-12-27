@@ -1411,6 +1411,50 @@ class SettingsWindow(MuaWindow):
             self.show_toast(f"Launcher position: {pos}")
 
         c1.pack_start(MuaComboRow("Launcher Position", [("Left", "Left"), ("Bottom", "Bottom")], str(self.tweak.get("launcher_position", "Left")), "Dock edge on screen", set_pos), False, False, 0)
+
+        # Ubuntu-only tweak: unlock Canonical's classic Unity Ubuntu BFB logo
+        is_ubuntu = False
+        try:
+            with open("/etc/os-release", "r", encoding="utf-8") as _osr:
+                _os_kv = {}
+                for _ln in _osr:
+                    if "=" in _ln:
+                        _k, _v = _ln.strip().split("=", 1)
+                        _os_kv[_k.strip()] = _v.strip().strip('"').lower()
+                is_ubuntu = (_os_kv.get("ID") == "ubuntu") or ("ubuntu" in _os_kv.get("ID_LIKE", ""))
+        except Exception:
+            pass
+
+        if is_ubuntu:
+            bfb_flag = os.path.expanduser("~/.config/unity-7.8/classic-ubuntu-bfb")
+            cur_classic_bfb = os.path.exists(bfb_flag)
+
+            def set_classic_bfb(val):
+                try:
+                    os.makedirs(os.path.dirname(bfb_flag), exist_ok=True)
+                    if val:
+                        with open(bfb_flag, "w", encoding="utf-8") as _f:
+                            _f.write("1\n")
+                        self.show_toast("Classic Canonical Unity Ubuntu BFB logo enabled — log out & back in to apply")
+                    else:
+                        if os.path.exists(bfb_flag):
+                            os.unlink(bfb_flag)
+                        self.show_toast("Default host OS BFB logo restored — log out & back in to apply")
+                except Exception as _e:
+                    self.show_toast(f"Could not update BFB logo setting: {_e}")
+
+            c1.pack_start(
+                MuaSwitchRow(
+                    "Classic Canonical Unity Ubuntu Logo (BFB)",
+                    "Use Canonical's original Unity Ubuntu Circle of Friends logo on the Dash button",
+                    cur_classic_bfb,
+                    set_classic_bfb,
+                ),
+                False,
+                False,
+                0,
+            )
+
         vb.pack_start(c1, False, False, 0)
 
         c2 = MuaGlassCard(spacing=10)

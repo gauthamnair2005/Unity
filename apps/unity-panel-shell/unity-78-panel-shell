@@ -38,7 +38,7 @@ gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
 
 from mua.chameleon import ChameleonEngine
-from mua.theme import install_mua_css, paint_mua_glass
+from mua.theme import install_mua_css, paint_mua_glass, update_mua_accent_css
 from mua.widgets import MuaActionCircle, _set_x11_cardinal_property, _set_x11_mua_glass_property
 
 BUS_NAME = "org.unity78.PanelShell"
@@ -172,8 +172,8 @@ window.cc-popup.mua-light .cc-footer {
     box-shadow: none;
 }
 .cc-toast-close:hover {
-    background-color: rgba(221, 72, 20, 0.88);
-    border-color: rgba(255, 195, 165, 0.70);
+    background-color: alpha(@mua_accent, 0.88);
+    border-color: alpha(@mua_accent, 0.72);
     color: #FFFFFF;
 }
 .cc-toast-action {
@@ -187,8 +187,8 @@ window.cc-popup.mua-light .cc-footer {
     box-shadow: none;
 }
 .cc-toast-action:hover {
-    background-color: rgba(221, 72, 20, 0.82);
-    border-color: rgba(255, 195, 165, 0.65);
+    background-color: alpha(@mua_accent, 0.82);
+    border-color: alpha(@mua_accent, 0.68);
 }
 .cc-tile {
     background-image: none;
@@ -205,12 +205,12 @@ window.cc-popup.mua-light .cc-footer {
     border-color: rgba(255, 255, 255, 0.30);
 }
 .cc-tile.cc-active {
-    background-color: rgba(221, 72, 20, 0.88);
-    border-color: rgba(255, 185, 155, 0.50);
+    background-color: alpha(@mua_accent, 0.88);
+    border-color: alpha(@mua_accent, 0.60);
 }
 .cc-tile.cc-active:hover {
-    background-color: #E95420;
-    border-color: rgba(255, 210, 190, 0.72);
+    background-color: shade(@mua_accent, 1.12);
+    border-color: alpha(@mua_accent, 0.82);
 }
 .cc-split-main {
     border-top-right-radius: 0;
@@ -257,8 +257,8 @@ window.cc-popup.mua-light .cc-footer {
     border-color: rgba(255, 255, 255, 0.28);
 }
 .cc-row-btn.cc-connected {
-    background-color: rgba(221, 72, 20, 0.28);
-    border-color: rgba(233, 84, 32, 0.65);
+    background-color: alpha(@mua_accent, 0.28);
+    border-color: alpha(@mua_accent, 0.68);
 }
 .cc-footer {
     background-color: rgba(8, 6, 12, 0.48);
@@ -286,12 +286,12 @@ window.cc-popup.mua-light .cc-footer {
     background-color: rgba(255, 255, 255, 0.15);
 }
 .cc-cal-today {
-    background-color: #DD4814;
-    border-color: rgba(255, 195, 165, 0.65);
+    background-color: @mua_accent;
+    border-color: shade(@mua_accent, 1.25);
     font-weight: 700;
 }
 .cc-cal-today:hover {
-    background-color: #E95420;
+    background-color: shade(@mua_accent, 1.12);
 }
 .cc-cal-selected {
     border-color: rgba(255, 255, 255, 0.72);
@@ -392,6 +392,21 @@ def _read_battery():
     return False, 100, "AC"
 
 
+def _is_usb_net_iface(iface):
+    if not iface:
+        return False
+    low = iface.lower()
+    if low.startswith(("usb", "rndis", "enx")) or re.match(r"^enp\d+s\d+.*u\d+", low):
+        return True
+    try:
+        real = os.path.realpath(f"/sys/class/net/{iface}/device")
+        if "/usb" in real:
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def _read_network_summary():
     """Zero-fork in-process D-Bus NetworkManager query (0 subprocess spawns!)."""
     try:
@@ -408,27 +423,94 @@ def _read_network_summary():
             None,
         ).unpack()[0]
         wifi_on = bool(props.get("WirelessEnabled", True))
-        ptype = str(props.get("PrimaryConnectionType") or "")
+        ptype = str(props.get("PrimaryConnectionType") or "").lower()
         pconn = str(props.get("PrimaryConnection") or "")
-        if ptype and pconn and pconn != "/":
+        active_conns = props.get("ActiveConnections") or []
+
+        has_vpn = False
+        for ac in active_conns:
+            if not ac or ac == "/":
+                continue
             try:
-                cname = bus.call_sync(
+                at = str(bus.call_sync(
+                    "org.freedesktop.NetworkManager",
+                    ac,
+                    "org.freedesktop.DBus.Properties",
+                    "Get",
+                    GLib.Variant("(ss)", ("org.freedesktop.NetworkManager.Connection.Active", "Type")),
+                    None,
+                    Gio.DBusCallFlags.NONE,
+                    400,
+                    None,
+                ).unpack()[0]).lower()
+                if "vpn" in at or "wireguard" in at:
+                    has_vpn = True
+                    break
+            except Exception:
+                pass
+
+        if ptype and pconn and pconn != "/":
+            cname = ""
+            iface = ""
+            try:
+                ac_props = bus.call_sync(
                     "org.freedesktop.NetworkManager",
                     pconn,
                     "org.freedesktop.DBus.Properties",
-                    "Get",
-                    GLib.Variant("(ss)", ("org.freedesktop.NetworkManager.Connection.Active", "Id")),
+                    "GetAll",
+                    GLib.Variant("(s)", ("org.freedesktop.NetworkManager.Connection.Active",)),
                     None,
                     Gio.DBusCallFlags.NONE,
                     600,
                     None,
                 ).unpack()[0]
+                cname = str(ac_props.get("Id") or "")
+                devs = ac_props.get("Devices") or []
+                if devs and devs[0] and devs[0] != "/":
+                    try:
+                        dprops = bus.call_sync(
+                            "org.freedesktop.NetworkManager",
+                            devs[0],
+                            "org.freedesktop.DBus.Properties",
+                            "GetAll",
+                            GLib.Variant("(s)", ("org.freedesktop.NetworkManager.Device",)),
+                            None,
+                            Gio.DBusCallFlags.NONE,
+                            400,
+                            None,
+                        ).unpack()[0]
+                        iface = str(dprops.get("IpInterface") or dprops.get("Interface") or "")
+                    except Exception:
+                        pass
             except Exception:
-                cname = ""
-            if "ethernet" in ptype:
-                return wifi_on, "ethernet", cname or "Wired"
-            if "wireless" in ptype or "wifi" in ptype:
-                return wifi_on, "wifi", cname or "Wi-Fi"
+                pass
+
+            kind = ""
+            label = cname
+            if "bluetooth" in ptype or iface.lower().startswith("bnep"):
+                kind = "bt_tether"
+                label = cname or "Bluetooth Tether"
+            elif "gsm" in ptype or "cdma" in ptype or "modem" in ptype or iface.lower().startswith(("wwan", "rmnet")):
+                kind = "mobile"
+                label = cname or "Mobile Data"
+            elif "vpn" in ptype or "wireguard" in ptype:
+                kind = "vpn"
+                label = cname or "VPN"
+            elif "ethernet" in ptype or "wired" in ptype:
+                if _is_usb_net_iface(iface):
+                    kind = "usb_tether"
+                    label = cname or "USB Tether"
+                else:
+                    kind = "ethernet"
+                    label = cname or "Wired"
+            elif "wireless" in ptype or "wifi" in ptype:
+                kind = "wifi"
+                label = cname or "Wi-Fi"
+
+            if kind:
+                if has_vpn and kind != "vpn":
+                    kind = f"{kind}+vpn"
+                return wifi_on, kind, label
         if not wifi_on:
             return False, "off", "Off"
         return True, "none", "Disconnected"
@@ -588,14 +670,45 @@ def _write_cc_pill_svg(net_kind, vol_pct, vol_muted, has_bat, bat_pct, bat_statu
     """Render a crisp 68x18 adaptive monochrome composite SVG for Unity's Top Panel."""
     fg = "#141414" if dark_fg else "#ffffff"
     bolt_fg = "#ffffff" if dark_fg else "#1a0510"
-    # 1. Network glyph (x=0..18)
-    if net_kind == "ethernet":
+    # 1. Network glyph (x=0..18) — distinct icons for Wired, USB Tether, BT Tether, Mobile Data, VPN, Wi-Fi
+    base_net = str(net_kind or "none").split("+")[0]
+    vpn_badge = str(net_kind or "").endswith("+vpn")
+    if base_net == "ethernet":
         net_svg = (
             f'<rect x="2" y="3" width="14" height="10" rx="1.5" fill="none" stroke="{fg}" stroke-width="1.5"/>'
             f'<line x1="9" y1="13" x2="9" y2="16" stroke="{fg}" stroke-width="1.5"/>'
             f'<line x1="5" y1="16" x2="13" y2="16" stroke="{fg}" stroke-width="1.5" stroke-linecap="round"/>'
         )
-    elif net_kind == "wifi":
+    elif base_net == "usb_tether":
+        net_svg = (
+            f'<line x1="9" y1="14.2" x2="9" y2="3.2" stroke="{fg}" stroke-width="1.5" stroke-linecap="round"/>'
+            f'<polygon points="9,1.8 6.8,4.6 11.2,4.6" fill="{fg}"/>'
+            f'<path d="M9 11.2 L5.2 8.8 V6.6" fill="none" stroke="{fg}" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>'
+            f'<rect x="3.8" y="4.8" width="2.8" height="2.6" rx="0.5" fill="{fg}"/>'
+            f'<path d="M9 12.2 L12.8 9.8 V7.8" fill="none" stroke="{fg}" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>'
+            f'<circle cx="12.8" cy="6.6" r="1.4" fill="{fg}"/>'
+            f'<circle cx="9" cy="14.8" r="1.6" fill="{fg}"/>'
+        )
+    elif base_net == "bt_tether":
+        net_svg = (
+            f'<path d="M5.5 5.4 L11.5 11.6 L8.5 14.8 V3.2 L11.5 6.4 L5.5 12.6" fill="none" stroke="{fg}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>'
+            f'<circle cx="3.2" cy="9" r="1.1" fill="{fg}"/>'
+            f'<circle cx="14.8" cy="9" r="1.1" fill="{fg}"/>'
+        )
+    elif base_net == "mobile":
+        net_svg = (
+            f'<rect x="2.2" y="12.0" width="2.5" height="3.8" rx="0.7" fill="{fg}"/>'
+            f'<rect x="5.9" y="9.4" width="2.5" height="6.4" rx="0.7" fill="{fg}"/>'
+            f'<rect x="9.6" y="6.6" width="2.5" height="9.2" rx="0.7" fill="{fg}"/>'
+            f'<rect x="13.3" y="3.4" width="2.5" height="12.4" rx="0.7" fill="{fg}"/>'
+        )
+    elif base_net == "vpn":
+        net_svg = (
+            f'<path d="M9 2.2 L15 4.6 V8.8 C15 12.6 12.4 15.1 9 16.2 C5.6 15.1 3 12.6 3 8.8 V4.6 Z" fill="none" stroke="{fg}" stroke-width="1.5" stroke-linejoin="round"/>'
+            f'<circle cx="9" cy="8.2" r="1.4" fill="{fg}"/>'
+            f'<line x1="9" y1="9.6" x2="9" y2="12.2" stroke="{fg}" stroke-width="1.5" stroke-linecap="round"/>'
+        )
+    elif base_net == "wifi":
         net_svg = (
             f'<path d="M2 6.5 A10 10 0 0 1 16 6.5" fill="none" stroke="{fg}" stroke-width="1.6" stroke-linecap="round"/>'
             f'<path d="M4.6 9.5 A6.5 6.5 0 0 1 13.4 9.5" fill="none" stroke="{fg}" stroke-width="1.6" stroke-linecap="round"/>'
@@ -607,6 +720,11 @@ def _write_cc_pill_svg(net_kind, vol_pct, vol_muted, has_bat, bat_pct, bat_statu
             f'<path d="M2 6.5 A10 10 0 0 1 16 6.5" fill="none" stroke="{fg}" stroke-opacity="0.35" stroke-width="1.5" stroke-linecap="round"/>'
             f'<path d="M5 10 A6 6 0 0 1 13 10" fill="none" stroke="{fg}" stroke-opacity="0.35" stroke-width="1.5" stroke-linecap="round"/>'
             f'<line x1="3" y1="15" x2="15" y2="3" stroke="{fg}" stroke-width="1.5" stroke-linecap="round"/>'
+        )
+    if vpn_badge:
+        net_svg += (
+            f'<rect x="12.6" y="11.2" width="5.2" height="4.4" rx="1.0" fill="{fg}" stroke="{bolt_fg}" stroke-width="0.6"/>'
+            f'<path d="M13.8 11.2 V9.8 A1.4 1.4 0 0 1 16.6 9.8 V11.2" fill="none" stroke="{fg}" stroke-width="1.1"/>'
         )
 
     # 2. Volume glyph (x=23..41)
@@ -704,10 +822,11 @@ def _write_cc_pill_svg(net_kind, vol_pct, vol_muted, has_bat, bat_pct, bat_statu
     return CC_PILL_SVG
 
 
-def _write_notif_dot_svg(unread_count, dnd, dark_fg=False):
+def _write_notif_dot_svg(unread_count, dnd, dark_fg=False, accent_hex="#E95420"):
     if unread_count <= 0 and not dnd:
         return ""
     fg = "#141414" if dark_fg else "#ffffff"
+    dot_col = accent_hex or "#E95420"
     if dnd:
         svg = (
             '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">'
@@ -719,7 +838,7 @@ def _write_notif_dot_svg(unread_count, dnd, dark_fg=False):
             '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">'
             f'<path d="M8 2.2 C5.8 2.2 4.5 3.7 4.5 6 V9.2 L3.2 10.8 V11.6 H12.8 V10.8 L11.5 9.2 V6 C11.5 3.7 10.2 2.2 8 2.2 Z" fill="{fg}"/>'
             f'<circle cx="8" cy="13.1" r="1.3" fill="{fg}"/>'
-            '<circle cx="12.4" cy="4.0" r="2.8" fill="#E95420"/>'
+            f'<circle cx="12.4" cy="4.0" r="2.8" fill="{dot_col}"/>'
             '</svg>'
         )
     tmp = NOTIF_DOT_SVG + ".tmp"
@@ -1077,6 +1196,7 @@ class ControlCenterPopup(BaseGlassPopup):
         sl.set_markup(f"<small>{GLib.markup_escape_text(subtitle)}</small>")
         vb.pack_start(sl, False, False, 0)
         btn.add(vb)
+        btn._icon_img = img
         btn.connect("clicked", lambda *_: on_click())
         return btn, sl
 
@@ -1123,7 +1243,7 @@ class ControlCenterPopup(BaseGlassPopup):
             self._toggle_dnd,
         )
         self.pwr_btn, self.pwr_sub = self._make_simple_tile(
-            "speedometer-symbolic", "Power Mode", "Balanced",
+            "power-profile-balanced-symbolic", "Power Mode", "Balanced",
             self._cycle_power_profile,
         )
         self.fn_btn, self.fn_sub = self._make_simple_tile(
@@ -1390,7 +1510,7 @@ class ControlCenterPopup(BaseGlassPopup):
         self._updating_sliders = False
 
         wifi_on, net_kind, ssid = snap["network"]
-        self._set_tile_active((self.wifi_btn, self.wifi_arr), wifi_on or net_kind == "ethernet")
+        self._set_tile_active((self.wifi_btn, self.wifi_arr), wifi_on or net_kind not in ("off", "none"))
         self.wifi_sub.set_markup(f"<small>{GLib.markup_escape_text(ssid)}</small>")
 
         bt_on, bt_txt = snap["bt"]
@@ -1402,7 +1522,13 @@ class ControlCenterPopup(BaseGlassPopup):
         self.dnd_sub.set_markup(f"<small>{'Silenced' if dnd else 'Off'}</small>")
 
         prof = snap["power_profile"]
-        self._set_tile_active((self.pwr_btn,), prof == "performance")
+        self._set_tile_active((self.pwr_btn,), prof != "balanced")
+        prof_icon = {
+            "performance": "power-profile-performance-symbolic",
+            "power-saver": "power-profile-power-saver-symbolic",
+        }.get(prof, "power-profile-balanced-symbolic")
+        if hasattr(self.pwr_btn, "_icon_img"):
+            self.pwr_btn._icon_img.set_from_icon_name(prof_icon, Gtk.IconSize.MENU)
         self.pwr_sub.set_markup(f"<small>{GLib.markup_escape_text(prof.replace('-', ' ').title())}</small>")
 
         fn_locked = os.path.isfile(FNLOCK_FILE)
@@ -2424,6 +2550,7 @@ class UnityPanelShell:
         )
 
         self.chameleon = ChameleonEngine()
+        update_mua_accent_css(self.chameleon.accent_hex)
         self.dnd = os.path.isfile(DND_FILE)
         self.notifications = []
         self._active_toasts = []
@@ -2446,7 +2573,11 @@ class UnityPanelShell:
         self.cc_popup = ControlCenterPopup(self)
         self.notif_popup = NotificationCalendarPopup(self)
         self.osd_bubble = ClassicOsdBubble()
-        self.chameleon.connect("changed", lambda *_: self.refresh_async())
+        def _on_chameleon_changed(*_):
+            update_mua_accent_css(self.chameleon.accent_hex)
+            self.refresh_async()
+
+        self.chameleon.connect("changed", _on_chameleon_changed)
 
         self._setup_dbus()
         self._setup_notification_daemon()
@@ -2794,11 +2925,12 @@ class UnityPanelShell:
                 has_bat, bat_pct, bat_st = snap["battery"]
                 vol_bucket = 0 if (muted or vol == 0) else (1 if vol < 45 else 2)
                 dark_fg = self.chameleon.is_light_panel
-                pill_key = (net_kind, vol_bucket, muted, has_bat, bat_pct, bat_st, self._unread > 0, self.dnd, dark_fg)
+                accent_hex = self.chameleon.accent_hex
+                pill_key = (net_kind, vol_bucket, muted, has_bat, bat_pct, bat_st, self._unread > 0, self.dnd, dark_fg, accent_hex)
                 changed = force_emit or (pill_key != self._last_pill_key)
                 if changed:
                     cc_svg = _write_cc_pill_svg(net_kind, vol, muted, has_bat, bat_pct, bat_st, dark_fg=dark_fg)
-                    notif_svg = _write_notif_dot_svg(self._unread, self.dnd, dark_fg=dark_fg)
+                    notif_svg = _write_notif_dot_svg(self._unread, self.dnd, dark_fg=dark_fg, accent_hex=accent_hex)
                     clock_str = datetime.datetime.now().strftime("%b %-d  %-I:%M %p")
                 else:
                     cc_svg = notif_svg = clock_str = ""
