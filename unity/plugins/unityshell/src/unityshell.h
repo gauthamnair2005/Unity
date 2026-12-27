@@ -366,7 +366,10 @@ private:
   std::map<CancelActionTarget, CompActionPtr> _escape_actions;
   std::unordered_map<int, unsigned int> windows_for_monitor_;
   Atom dash_pip_atom_ = None;
+  Atom mua_glass_atom_ = None;
+  Atom mua_radius_atom_ = None;
   std::unordered_set<Window> dash_pip_xids_;
+  void paintMuaBackdropBlur(int x, int y, int w, int h, float opacity, float radius);
 
   /* keyboard-nav mode */
   CompWindow* newFocusedWindow;
@@ -545,6 +548,7 @@ private:
 
   void BuildDecorationTexture();
   void CleanupCachedTextures();
+  void UpdateMuaGlassProperty();
 
 public:
   std::unique_ptr <UnityMinimizedHandler> mMinimizeHandler;
@@ -566,6 +570,8 @@ private:
   bool middle_clicked_;
   bool need_fake_deco_redraw_;
   bool is_nux_window_;
+  bool is_mua_glass_;
+  int mua_corner_radius_;
   glib::Source::UniquePtr focus_desktop_timeout_;
 
   friend class UnityScreen;

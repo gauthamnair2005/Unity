@@ -90,6 +90,7 @@ PanelView::PanelView(MockableBaseWindow* parent, menu::Manager::Ptr const& menus
   , needs_geo_sync_(false)
   , overlay_is_open_(false)
   , mua_glass_active_(false)
+  , chameleon_panel_(g_getenv("UNITY_AMBIANCE_PANEL") == nullptr)
   , opacity_(1.0f)
   , monitor_(0)
   , stored_dash_width_(0)
@@ -174,6 +175,9 @@ PanelView::PanelView(MockableBaseWindow* parent, menu::Manager::Ptr const& menus
 
   LoadTextures();
   TextureCache::GetDefault().themed_invalidated.connect(sigc::mem_fun(this, &PanelView::LoadTextures));
+
+  if (chameleon_panel_)
+    bg_effect_helper_.enabled = true;
 }
 
 PanelView::~PanelView()
@@ -217,7 +221,7 @@ bool PanelView::IsMouseInsideIndicator(nux::Point const& mouse_position) const
 
 void PanelView::OnBackgroundUpdate(nux::Color const&)
 {
-  if (InOverlayMode() || mua_glass_active_)
+  if (InOverlayMode() || mua_glass_active_ || chameleon_panel_)
     ForceUpdateBackground();
 }
 
@@ -377,7 +381,7 @@ PanelView::Draw(nux::GraphicsEngine& GfxContext, bool force_draw)
   UpdateBackground();
 
   bool overlay_mode = InOverlayMode();
-  bool glass_mode = overlay_mode || mua_glass_active_;
+  bool glass_mode = overlay_mode || mua_glass_active_ || chameleon_panel_;
   GfxContext.PushClippingRectangle(isect);
 
   if (IsTransparent())
@@ -479,7 +483,7 @@ PanelView::DrawContent(nux::GraphicsEngine& GfxContext, bool force_draw)
 {
   nux::Geometry const& geo = GetGeometry();
   bool overlay_mode = InOverlayMode();
-  bool glass_mode = overlay_mode || mua_glass_active_;
+  bool glass_mode = overlay_mode || mua_glass_active_ || chameleon_panel_;
   int bgs = 1;
 
   GfxContext.PushClippingRectangle(geo);
@@ -608,7 +612,7 @@ PanelView::UpdateBackground()
   rop.SrcBlend = GL_ONE;
   rop.DstBlend = GL_ONE_MINUS_SRC_ALPHA;
 
-  if (overlay_is_open_ || wm.IsScaleActive() || mua_glass_active_)
+  if (overlay_is_open_ || wm.IsScaleActive() || mua_glass_active_ || chameleon_panel_)
   {
     bg_layer_.reset(new nux::ColorLayer(wm.average_color(), true, rop));
   }
@@ -769,7 +773,7 @@ void PanelView::SetOpacity(float opacity)
 
 bool PanelView::IsTransparent()
 {
-  return (opacity_ < 1.0f || InOverlayMode() || mua_glass_active_);
+  return (opacity_ < 1.0f || InOverlayMode() || mua_glass_active_ || chameleon_panel_);
 }
 
 void PanelView::SetOpacityMaximizedToggle(bool enabled)

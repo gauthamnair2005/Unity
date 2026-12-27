@@ -137,6 +137,7 @@ private:
   bool needs_geo_sync_;
   bool overlay_is_open_;
   bool mua_glass_active_;
+  bool chameleon_panel_;
   float opacity_;
   int monitor_;
   int stored_dash_width_;

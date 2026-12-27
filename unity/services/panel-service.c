@@ -127,6 +127,7 @@ static const gchar * indicator_order[][2] = {
   {"libsoundmenu.so", NULL},                  /* indicator-sound */
   {"libdatetime.so", NULL},                   /* indicator-datetime */
   {"libsession.so", NULL},                    /* indicator-session */
+  {"libcontrolcenter.so", NULL},              /* unified control center & clock/notifications */
   {NULL, NULL}
 };
 
@@ -1515,6 +1516,16 @@ load_indicators_from_indicator_files (PanelService *self)
       gchar *filename;
       IndicatorNg *indicator;
 
+      /* Modern unified panel mode: skip legacy individual indicators superseded by
+         libcontrolcenter.so unless UNITY_CLASSIC_INDICATORS is explicitly set. */
+      if (g_getenv ("UNITY_CLASSIC_INDICATORS") == NULL &&
+          (g_strcmp0 (name, "com.canonical.indicator.sound") == 0 ||
+           g_strcmp0 (name, "com.canonical.indicator.power") == 0 ||
+           g_strcmp0 (name, "com.canonical.indicator.bluetooth") == 0 ||
+           g_strcmp0 (name, "com.canonical.indicator.datetime") == 0 ||
+           g_strcmp0 (name, "com.canonical.indicator.session") == 0))
+        continue;
+
       filename = g_build_filename (INDICATOR_SERVICE_DIR, name, NULL);
       indicator = indicator_ng_new_for_profile (filename, !lockscreen_mode ? "desktop" : "desktop_lockscreen", &error);
       if (indicator)
@@ -2368,6 +2379,17 @@ panel_service_show_entry_common (PanelService *self,
       priv->last_entry = NULL;
       priv->last_menu = NULL;
       priv->last_menu_button = 0;
+    }
+
+  if (entry != NULL && entry->name_hint != NULL &&
+      g_str_has_prefix (entry->name_hint, "unity78-popup-"))
+    {
+      if (GTK_IS_MENU (last_menu))
+        gtk_menu_popdown (GTK_MENU (last_menu));
+      indicator_object_entry_activate (object, entry, CurrentTime);
+      g_signal_emit (self, _service_signals[ENTRY_ACTIVATED], 0,
+                     priv->last_panel ? priv->last_panel : "", "", 0, 0, 0, 0);
+      return;
     }
 
   if (entry != NULL)

@@ -254,6 +254,11 @@ install -m 755 "$ROOT/apps/unity-gestures/unity-78-gestures" "$STAGE/libexec/uni
 install -m 755 "$ROOT/session/unity-78-session-manager" "$STAGE/libexec/unity-78-session-manager"
 install -m 755 "$ROOT/session/unity-78-media-keys" "$STAGE/libexec/unity-78-media-keys"
 install -m 755 "$ROOT/apps/unity-clipboard-emoji/unity-clipboard-emoji" "$STAGE/libexec/unity-78-clipboard-emoji"
+install -m 755 "$ROOT/apps/unity-panel-shell/unity-78-panel-shell" "$STAGE/libexec/unity-78-panel-shell"
+gcc -O2 -shared -fPIC -Wall -Wno-deprecated-declarations \
+  "$ROOT/indicators/control-center-indicator/libcontrolcenter.c" \
+  $(pkg-config --cflags --libs indicator3-0.4 gtk+-3.0 gio-2.0) \
+  -o "$STAGE/lib/indicators3/7/libcontrolcenter.so"
 
 echo "=== [7/7] Building Native Rust Wayland Compositor (unity-compositor, Smithay 0.7) ==="
 (

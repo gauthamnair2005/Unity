@@ -56,13 +56,8 @@ def _load_icon_widget(icon_spec, size=32):
     return img
 
 
-def _set_x11_mua_glass_property(gdk_window, value=1):
-    """
-    Sets `_UNITY_MUA_GLASS = 1` (XA_CARDINAL, 32-bit) on the X11 top-level window.
-    Unity 7.8's PanelView reads this property and automatically transforms the Top Panel
-    into Chameleon blurred translucent glass (identical to the Dash) whenever the window
-    is maximized or fullscreen.
-    """
+def _set_x11_cardinal_property(gdk_window, prop_name, value):
+    """Sets a 32-bit XA_CARDINAL X11 property on a top-level GdkWindow."""
     if gdk_window is None or GdkX11 is None:
         return False
     try:
@@ -94,7 +89,7 @@ def _set_x11_mua_glass_property(gdk_window, value=1):
 
         dpy = x11.XOpenDisplay(None)
         if dpy:
-            atom = x11.XInternAtom(dpy, b"_UNITY_MUA_GLASS", 0)
+            atom = x11.XInternAtom(dpy, prop_name.encode("ascii"), 0)
             xa_cardinal = 6
             prop_mode_replace = 0
             data = ctypes.c_ulong(int(value))
@@ -105,10 +100,9 @@ def _set_x11_mua_glass_property(gdk_window, value=1):
     except Exception:
         pass
 
-    # Fallback via xprop CLI
     try:
         subprocess.run(
-            ["xprop", "-id", str(xid), "-f", "_UNITY_MUA_GLASS", "32c", "-set", "_UNITY_MUA_GLASS", str(int(value))],
+            ["xprop", "-id", str(xid), "-f", prop_name, "32c", "-set", prop_name, str(int(value))],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=2,
@@ -117,6 +111,17 @@ def _set_x11_mua_glass_property(gdk_window, value=1):
         return True
     except Exception:
         return False
+
+
+def _set_x11_mua_glass_property(gdk_window, value=1, radius=10):
+    """
+    Sets `_UNITY_MUA_GLASS = 1` and `_UNITY_MUA_RADIUS = radius` on the X11 window so
+    Unity 7.8's Compiz shell renders real-time GPU Gaussian backdrop blur behind the
+    window and merges its Top Panel controls & Chameleon glass on maximize.
+    """
+    ok = _set_x11_cardinal_property(gdk_window, "_UNITY_MUA_GLASS", value)
+    _set_x11_cardinal_property(gdk_window, "_UNITY_MUA_RADIUS", int(round(radius)))
+    return ok
 
 
 class MuaDashButton(Gtk.EventBox):
@@ -316,7 +321,7 @@ class MuaWindow(Gtk.ApplicationWindow):
         self._overlay.add_overlay(self._toast_lbl)
 
     def _on_realize(self, _widget):
-        _set_x11_mua_glass_property(self.get_window(), 1)
+        _set_x11_mua_glass_property(self.get_window(), 1, radius=self._radius)
 
     def _on_window_state(self, _widget, event):
         is_max = bool(event.new_window_state & (Gdk.WindowState.MAXIMIZED | Gdk.WindowState.FULLSCREEN))
@@ -700,6 +705,7 @@ class MuaDialog(Gtk.Window):
         if visual is not None and screen.is_composited():
             self.set_visual(visual)
         self.set_app_paintable(True)
+        self.connect("realize", lambda *_: _set_x11_mua_glass_property(self.get_window(), 1, radius=10))
         self.connect("draw", self._on_draw)
         self.connect("key-press-event", self._on_key)
 

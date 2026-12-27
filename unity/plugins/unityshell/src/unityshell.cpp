@@ -1889,6 +1889,21 @@ void UnityScreen::handleEvent(XEvent* event)
     case PropertyNotify:
       if (dash_pip_atom_ == None)
         dash_pip_atom_ = XInternAtom(screen->dpy(), "_UNITY_DASH_PIP", False);
+      if (mua_glass_atom_ == None)
+        mua_glass_atom_ = XInternAtom(screen->dpy(), "_UNITY_MUA_GLASS", False);
+      if (mua_radius_atom_ == None)
+        mua_radius_atom_ = XInternAtom(screen->dpy(), "_UNITY_MUA_RADIUS", False);
+      if (event->xproperty.atom == mua_glass_atom_ || event->xproperty.atom == mua_radius_atom_)
+      {
+        if (CompWindow *mw = screen->findWindow(event->xproperty.window))
+        {
+          if (UnityWindow *uw = UnityWindow::get(mw))
+          {
+            uw->UpdateMuaGlassProperty();
+            cScreen->damageRegion(mw->geometry());
+          }
+        }
+      }
       if (event->xproperty.atom == dash_pip_atom_)
       {
         Window w_id = event->xproperty.window;
@@ -3298,6 +3313,19 @@ bool UnityWindow::glDraw(const GLMatrix& matrix,
   if (draw_panel_shadow == DrawPanelShadow::BELOW_WINDOW)
     uScreen->paintPanelShadow(region);
 
+  if (is_mua_glass_ &&
+      !(mask & PAINT_WINDOW_ON_TRANSFORMED_SCREEN_MASK) &&
+      window->isMapped() && !window->minimized() && attrib.opacity > 0)
+  {
+    bool is_max_or_fs = (window_state & (CompWindowStateMaximizedHorzMask |
+                                         CompWindowStateMaximizedVertMask |
+                                         CompWindowStateFullscreenMask)) != 0;
+    float radius = is_max_or_fs ? 0.0f : static_cast<float>(mua_corner_radius_);
+    uScreen->paintMuaBackdropBlur(window->x(), window->y(),
+                                  window->width(), window->height(),
+                                  attrib.opacity / 65535.0f, radius);
+  }
+
   deco_win_->Draw(matrix, attrib, region, mask);
   bool ret = gWindow->glDraw(matrix, attrib, region, mask);
 
@@ -4416,7 +4444,10 @@ UnityWindow::UnityWindow(CompWindow* window)
   , deco_win_(uScreen->deco_manager_->HandleWindow(window))
   , need_fake_deco_redraw_(false)
   , is_nux_window_(PluginAdapter::IsNuxWindow(window))
+  , is_mua_glass_(false)
+  , mua_corner_radius_(10)
 {
+  UpdateMuaGlassProperty();
   WindowInterface::setHandler(window);
   GLWindowInterface::setHandler(gWindow);
   CompositeWindowInterface::setHandler(cWindow);
@@ -5007,5 +5038,413 @@ void capture_g_log_calls(const gchar* log_domain,
 }
 
 } // anonymous namespace
+
+namespace
+{
+struct MuaBackdropBlurState
+{
+  bool initialized = false;
+  bool available = false;
+  GLuint blur_prog = 0;
+  GLuint comp_prog = 0;
+  GLint blur_pos_loc = -1;
+  GLint blur_uv_loc = -1;
+  GLint blur_tex_loc = -1;
+  GLint blur_dir_loc = -1;
+  GLint comp_pos_loc = -1;
+  GLint comp_uv_loc = -1;
+  GLint comp_tex_loc = -1;
+  GLint comp_size_loc = -1;
+  GLint comp_radius_loc = -1;
+  GLint comp_opacity_loc = -1;
+
+  GLuint tex_src = 0;
+  int src_w = 0;
+  int src_h = 0;
+
+  GLuint fbo_a = 0;
+  GLuint tex_a = 0;
+  GLuint fbo_b = 0;
+  GLuint tex_b = 0;
+  int blur_w = 0;
+  int blur_h = 0;
+
+  GLuint compileShader(GLenum type, const char* src)
+  {
+    GLuint sh = (*GL::createShader)(type);
+    if (!sh) return 0;
+    (*GL::shaderSource)(sh, 1, &src, nullptr);
+    (*GL::compileShader)(sh);
+    GLint ok = 0;
+    (*GL::getShaderiv)(sh, GL_COMPILE_STATUS, &ok);
+    if (!ok)
+    {
+      (*GL::deleteShader)(sh);
+      return 0;
+    }
+    return sh;
+  }
+
+  GLuint linkProgram(const char* vs_src, const char* fs_src)
+  {
+    GLuint vs = compileShader(GL_VERTEX_SHADER, vs_src);
+    GLuint fs = compileShader(GL_FRAGMENT_SHADER, fs_src);
+    if (!vs || !fs)
+    {
+      if (vs) (*GL::deleteShader)(vs);
+      if (fs) (*GL::deleteShader)(fs);
+      return 0;
+    }
+    GLuint prog = (*GL::createProgram)();
+    (*GL::attachShader)(prog, vs);
+    (*GL::attachShader)(prog, fs);
+    (*GL::linkProgram)(prog);
+    (*GL::deleteShader)(vs);
+    (*GL::deleteShader)(fs);
+    GLint ok = 0;
+    (*GL::getProgramiv)(prog, GL_LINK_STATUS, &ok);
+    if (!ok)
+    {
+      (*GL::deleteProgram)(prog);
+      return 0;
+    }
+    return prog;
+  }
+
+  void ensureInit()
+  {
+    if (initialized)
+      return;
+    initialized = true;
+
+    if (!GL::createShader || !GL::shaderSource || !GL::compileShader ||
+        !GL::createProgram || !GL::attachShader || !GL::linkProgram ||
+        !GL::useProgram || !GL::getUniformLocation || !GL::getAttribLocation ||
+        !GL::uniform1f || !GL::uniform1i || !GL::uniform2f ||
+        !GL::vertexAttribPointer || !GL::enableVertexAttribArray || !GL::disableVertexAttribArray ||
+        !GL::genFramebuffers || !GL::bindFramebuffer || !GL::framebufferTexture2D ||
+        !GL::activeTexture)
+    {
+      available = false;
+      return;
+    }
+
+    const char* vs_src =
+      "attribute vec2 a_pos;\n"
+      "attribute vec2 a_uv;\n"
+      "varying vec2 v_uv;\n"
+      "void main() {\n"
+      "  v_uv = a_uv;\n"
+      "  gl_Position = vec4(a_pos, 0.0, 1.0);\n"
+      "}\n";
+
+    const char* blur_fs =
+      "uniform sampler2D u_tex;\n"
+      "uniform vec2 u_dir;\n"
+      "varying vec2 v_uv;\n"
+      "void main() {\n"
+      "  vec4 c = texture2D(u_tex, v_uv) * 0.227027;\n"
+      "  c += texture2D(u_tex, clamp(v_uv + u_dir * 1.384615, vec2(0.001), vec2(0.999))) * 0.316216;\n"
+      "  c += texture2D(u_tex, clamp(v_uv - u_dir * 1.384615, vec2(0.001), vec2(0.999))) * 0.316216;\n"
+      "  c += texture2D(u_tex, clamp(v_uv + u_dir * 3.230769, vec2(0.001), vec2(0.999))) * 0.070270;\n"
+      "  c += texture2D(u_tex, clamp(v_uv - u_dir * 3.230769, vec2(0.001), vec2(0.999))) * 0.070270;\n"
+      "  gl_FragColor = vec4(c.rgb, 1.0);\n"
+      "}\n";
+
+    const char* comp_fs =
+      "uniform sampler2D u_tex;\n"
+      "uniform vec2 u_size;\n"
+      "uniform float u_radius;\n"
+      "uniform float u_opacity;\n"
+      "varying vec2 v_uv;\n"
+      "void main() {\n"
+      "  vec3 col = texture2D(u_tex, v_uv).rgb;\n"
+      "  float mask = 1.0;\n"
+      "  if (u_radius > 0.5) {\n"
+      "    vec2 half_sz = u_size * 0.5;\n"
+      "    vec2 p = v_uv * u_size - half_sz;\n"
+      "    vec2 q = abs(p) - (half_sz - vec2(u_radius));\n"
+      "    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - u_radius;\n"
+      "    mask = clamp(0.5 - d, 0.0, 1.0);\n"
+      "  }\n"
+      "  gl_FragColor = vec4(col, mask * u_opacity);\n"
+      "}\n";
+
+    blur_prog = linkProgram(vs_src, blur_fs);
+    comp_prog = linkProgram(vs_src, comp_fs);
+    if (!blur_prog || !comp_prog)
+    {
+      available = false;
+      return;
+    }
+
+    blur_pos_loc = (*GL::getAttribLocation)(blur_prog, "a_pos");
+    blur_uv_loc = (*GL::getAttribLocation)(blur_prog, "a_uv");
+    blur_tex_loc = (*GL::getUniformLocation)(blur_prog, "u_tex");
+    blur_dir_loc = (*GL::getUniformLocation)(blur_prog, "u_dir");
+
+    comp_pos_loc = (*GL::getAttribLocation)(comp_prog, "a_pos");
+    comp_uv_loc = (*GL::getAttribLocation)(comp_prog, "a_uv");
+    comp_tex_loc = (*GL::getUniformLocation)(comp_prog, "u_tex");
+    comp_size_loc = (*GL::getUniformLocation)(comp_prog, "u_size");
+    comp_radius_loc = (*GL::getUniformLocation)(comp_prog, "u_radius");
+    comp_opacity_loc = (*GL::getUniformLocation)(comp_prog, "u_opacity");
+
+    glGenTextures(1, &tex_src);
+    glGenTextures(1, &tex_a);
+    glGenTextures(1, &tex_b);
+    (*GL::genFramebuffers)(1, &fbo_a);
+    (*GL::genFramebuffers)(1, &fbo_b);
+    available = true;
+  }
+
+  void ensureBuffers(int cw, int ch)
+  {
+    if (cw > src_w || ch > src_h)
+    {
+      src_w = std::max(cw, src_w);
+      src_h = std::max(ch, src_h);
+      glBindTexture(GL_TEXTURE_2D, tex_src);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, src_w, src_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    }
+
+    int bw = std::max(1, cw / 2);
+    int bh = std::max(1, ch / 2);
+    if (bw != blur_w || bh != blur_h)
+    {
+      blur_w = bw;
+      blur_h = bh;
+      auto setup_fbo = [&](GLuint fbo, GLuint tex) {
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, blur_w, blur_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        (*GL::bindFramebuffer)(GL_FRAMEBUFFER_EXT, fbo);
+        (*GL::framebufferTexture2D)(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, GL_TEXTURE_2D, tex, 0);
+      };
+      setup_fbo(fbo_a, tex_a);
+      setup_fbo(fbo_b, tex_b);
+    }
+  }
+};
+
+MuaBackdropBlurState& GetMuaBlurState()
+{
+  static MuaBackdropBlurState st;
+  return st;
+}
+} // anonymous namespace
+
+void UnityWindow::UpdateMuaGlassProperty()
+{
+  if (!window || is_nux_window_)
+    return;
+
+  Display* dpy = screen->dpy();
+  if (uScreen->mua_glass_atom_ == None)
+    uScreen->mua_glass_atom_ = XInternAtom(dpy, "_UNITY_MUA_GLASS", False);
+  if (uScreen->mua_radius_atom_ == None)
+    uScreen->mua_radius_atom_ = XInternAtom(dpy, "_UNITY_MUA_RADIUS", False);
+
+  auto read_cardinal = [&](Atom atom, long& out) -> bool {
+    Atom actual_type = None;
+    int actual_format = 0;
+    unsigned long nitems = 0, bytes_after = 0;
+    unsigned char* prop = nullptr;
+    bool ok = false;
+    if (XGetWindowProperty(dpy, window->id(), atom, 0, 1, False, XA_CARDINAL,
+                           &actual_type, &actual_format, &nitems, &bytes_after, &prop) == Success && prop)
+    {
+      if (actual_type == XA_CARDINAL && actual_format == 32 && nitems >= 1)
+      {
+        out = static_cast<long>(*reinterpret_cast<unsigned long*>(prop));
+        ok = true;
+      }
+      XFree(prop);
+    }
+    return ok;
+  };
+
+  long val = 0;
+  is_mua_glass_ = (read_cardinal(uScreen->mua_glass_atom_, val) && val != 0);
+
+  long rad = 10;
+  if (read_cardinal(uScreen->mua_radius_atom_, rad) && rad >= 0 && rad <= 48)
+    mua_corner_radius_ = static_cast<int>(rad);
+  else
+    mua_corner_radius_ = 10;
+}
+
+void UnityScreen::paintMuaBackdropBlur(int x, int y, int w, int h, float opacity, float radius)
+{
+  if (w <= 2 || h <= 2 || opacity <= 0.01f || Settings::Instance().low_gfx())
+    return;
+
+  auto& st = GetMuaBlurState();
+  st.ensureInit();
+  if (!st.available)
+    return;
+
+  GLint vp[4] = {0, 0, 0, 0};
+  glGetIntegerv(GL_VIEWPORT, vp);
+  if (vp[2] <= 0 || vp[3] <= 0)
+    return;
+
+  int cx0 = std::max(0, x);
+  int cy0 = std::max(0, y);
+  int cx1 = std::min(vp[2], x + w);
+  int cy1 = std::min(vp[3], y + h);
+  int cw = cx1 - cx0;
+  int ch = cy1 - cy0;
+  if (cw <= 2 || ch <= 2)
+    return;
+
+  GLint prev_prog = 0;
+  GLint prev_draw_fbo = 0;
+  GLint prev_read_fbo = 0;
+  GLint prev_active_tex = GL_TEXTURE0;
+  GLint prev_tex2d = 0;
+  GLint prev_vbo = 0;
+  GLint prev_src_rgb = GL_ONE, prev_dst_rgb = GL_ZERO;
+  GLint prev_src_a = GL_ONE, prev_dst_a = GL_ZERO;
+  GLboolean prev_blend = glIsEnabled(GL_BLEND);
+  GLboolean prev_scissor = glIsEnabled(GL_SCISSOR_TEST);
+  GLboolean prev_depth = glIsEnabled(GL_DEPTH_TEST);
+  GLboolean prev_cull = glIsEnabled(GL_CULL_FACE);
+
+  glGetIntegerv(GL_CURRENT_PROGRAM, &prev_prog);
+#ifndef USE_GLES
+  glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING_EXT, &prev_draw_fbo);
+  glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING_EXT, &prev_read_fbo);
+#else
+  glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_draw_fbo);
+  prev_read_fbo = prev_draw_fbo;
+#endif
+  glGetIntegerv(GL_ACTIVE_TEXTURE, &prev_active_tex);
+  (*GL::activeTexture)(GL_TEXTURE0);
+  glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex2d);
+  glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prev_vbo);
+  glGetIntegerv(GL_BLEND_SRC_RGB, &prev_src_rgb);
+  glGetIntegerv(GL_BLEND_DST_RGB, &prev_dst_rgb);
+  glGetIntegerv(GL_BLEND_SRC_ALPHA, &prev_src_a);
+  glGetIntegerv(GL_BLEND_DST_ALPHA, &prev_dst_a);
+
+  st.ensureBuffers(cw, ch);
+
+  // Restore draw/read FBO for capture
+#ifndef USE_GLES
+  (*GL::bindFramebuffer)(GL_DRAW_FRAMEBUFFER_EXT, prev_draw_fbo);
+  (*GL::bindFramebuffer)(GL_READ_FRAMEBUFFER_EXT, prev_draw_fbo);
+#else
+  (*GL::bindFramebuffer)(GL_FRAMEBUFFER, prev_draw_fbo);
+#endif
+
+  int gl_x = vp[0] + cx0;
+  int gl_y = vp[1] + (vp[3] - cy1);
+  glBindTexture(GL_TEXTURE_2D, st.tex_src);
+  glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, gl_x, gl_y, cw, ch);
+
+  if (GL::bindBuffer)
+    (*GL::bindBuffer)(GL_ARRAY_BUFFER, 0);
+
+  glDisable(GL_BLEND);
+  glDisable(GL_SCISSOR_TEST);
+  glDisable(GL_DEPTH_TEST);
+  glDisable(GL_CULL_FACE);
+
+  float u_max = static_cast<float>(cw) / static_cast<float>(st.src_w);
+  float v_max = static_cast<float>(ch) / static_cast<float>(st.src_h);
+
+  const GLfloat full_pos[8] = {-1.0f, -1.0f,  1.0f, -1.0f,  -1.0f, 1.0f,  1.0f, 1.0f};
+  const GLfloat src_uv[8]   = { 0.0f,  0.0f, u_max,  0.0f,   0.0f, v_max, u_max, v_max};
+  const GLfloat unit_uv[8]  = { 0.0f,  0.0f,  1.0f,  0.0f,   0.0f,  1.0f,  1.0f,  1.0f};
+
+  (*GL::useProgram)(st.blur_prog);
+  (*GL::uniform1i)(st.blur_tex_loc, 0);
+  (*GL::enableVertexAttribArray)(st.blur_pos_loc);
+  (*GL::enableVertexAttribArray)(st.blur_uv_loc);
+  (*GL::vertexAttribPointer)(st.blur_pos_loc, 2, GL_FLOAT, GL_FALSE, 0, full_pos);
+
+  glViewport(0, 0, st.blur_w, st.blur_h);
+
+  // Pass 1H: src -> fbo_a
+  (*GL::bindFramebuffer)(GL_FRAMEBUFFER_EXT, st.fbo_a);
+  glBindTexture(GL_TEXTURE_2D, st.tex_src);
+  (*GL::vertexAttribPointer)(st.blur_uv_loc, 2, GL_FLOAT, GL_FALSE, 0, src_uv);
+  (*GL::uniform2f)(st.blur_dir_loc, 1.8f / static_cast<float>(st.src_w), 0.0f);
+  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+  // Pass 1V: tex_a -> fbo_b
+  (*GL::bindFramebuffer)(GL_FRAMEBUFFER_EXT, st.fbo_b);
+  glBindTexture(GL_TEXTURE_2D, st.tex_a);
+  (*GL::vertexAttribPointer)(st.blur_uv_loc, 2, GL_FLOAT, GL_FALSE, 0, unit_uv);
+  (*GL::uniform2f)(st.blur_dir_loc, 0.0f, 1.8f / static_cast<float>(st.blur_h));
+  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+  // Pass 2H: tex_b -> fbo_a (wider Dash-grade Gaussian sigma)
+  (*GL::bindFramebuffer)(GL_FRAMEBUFFER_EXT, st.fbo_a);
+  glBindTexture(GL_TEXTURE_2D, st.tex_b);
+  (*GL::uniform2f)(st.blur_dir_loc, 3.2f / static_cast<float>(st.blur_w), 0.0f);
+  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+  // Pass 2V: tex_a -> fbo_b
+  (*GL::bindFramebuffer)(GL_FRAMEBUFFER_EXT, st.fbo_b);
+  glBindTexture(GL_TEXTURE_2D, st.tex_a);
+  (*GL::uniform2f)(st.blur_dir_loc, 0.0f, 3.2f / static_cast<float>(st.blur_h));
+  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+  (*GL::disableVertexAttribArray)(st.blur_pos_loc);
+  (*GL::disableVertexAttribArray)(st.blur_uv_loc);
+
+  // Pass 3: Composite blurred backdrop back onto screen with SDF rounded corners
+#ifndef USE_GLES
+  (*GL::bindFramebuffer)(GL_DRAW_FRAMEBUFFER_EXT, prev_draw_fbo);
+  (*GL::bindFramebuffer)(GL_READ_FRAMEBUFFER_EXT, prev_read_fbo);
+#else
+  (*GL::bindFramebuffer)(GL_FRAMEBUFFER, prev_draw_fbo);
+#endif
+  glViewport(vp[0], vp[1], vp[2], vp[3]);
+  if (prev_scissor) glEnable(GL_SCISSOR_TEST);
+  glEnable(GL_BLEND);
+  glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
+  float nx0 = 2.0f * static_cast<float>(cx0) / static_cast<float>(vp[2]) - 1.0f;
+  float nx1 = 2.0f * static_cast<float>(cx1) / static_cast<float>(vp[2]) - 1.0f;
+  float ny0 = 2.0f * static_cast<float>(vp[3] - cy1) / static_cast<float>(vp[3]) - 1.0f;
+  float ny1 = 2.0f * static_cast<float>(vp[3] - cy0) / static_cast<float>(vp[3]) - 1.0f;
+  const GLfloat quad_pos[8] = {nx0, ny0,  nx1, ny0,  nx0, ny1,  nx1, ny1};
+
+  (*GL::useProgram)(st.comp_prog);
+  glBindTexture(GL_TEXTURE_2D, st.tex_b);
+  (*GL::uniform1i)(st.comp_tex_loc, 0);
+  (*GL::uniform2f)(st.comp_size_loc, static_cast<float>(cw), static_cast<float>(ch));
+  (*GL::uniform1f)(st.comp_radius_loc, radius);
+  (*GL::uniform1f)(st.comp_opacity_loc, opacity);
+  (*GL::enableVertexAttribArray)(st.comp_pos_loc);
+  (*GL::enableVertexAttribArray)(st.comp_uv_loc);
+  (*GL::vertexAttribPointer)(st.comp_pos_loc, 2, GL_FLOAT, GL_FALSE, 0, quad_pos);
+  (*GL::vertexAttribPointer)(st.comp_uv_loc, 2, GL_FLOAT, GL_FALSE, 0, unit_uv);
+  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+  (*GL::disableVertexAttribArray)(st.comp_pos_loc);
+  (*GL::disableVertexAttribArray)(st.comp_uv_loc);
+
+  // Restore all OpenGL state cleanly
+  (*GL::useProgram)(prev_prog);
+  if (GL::bindBuffer)
+    (*GL::bindBuffer)(GL_ARRAY_BUFFER, prev_vbo);
+  glBindTexture(GL_TEXTURE_2D, prev_tex2d);
+  (*GL::activeTexture)(prev_active_tex);
+  if (!prev_blend) glDisable(GL_BLEND);
+  glBlendFuncSeparate(prev_src_rgb, prev_dst_rgb, prev_src_a, prev_dst_a);
+  if (prev_depth) glEnable(GL_DEPTH_TEST);
+  if (prev_cull) glEnable(GL_CULL_FACE);
+}
+
 } // namespace unity
 

@@ -33,7 +33,8 @@ UNITY_BGHASH_PALETTE = [
 
 # Fallback classic Ubuntu Unity Aubergine glass base (unity::colors::Aubergine)
 DEFAULT_CHAMELEON_RGB = (0x2C / 255.0, 0x00 / 255.0, 0x1E / 255.0)
-DEFAULT_DASH_OPACITY = 0.78
+# Exact Unity 7 BGHash::MatchColor alpha (0.72f) layered over live Compiz GPU Gaussian blur
+DEFAULT_DASH_OPACITY = 0.72
 
 CHAMELEON_PRESETS = {
     "Live Wallpaper (Auto)": None,

@@ -1,0 +1,1620 @@
+#!/usr/bin/env python3
+"""
+Unity 7.8 Unified Panel Shell — Control Center & Notification/Calendar Center
+Renders Dash-styled Chameleon Blurred Glass popups (using the MUA SDK + Compiz live
+GPU Gaussian blur) anchored beneath Unity 7.8's Chameleon Top Panel:
+  - Control Center: unified Wi-Fi (with inline network picker), Bluetooth (with inline
+    device manager), Do Not Disturb, Power Profile, Fn-Lock, Clipboard, Brightness &
+    Volume sliders (with audio output switcher), live MPRIS2 Media Card, Battery footer,
+    Settings shortcut, and Unity Shutdown-style circular Session/Power actions.
+  - Notification & Calendar Center: live session notification feed (D-Bus listener),
+    DND toggle, Clear All, large Dash clock, and interactive monthly calendar.
+"""
+
+import calendar
+import datetime
+import glob
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+for p in ("/opt/unity-7.8/lib/mua", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mua")):
+    if os.path.isdir(p) and p not in sys.path:
+        sys.path.insert(0, p)
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
+
+from mua.chameleon import ChameleonEngine
+from mua.theme import install_mua_css, paint_mua_glass
+from mua.widgets import MuaActionCircle, _set_x11_mua_glass_property
+
+BUS_NAME = "org.unity78.PanelShell"
+OBJ_PATH = "/org/unity78/PanelShell"
+IFACE_NAME = "org.unity78.PanelShell"
+
+RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+CC_PILL_SVG = os.path.join(RUNTIME_DIR, "unity78-cc-pill.svg")
+NOTIF_DOT_SVG = os.path.join(RUNTIME_DIR, "unity78-notif-dot.svg")
+FNLOCK_FILE = os.path.expanduser("~/.config/unity-78/fn-lock")
+DND_FILE = os.path.expanduser("~/.config/unity-78/dnd")
+
+INTROSPECTION_XML = f"""
+<node>
+  <interface name="{IFACE_NAME}">
+    <method name="ToggleControlCenter"/>
+    <method name="ToggleNotificationCenter"/>
+    <method name="HideAll"/>
+    <method name="RequestStateSync"/>
+    <method name="AdjustVolume">
+      <arg type="i" name="delta" direction="in"/>
+    </method>
+    <signal name="PanelStateChanged">
+      <arg type="s" name="cc_svg"/>
+      <arg type="s" name="clock_label"/>
+      <arg type="s" name="notif_svg"/>
+    </signal>
+  </interface>
+</node>
+"""
+
+PANEL_POPUP_CSS = b"""
+window.cc-popup {
+    background-color: transparent;
+    color: #FFFFFF;
+    font-family: "Ubuntu", "Cantarell", sans-serif;
+}
+window.cc-popup label {
+    color: #FFFFFF;
+}
+.cc-dim {
+    color: rgba(255, 255, 255, 0.66);
+}
+.cc-tile {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 7px;
+    padding: 8px 8px;
+    color: #FFFFFF;
+    box-shadow: none;
+    transition: all 120ms ease-out;
+}
+.cc-tile:hover {
+    background-color: rgba(255, 255, 255, 0.16);
+    border-color: rgba(255, 255, 255, 0.30);
+}
+.cc-tile.cc-active {
+    background-color: rgba(221, 72, 20, 0.88);
+    border-color: rgba(255, 185, 155, 0.50);
+}
+.cc-tile.cc-active:hover {
+    background-color: #E95420;
+    border-color: rgba(255, 210, 190, 0.72);
+}
+.cc-split-main {
+    border-top-right-radius: 0;
+    border-bottom-right-radius: 0;
+    border-right: none;
+}
+.cc-split-arrow {
+    border-top-left-radius: 0;
+    border-bottom-left-radius: 0;
+    border-left: 1px solid rgba(255, 255, 255, 0.16);
+    padding: 8px 6px;
+    min-width: 24px;
+}
+.cc-section {
+    background-color: rgba(0, 0, 0, 0.22);
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    border-radius: 8px;
+    padding: 10px 12px;
+}
+.cc-icon-btn {
+    background-image: none;
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 4px 6px;
+    color: #FFFFFF;
+    box-shadow: none;
+}
+.cc-icon-btn:hover {
+    background-color: rgba(255, 255, 255, 0.14);
+    border-color: rgba(255, 255, 255, 0.22);
+}
+.cc-row-btn {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 6px;
+    padding: 7px 10px;
+    color: #FFFFFF;
+    box-shadow: none;
+}
+.cc-row-btn:hover {
+    background-color: rgba(255, 255, 255, 0.14);
+    border-color: rgba(255, 255, 255, 0.28);
+}
+.cc-row-btn.cc-connected {
+    background-color: rgba(221, 72, 20, 0.28);
+    border-color: rgba(233, 84, 32, 0.65);
+}
+.cc-footer {
+    background-color: rgba(0, 0, 0, 0.28);
+    border-top: 1px solid rgba(255, 255, 255, 0.11);
+    padding: 8px 12px;
+}
+.cc-clock-big {
+    font-size: 28px;
+    font-weight: 300;
+    letter-spacing: 0.4px;
+}
+.cc-cal-day {
+    background-image: none;
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 999px;
+    min-width: 34px;
+    min-height: 32px;
+    padding: 0;
+    color: #FFFFFF;
+    box-shadow: none;
+    font-size: 12px;
+}
+.cc-cal-day:hover {
+    background-color: rgba(255, 255, 255, 0.15);
+}
+.cc-cal-today {
+    background-color: #DD4814;
+    border-color: rgba(255, 195, 165, 0.65);
+    font-weight: 700;
+}
+.cc-cal-today:hover {
+    background-color: #E95420;
+}
+.cc-cal-selected {
+    border-color: rgba(255, 255, 255, 0.72);
+    background-color: rgba(255, 255, 255, 0.18);
+}
+.cc-cal-muted {
+    color: rgba(255, 255, 255, 0.34);
+}
+.cc-notif-card {
+    background-color: rgba(255, 255, 255, 0.07);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 7px;
+    padding: 8px 10px;
+}
+entry.cc-pass {
+    background-image: none;
+    background-color: rgba(0, 0, 0, 0.40);
+    color: #FFFFFF;
+    caret-color: #FFFFFF;
+    border: 1px solid rgba(255, 255, 255, 0.42);
+    border-radius: 4px;
+    padding: 5px 8px;
+}
+"""
+
+
+def _run(cmd, timeout=2.5):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        return r.returncode, r.stdout.strip()
+    except Exception:
+        return 1, ""
+
+
+def _read_sys_brightness():
+    for d in sorted(glob.glob("/sys/class/backlight/*")):
+        try:
+            cur = int(open(os.path.join(d, "brightness")).read().strip())
+            mx = int(open(os.path.join(d, "max_brightness")).read().strip())
+            if mx > 0:
+                return os.path.basename(d), max(5, min(100, int(round(cur * 100.0 / mx)))), mx
+        except Exception:
+            pass
+    return None, 75, 100
+
+
+def _set_sys_brightness(dev_name, pct, max_val):
+    if not dev_name:
+        return
+    raw = max(1, int(round(max_val * max(5, min(100, pct)) / 100.0)))
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        bus.call_sync(
+            "org.freedesktop.login1",
+            "/org/freedesktop/login1/session/auto",
+            "org.freedesktop.login1.Session",
+            "SetBrightness",
+            GLib.Variant("(ssu)", ("backlight", dev_name, raw)),
+            None,
+            Gio.DBusCallFlags.NONE,
+            1500,
+            None,
+        )
+    except Exception:
+        pass
+
+
+def _read_volume():
+    rc, out = _run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], timeout=1.5)
+    if rc == 0 and "Volume:" in out:
+        muted = "[MUTED]" in out
+        m = re.search(r"Volume:\s*([0-9.]+)", out)
+        if m:
+            pct = max(0, min(100, int(round(float(m.group(1)) * 100))))
+            return pct, muted
+    return 50, False
+
+
+def _set_volume(pct):
+    pct = max(0, min(100, int(round(pct))))
+    subprocess.Popen(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{pct}%"],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _toggle_mute():
+    subprocess.Popen(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _read_battery():
+    for d in sorted(glob.glob("/sys/class/power_supply/BAT*")):
+        try:
+            cap = int(open(os.path.join(d, "capacity")).read().strip())
+            st = open(os.path.join(d, "status")).read().strip()
+            return True, max(0, min(100, cap)), st
+        except Exception:
+            pass
+    return False, 100, "AC"
+
+
+def _read_network_summary():
+    rc, out = _run(["nmcli", "-t", "-f", "TYPE,STATE,CONNECTION", "device"], timeout=1.5)
+    wifi_on = True
+    rc_r, out_r = _run(["nmcli", "radio", "wifi"], timeout=1.2)
+    if rc_r == 0:
+        wifi_on = out_r.lower().startswith("enabled")
+    kind = "none"
+    ssid = "Disconnected"
+    if rc == 0:
+        for line in out.splitlines():
+            parts = line.split(":")
+            if len(parts) >= 3 and parts[1] == "connected":
+                if parts[0] == "ethernet":
+                    return wifi_on, "ethernet", parts[2] or "Wired"
+                if parts[0] == "wifi":
+                    kind = "wifi"
+                    ssid = parts[2] or "Wi-Fi"
+    if not wifi_on and kind == "none":
+        return False, "off", "Off"
+    return wifi_on, kind, ssid
+
+
+def _read_bt_summary():
+    rc, out = _run(["bluetoothctl", "show"], timeout=1.5)
+    if rc != 0:
+        return False, "Unavailable"
+    powered = "Powered: yes" in out
+    if not powered:
+        return False, "Off"
+    rc_d, out_d = _run(["bluetoothctl", "devices", "Connected"], timeout=1.5)
+    if rc_d == 0 and out_d:
+        first = out_d.splitlines()[0]
+        parts = first.split(" ", 2)
+        if len(parts) == 3:
+            return True, parts[2]
+    return True, "On"
+
+
+def _read_power_profile():
+    rc, out = _run(["powerprofilesctl", "get"], timeout=1.2)
+    if rc == 0 and out:
+        return out.strip()
+    return "balanced"
+
+
+def _read_mpris():
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        names = bus.call_sync(
+            "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+            "ListNames", None, None, Gio.DBusCallFlags.NONE, 1000, None
+        ).unpack()[0]
+        players = [n for n in names if n.startswith("org.mpris.MediaPlayer2.")]
+        for p in players:
+            try:
+                props = bus.call_sync(
+                    p, "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties",
+                    "GetAll", GLib.Variant("(s)", ("org.mpris.MediaPlayer2.Player",)),
+                    None, Gio.DBusCallFlags.NONE, 800, None
+                ).unpack()[0]
+                status = props.get("PlaybackStatus", "Stopped")
+                if status in ("Playing", "Paused"):
+                    meta = props.get("Metadata", {})
+                    title = str(meta.get("xesam:title") or "").strip()
+                    artists = meta.get("xesam:artist") or []
+                    artist = ", ".join(str(a) for a in artists if a) if isinstance(artists, (list, tuple)) else str(artists)
+                    if not title:
+                        title = p.split(".")[-1].capitalize()
+                    return p, status, title, artist
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return None
+
+
+def _mpris_cmd(bus_name, method):
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        bus.call(
+            bus_name, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player",
+            method, None, None, Gio.DBusCallFlags.NONE, 1000, None, None, None
+        )
+    except Exception:
+        pass
+
+
+def _write_cc_pill_svg(net_kind, vol_pct, vol_muted, has_bat, bat_pct, bat_status):
+    """Render a crisp 68x18 flat-white monochrome composite SVG for Unity's Top Panel."""
+    # 1. Network glyph (x=0..18)
+    if net_kind == "ethernet":
+        net_svg = (
+            '<rect x="2" y="3" width="14" height="10" rx="1.5" fill="none" stroke="#ffffff" stroke-width="1.5"/>'
+            '<line x1="9" y1="13" x2="9" y2="16" stroke="#ffffff" stroke-width="1.5"/>'
+            '<line x1="5" y1="16" x2="13" y2="16" stroke="#ffffff" stroke-width="1.5" stroke-linecap="round"/>'
+        )
+    elif net_kind == "wifi":
+        net_svg = (
+            '<path d="M2 6.5 A10 10 0 0 1 16 6.5" fill="none" stroke="#ffffff" stroke-width="1.6" stroke-linecap="round"/>'
+            '<path d="M4.6 9.5 A6.5 6.5 0 0 1 13.4 9.5" fill="none" stroke="#ffffff" stroke-width="1.6" stroke-linecap="round"/>'
+            '<path d="M7.2 12.4 A3 3 0 0 1 10.8 12.4" fill="none" stroke="#ffffff" stroke-width="1.6" stroke-linecap="round"/>'
+            '<circle cx="9" cy="14.8" r="1.3" fill="#ffffff"/>'
+        )
+    else:
+        net_svg = (
+            '<path d="M2 6.5 A10 10 0 0 1 16 6.5" fill="none" stroke="#ffffff" stroke-opacity="0.35" stroke-width="1.5" stroke-linecap="round"/>'
+            '<path d="M5 10 A6 6 0 0 1 13 10" fill="none" stroke="#ffffff" stroke-opacity="0.35" stroke-width="1.5" stroke-linecap="round"/>'
+            '<line x1="3" y1="15" x2="15" y2="3" stroke="#ffffff" stroke-width="1.5" stroke-linecap="round"/>'
+        )
+
+    # 2. Volume glyph (x=23..41)
+    spkr = '<polygon points="24,6.5 27.5,6.5 31.5,3.2 31.5,14.8 27.5,11.5 24,11.5" fill="#ffffff"/>'
+    if vol_muted or vol_pct == 0:
+        waves = (
+            '<line x1="34" y1="6.5" x2="39" y2="11.5" stroke="#ffffff" stroke-width="1.5" stroke-linecap="round"/>'
+            '<line x1="39" y1="6.5" x2="34" y2="11.5" stroke="#ffffff" stroke-width="1.5" stroke-linecap="round"/>'
+        )
+    elif vol_pct < 45:
+        waves = '<path d="M34 6.5 A4 4 0 0 1 34 11.5" fill="none" stroke="#ffffff" stroke-width="1.5" stroke-linecap="round"/>'
+    else:
+        waves = (
+            '<path d="M33.8 6.5 A4 4 0 0 1 33.8 11.5" fill="none" stroke="#ffffff" stroke-width="1.4" stroke-linecap="round"/>'
+            '<path d="M36.4 4.2 A7.2 7.2 0 0 1 36.4 13.8" fill="none" stroke="#ffffff" stroke-width="1.4" stroke-linecap="round"/>'
+        )
+    vol_svg = spkr + waves
+
+    # 3. Battery glyph (x=45..66)
+    if has_bat:
+        fill_w = max(1.5, min(14.0, 14.0 * (bat_pct / 100.0)))
+        fill_col = "#E95420" if (bat_pct <= 15 and bat_status != "Charging") else "#ffffff"
+        bolt = ""
+        if bat_status == "Charging":
+            bolt = '<polygon points="54.5,3.2 51.2,9.3 53.8,9.3 52.5,14.8 56.5,8.4 53.9,8.4" fill="#1a0510"/>'
+        bat_svg = (
+            '<rect x="45.5" y="4" width="18" height="10" rx="2" fill="none" stroke="#ffffff" stroke-width="1.4"/>'
+            '<rect x="64" y="6.8" width="2" height="4.4" rx="0.8" fill="#ffffff"/>'
+            f'<rect x="47.5" y="6" width="{fill_w:.1f}" height="6" rx="1" fill="{fill_col}"/>'
+            + bolt
+        )
+        width = 68
+    else:
+        bat_svg = ""
+        width = 43
+
+    svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="18" viewBox="0 0 {width} 18">'
+        f'{net_svg}{vol_svg}{bat_svg}</svg>'
+    )
+    tmp = CC_PILL_SVG + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(svg)
+        os.replace(tmp, CC_PILL_SVG)
+    except Exception:
+        pass
+    return CC_PILL_SVG
+
+
+def _write_notif_dot_svg(unread_count, dnd):
+    if unread_count <= 0 and not dnd:
+        return ""
+    if dnd:
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">'
+            '<path d="M11.5 10.5 A5 5 0 0 1 5.5 4.5 A5 5 0 1 0 11.5 10.5 Z" fill="#ffffff" fill-opacity="0.72"/>'
+            '</svg>'
+        )
+    else:
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">'
+            '<path d="M8 2.2 C5.8 2.2 4.5 3.7 4.5 6 V9.2 L3.2 10.8 V11.6 H12.8 V10.8 L11.5 9.2 V6 C11.5 3.7 10.2 2.2 8 2.2 Z" fill="#ffffff"/>'
+            '<circle cx="8" cy="13.1" r="1.3" fill="#ffffff"/>'
+            '<circle cx="12.4" cy="4.0" r="2.8" fill="#E95420"/>'
+            '</svg>'
+        )
+    tmp = NOTIF_DOT_SVG + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(svg)
+        os.replace(tmp, NOTIF_DOT_SVG)
+    except Exception:
+        pass
+    return NOTIF_DOT_SVG
+
+
+class BaseGlassPopup(Gtk.Window):
+    """Frameless MUA Dash-Glass popup window with live Compiz GPU Gaussian blur."""
+
+    def __init__(self, chameleon, title, width=372, radius=12.0):
+        super().__init__(type=Gtk.WindowType.TOPLEVEL, title=title)
+        self.chameleon = chameleon
+        self._width = width
+        self._radius = radius
+        self._last_shown_ts = 0.0
+        self._pinned = False
+
+        self.set_decorated(False)
+        self.set_resizable(False)
+        self.set_keep_above(True)
+        self.set_skip_taskbar_hint(True)
+        self.set_skip_pager_hint(True)
+        self.set_type_hint(Gdk.WindowTypeHint.DIALOG)
+        self.set_size_request(width, -1)
+        self.get_style_context().add_class("mua-window")
+        self.get_style_context().add_class("cc-popup")
+
+        screen = self.get_screen()
+        visual = screen.get_rgba_visual()
+        if visual is not None and screen.is_composited():
+            self.set_visual(visual)
+        self.set_app_paintable(True)
+
+        self.connect("realize", lambda *_: _set_x11_mua_glass_property(self.get_window(), 1, radius=int(self._radius)))
+        self.connect("draw", self._on_draw)
+        self.connect("key-press-event", self._on_key)
+        self.connect("focus-out-event", self._on_focus_out)
+        self.chameleon.connect("changed", lambda *_: self.queue_draw())
+
+    def _on_draw(self, widget, cr):
+        alloc = widget.get_allocation()
+        paint_mua_glass(cr, alloc.width, alloc.height, self.chameleon, radius=self._radius, draw_border=True)
+        return False
+
+    def _on_key(self, _w, ev):
+        if ev.keyval == Gdk.KEY_Escape:
+            self.hide()
+            return True
+        return False
+
+    def _on_focus_out(self, _w, _ev):
+        if self._pinned:
+            return False
+        if time.monotonic() - self._last_shown_ts < 0.35:
+            return False
+        GLib.timeout_add(90, self._check_hide)
+        return False
+
+    def _check_hide(self):
+        if self.get_visible() and not self.is_active() and not self._pinned:
+            self.hide()
+        return False
+
+    def position_top_right(self, margin_right=10, margin_top=28):
+        display = Gdk.Display.get_default()
+        mon = display.get_primary_monitor() or display.get_monitor(0)
+        geo = mon.get_geometry()
+        alloc = self.get_allocation()
+        w = max(self._width, alloc.width if alloc.width > 10 else self._width)
+        x = geo.x + geo.width - w - margin_right
+        y = geo.y + margin_top
+        self.move(x, y)
+
+    def show_anchored(self):
+        self._last_shown_ts = time.monotonic()
+        self.show_all()
+        self.position_top_right()
+        GLib.idle_add(self.position_top_right)
+        self.present_with_time(Gdk.CURRENT_TIME)
+
+
+class ControlCenterPopup(BaseGlassPopup):
+    """Unified Control Center popup (Dash Chameleon Blurred Glass)."""
+
+    def __init__(self, shell):
+        super().__init__(shell.chameleon, title="Control Center", width=372, radius=12.0)
+        self.shell = shell
+        self._updating_sliders = False
+        self._bl_dev, self._bl_pct, self._bl_max = _read_sys_brightness()
+        self._mpris_bus = None
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.add(outer)
+
+        self.stack = Gtk.Stack()
+        self.stack.set_transition_type(Gtk.StackTransitionType.SLIDE_LEFT_RIGHT)
+        self.stack.set_transition_duration(160)
+        self.stack.set_vhomogeneous(False)
+        outer.pack_start(self.stack, True, True, 0)
+
+        self.stack.add_named(self._build_main_page(), "main")
+        self.stack.add_named(self._build_wifi_page(), "wifi")
+        self.stack.add_named(self._build_bt_page(), "bluetooth")
+        self.stack.add_named(self._build_audio_page(), "audio")
+        self.stack.add_named(self._build_power_page(), "power")
+
+        # Bottom footer strip: Battery + Settings + Power
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        footer.get_style_context().add_class("cc-footer")
+
+        self.bat_lbl = Gtk.Label(label="Power", xalign=0)
+        self.bat_lbl.get_style_context().add_class("cc-dim")
+        footer.pack_start(self.bat_lbl, True, True, 0)
+
+        btn_settings = Gtk.Button()
+        btn_settings.get_style_context().add_class("cc-icon-btn")
+        btn_settings.set_tooltip_text("System Settings")
+        ic_s = Gtk.Image.new_from_icon_name("emblem-system-symbolic", Gtk.IconSize.MENU)
+        ic_s.set_pixel_size(16)
+        btn_settings.add(ic_s)
+        btn_settings.connect("clicked", lambda *_: self._launch_and_hide(["/opt/unity-7.8/bin/unity-control-center"]))
+        footer.pack_end(btn_settings, False, False, 0)
+
+        btn_power = Gtk.Button()
+        btn_power.get_style_context().add_class("cc-icon-btn")
+        btn_power.set_tooltip_text("Power & Session")
+        ic_p = Gtk.Image.new_from_icon_name("system-shutdown-symbolic", Gtk.IconSize.MENU)
+        ic_p.set_pixel_size(16)
+        btn_power.add(ic_p)
+        btn_power.connect("clicked", lambda *_: self.stack.set_visible_child_name("power"))
+        footer.pack_end(btn_power, False, False, 0)
+
+        outer.pack_end(footer, False, False, 0)
+
+    def _launch_and_hide(self, cmd):
+        self.hide()
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def _make_split_tile(self, icon_name, title, subtitle, on_toggle, on_expand):
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        btn_main = Gtk.Button()
+        btn_main.get_style_context().add_class("cc-tile")
+        btn_main.get_style_context().add_class("cc-split-main")
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        vb.set_halign(Gtk.Align.START)
+        hb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        img = Gtk.Image.new_from_icon_name(icon_name, Gtk.IconSize.MENU)
+        img.set_pixel_size(16)
+        hb.pack_start(img, False, False, 0)
+        tl = Gtk.Label(label=title, xalign=0)
+        hb.pack_start(tl, False, False, 0)
+        vb.pack_start(hb, False, False, 0)
+        sl = Gtk.Label(label=subtitle, xalign=0)
+        sl.set_ellipsize(Pango.EllipsizeMode.END)
+        sl.set_max_width_chars(12)
+        sl.get_style_context().add_class("cc-dim")
+        sl.set_markup(f"<small>{GLib.markup_escape_text(subtitle)}</small>")
+        vb.pack_start(sl, False, False, 0)
+        btn_main.add(vb)
+        btn_main.connect("clicked", lambda *_: on_toggle())
+        box.pack_start(btn_main, True, True, 0)
+
+        btn_arr = Gtk.Button(label="›")
+        btn_arr.get_style_context().add_class("cc-tile")
+        btn_arr.get_style_context().add_class("cc-split-arrow")
+        btn_arr.connect("clicked", lambda *_: on_expand())
+        box.pack_start(btn_arr, False, False, 0)
+        return box, btn_main, btn_arr, sl
+
+    def _make_simple_tile(self, icon_name, title, subtitle, on_click):
+        btn = Gtk.Button()
+        btn.get_style_context().add_class("cc-tile")
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        vb.set_halign(Gtk.Align.START)
+        hb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        img = Gtk.Image.new_from_icon_name(icon_name, Gtk.IconSize.MENU)
+        img.set_pixel_size(16)
+        hb.pack_start(img, False, False, 0)
+        hb.pack_start(Gtk.Label(label=title, xalign=0), False, False, 0)
+        vb.pack_start(hb, False, False, 0)
+        sl = Gtk.Label(xalign=0)
+        sl.set_ellipsize(Pango.EllipsizeMode.END)
+        sl.set_max_width_chars(15)
+        sl.get_style_context().add_class("cc-dim")
+        sl.set_markup(f"<small>{GLib.markup_escape_text(subtitle)}</small>")
+        vb.pack_start(sl, False, False, 0)
+        btn.add(vb)
+        btn.connect("clicked", lambda *_: on_click())
+        return btn, sl
+
+    def _set_tile_active(self, widgets, active):
+        for w in widgets:
+            sc = w.get_style_context()
+            if active:
+                sc.add_class("cc-active")
+            else:
+                sc.remove_class("cc-active")
+
+    def _build_main_page(self):
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        vb.set_border_width(14)
+
+        # Quick Toggles Grid (2 columns x 3 rows — crisp spacious Dash pills)
+        grid = Gtk.Grid()
+        grid.set_row_spacing(8)
+        grid.set_column_spacing(8)
+        grid.set_column_homogeneous(True)
+
+        w_box, self.wifi_btn, self.wifi_arr, self.wifi_sub = self._make_split_tile(
+            "network-wireless-symbolic", "Wi-Fi", "Checking…",
+            self._toggle_wifi, self._open_wifi_page,
+        )
+        b_box, self.bt_btn, self.bt_arr, self.bt_sub = self._make_split_tile(
+            "bluetooth-active-symbolic", "Bluetooth", "Checking…",
+            self._toggle_bt, self._open_bt_page,
+        )
+        self.dnd_btn, self.dnd_sub = self._make_simple_tile(
+            "notifications-disabled-symbolic", "Do Not Disturb", "Off",
+            self._toggle_dnd,
+        )
+        self.pwr_btn, self.pwr_sub = self._make_simple_tile(
+            "speedometer-symbolic", "Power Mode", "Balanced",
+            self._cycle_power_profile,
+        )
+        self.fn_btn, self.fn_sub = self._make_simple_tile(
+            "input-keyboard-symbolic", "Fn-Lock", "Media Keys",
+            self._toggle_fnlock,
+        )
+        self.clip_btn, _ = self._make_simple_tile(
+            "edit-paste-symbolic", "Clipboard", "History & Emoji",
+            lambda: self._launch_and_hide(["/usr/bin/python3", "/opt/unity-7.8/libexec/unity-78-clipboard-emoji", "--clipboard"]),
+        )
+
+        grid.attach(w_box, 0, 0, 1, 1)
+        grid.attach(b_box, 1, 0, 1, 1)
+        grid.attach(self.dnd_btn, 0, 1, 1, 1)
+        grid.attach(self.pwr_btn, 1, 1, 1, 1)
+        grid.attach(self.fn_btn, 0, 2, 1, 1)
+        grid.attach(self.clip_btn, 1, 2, 1, 1)
+        vb.pack_start(grid, False, False, 0)
+
+        # Sliders Section (Brightness + Volume — single clean icon per slider!)
+        sliders = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        sliders.get_style_context().add_class("cc-section")
+
+        # Brightness
+        b_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        b_ic = Gtk.Image.new_from_icon_name("display-brightness-symbolic", Gtk.IconSize.MENU)
+        b_ic.set_pixel_size(16)
+        b_row.pack_start(b_ic, False, False, 2)
+        self.br_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 5, 100, 1)
+        self.br_scale.set_draw_value(False)
+        self.br_scale.set_value(self._bl_pct)
+        self.br_scale.get_style_context().add_class("mua-slider")
+        self.br_scale.connect("value-changed", self._on_brightness_changed)
+        b_row.pack_start(self.br_scale, True, True, 0)
+        self.br_lbl = Gtk.Label(label=f"{self._bl_pct}%", xalign=1)
+        self.br_lbl.set_width_chars(4)
+        self.br_lbl.get_style_context().add_class("cc-dim")
+        b_row.pack_start(self.br_lbl, False, False, 0)
+        sliders.pack_start(b_row, False, False, 0)
+
+        # Volume
+        v_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.vol_mute_btn = Gtk.Button()
+        self.vol_mute_btn.get_style_context().add_class("cc-icon-btn")
+        self.vol_mute_btn.set_tooltip_text("Mute / Unmute")
+        self.vol_ic = Gtk.Image.new_from_icon_name("audio-volume-high-symbolic", Gtk.IconSize.MENU)
+        self.vol_ic.set_pixel_size(16)
+        self.vol_mute_btn.add(self.vol_ic)
+        self.vol_mute_btn.connect("clicked", self._on_mute_clicked)
+        v_row.pack_start(self.vol_mute_btn, False, False, 0)
+
+        self.vol_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+        self.vol_scale.set_draw_value(False)
+        self.vol_scale.set_value(50)
+        self.vol_scale.get_style_context().add_class("mua-slider")
+        self.vol_scale.connect("value-changed", self._on_volume_changed)
+        v_row.pack_start(self.vol_scale, True, True, 0)
+
+        self.vol_lbl = Gtk.Label(label="50%", xalign=1)
+        self.vol_lbl.set_width_chars(4)
+        self.vol_lbl.get_style_context().add_class("cc-dim")
+        v_row.pack_start(self.vol_lbl, False, False, 0)
+
+        btn_out = Gtk.Button(label="›")
+        btn_out.get_style_context().add_class("cc-icon-btn")
+        btn_out.set_tooltip_text("Audio Output Devices")
+        btn_out.connect("clicked", lambda *_: self._open_audio_page())
+        v_row.pack_start(btn_out, False, False, 0)
+        sliders.pack_start(v_row, False, False, 0)
+
+        vb.pack_start(sliders, False, False, 0)
+
+        # Live Media Card (hidden unless MPRIS2 active)
+        self.media_card = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.media_card.get_style_context().add_class("cc-section")
+        self.media_card.set_no_show_all(True)
+
+        m_ic = Gtk.Image.new_from_icon_name("audio-x-generic-symbolic", Gtk.IconSize.DND)
+        m_ic.set_pixel_size(24)
+        self.media_card.pack_start(m_ic, False, False, 2)
+
+        m_txt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        self.media_title = Gtk.Label(label="", xalign=0)
+        self.media_title.set_ellipsize(Pango.EllipsizeMode.END)
+        self.media_title.set_max_width_chars(20)
+        self.media_artist = Gtk.Label(label="", xalign=0)
+        self.media_artist.set_ellipsize(Pango.EllipsizeMode.END)
+        self.media_artist.set_max_width_chars(22)
+        self.media_artist.get_style_context().add_class("cc-dim")
+        m_txt.pack_start(self.media_title, False, False, 0)
+        m_txt.pack_start(self.media_artist, False, False, 0)
+        self.media_card.pack_start(m_txt, True, True, 0)
+
+        m_ctrl = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        for icon, method in (
+            ("media-skip-backward-symbolic", "Previous"),
+            ("media-playback-pause-symbolic", "PlayPause"),
+            ("media-skip-forward-symbolic", "Next"),
+        ):
+            b = Gtk.Button()
+            b.get_style_context().add_class("cc-icon-btn")
+            im = Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.MENU)
+            im.set_pixel_size(15)
+            b.add(im)
+            if method == "PlayPause":
+                self.media_play_img = im
+            b.connect("clicked", lambda _w, m=method: self._on_mpris_btn(m))
+            m_ctrl.pack_start(b, False, False, 0)
+        self.media_card.pack_end(m_ctrl, False, False, 0)
+        vb.pack_start(self.media_card, False, False, 0)
+
+        return vb
+
+    def _subpage_header(self, title, on_refresh=None):
+        hb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        back = Gtk.Button(label="←")
+        back.get_style_context().add_class("cc-icon-btn")
+        back.connect("clicked", lambda *_: self.stack.set_visible_child_name("main"))
+        hb.pack_start(back, False, False, 0)
+        lbl = Gtk.Label(xalign=0)
+        lbl.set_markup(f"<b>{GLib.markup_escape_text(title)}</b>")
+        hb.pack_start(lbl, True, True, 0)
+        if on_refresh:
+            ref = Gtk.Button()
+            ref.get_style_context().add_class("cc-icon-btn")
+            im = Gtk.Image.new_from_icon_name("view-refresh-symbolic", Gtk.IconSize.MENU)
+            im.set_pixel_size(15)
+            ref.add(im)
+            ref.connect("clicked", lambda *_: on_refresh())
+            hb.pack_end(ref, False, False, 0)
+        return hb
+
+    def _build_wifi_page(self):
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        vb.set_border_width(14)
+        vb.pack_start(self._subpage_header("Wi-Fi Networks", on_refresh=self._populate_wifi), False, False, 0)
+
+        self.wifi_pass_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.wifi_pass_box.set_no_show_all(True)
+        self.wifi_pass_entry = Gtk.Entry()
+        self.wifi_pass_entry.set_visibility(False)
+        self.wifi_pass_entry.set_placeholder_text("Enter Wi-Fi password…")
+        self.wifi_pass_entry.get_style_context().add_class("cc-pass")
+        self.wifi_pass_entry.connect("activate", lambda *_: self._submit_wifi_pass())
+        self.wifi_pass_box.pack_start(self.wifi_pass_entry, True, True, 0)
+        ok_b = Gtk.Button(label="Connect")
+        ok_b.get_style_context().add_class("mua-btn")
+        ok_b.get_style_context().add_class("mua-btn-accent")
+        ok_b.connect("clicked", lambda *_: self._submit_wifi_pass())
+        self.wifi_pass_box.pack_start(ok_b, False, False, 0)
+        vb.pack_start(self.wifi_pass_box, False, False, 0)
+        self._pending_ssid = None
+
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sw.set_min_content_height(220)
+        sw.set_max_content_height(260)
+        self.wifi_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        sw.add(self.wifi_list)
+        vb.pack_start(sw, True, True, 0)
+        return vb
+
+    def _build_bt_page(self):
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        vb.set_border_width(14)
+        vb.pack_start(self._subpage_header("Bluetooth Devices", on_refresh=self._populate_bt), False, False, 0)
+
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sw.set_min_content_height(200)
+        sw.set_max_content_height(240)
+        self.bt_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        sw.add(self.bt_list)
+        vb.pack_start(sw, True, True, 0)
+
+        pair_b = Gtk.Button(label="Pair New Device…")
+        pair_b.get_style_context().add_class("mua-btn")
+        pair_b.connect("clicked", lambda *_: self._launch_and_hide(["/opt/unity-7.8/bin/unity-bluetooth-wizard"]))
+        vb.pack_end(pair_b, False, False, 0)
+        return vb
+
+    def _build_audio_page(self):
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        vb.set_border_width(14)
+        vb.pack_start(self._subpage_header("Audio Output", on_refresh=self._populate_audio), False, False, 0)
+        self.audio_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        vb.pack_start(self.audio_list, True, True, 0)
+        return vb
+
+    def _build_power_page(self):
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        vb.set_border_width(14)
+        vb.pack_start(self._subpage_header("Power & Session"), False, False, 0)
+
+        grid = Gtk.Grid()
+        grid.set_row_spacing(12)
+        grid.set_column_spacing(14)
+        grid.set_halign(Gtk.Align.CENTER)
+
+        actions = [
+            ("Lock", "system-lock-screen-symbolic", lambda: self._session_action("lock")),
+            ("Suspend", "media-playback-pause-symbolic", lambda: self._session_action("suspend")),
+            ("Log Out", "system-log-out-symbolic", lambda: self._session_action("logout")),
+            ("Restart", "view-refresh-symbolic", lambda: self._session_action("reboot")),
+            ("Shut Down", "system-shutdown-symbolic", lambda: self._session_action("poweroff")),
+        ]
+        for idx, (lbl, ic, cb) in enumerate(actions):
+            grid.attach(MuaActionCircle(lbl, ic, on_click=cb), idx % 3, idx // 3, 1, 1)
+
+        vb.pack_start(grid, True, True, 4)
+        return vb
+
+    def _session_action(self, action):
+        self.hide()
+        if action == "lock":
+            subprocess.Popen(["loginctl", "lock-session"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        elif action == "suspend":
+            subprocess.Popen(["systemctl", "suspend"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        elif action == "reboot":
+            subprocess.Popen(["systemctl", "reboot"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        elif action == "poweroff":
+            subprocess.Popen(["systemctl", "poweroff"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        elif action == "logout":
+            subprocess.Popen(["/opt/unity-7.8/libexec/unity-78-session-manager", "--logout"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def refresh_ui(self):
+        self.stack.set_visible_child_name("main")
+        self.wifi_pass_box.hide()
+        self._pinned = False
+
+        # Brightness
+        self._bl_dev, self._bl_pct, self._bl_max = _read_sys_brightness()
+        self._updating_sliders = True
+        self.br_scale.set_value(self._bl_pct)
+        self.br_lbl.set_text(f"{self._bl_pct}%")
+
+        # Volume
+        vol, muted = _read_volume()
+        self.vol_scale.set_value(vol)
+        self.vol_lbl.set_text("Mute" if muted else f"{vol}%")
+        self.vol_ic.set_from_icon_name(
+            "audio-volume-muted-symbolic" if (muted or vol == 0) else (
+                "audio-volume-low-symbolic" if vol < 35 else (
+                    "audio-volume-medium-symbolic" if vol < 70 else "audio-volume-high-symbolic"
+                )
+            ),
+            Gtk.IconSize.MENU,
+        )
+        self._updating_sliders = False
+
+        # Wi-Fi
+        wifi_on, net_kind, ssid = _read_network_summary()
+        self._set_tile_active((self.wifi_btn, self.wifi_arr), wifi_on or net_kind == "ethernet")
+        self.wifi_sub.set_markup(f"<small>{GLib.markup_escape_text(ssid)}</small>")
+
+        # Bluetooth
+        bt_on, bt_txt = _read_bt_summary()
+        self._set_tile_active((self.bt_btn, self.bt_arr), bt_on)
+        self.bt_sub.set_markup(f"<small>{GLib.markup_escape_text(bt_txt)}</small>")
+
+        # DND
+        dnd = self.shell.dnd
+        self._set_tile_active((self.dnd_btn,), dnd)
+        self.dnd_sub.set_markup(f"<small>{'Silenced' if dnd else 'Off'}</small>")
+
+        # Power Profile
+        prof = _read_power_profile()
+        self._set_tile_active((self.pwr_btn,), prof == "performance")
+        self.pwr_sub.set_markup(f"<small>{GLib.markup_escape_text(prof.replace('-', ' ').title())}</small>")
+
+        # Fn-Lock
+        fn_locked = os.path.isfile(FNLOCK_FILE)
+        self._set_tile_active((self.fn_btn,), fn_locked)
+        self.fn_sub.set_markup(f"<small>{'Function F1-F12' if fn_locked else 'Media Keys'}</small>")
+
+        # Battery footer
+        has_bat, bat_pct, bat_st = _read_battery()
+        if has_bat:
+            self.bat_lbl.set_markup(f"<small>Battery {bat_pct}% • {GLib.markup_escape_text(bat_st)}</small>")
+        else:
+            self.bat_lbl.set_markup("<small>AC Power</small>")
+
+        # MPRIS2 Media
+        mpris = _read_mpris()
+        if mpris:
+            bus_n, status, title, artist = mpris
+            self._mpris_bus = bus_n
+            self.media_title.set_text(title)
+            self.media_artist.set_text(artist or status)
+            self.media_play_img.set_from_icon_name(
+                "media-playback-pause-symbolic" if status == "Playing" else "media-playback-start-symbolic",
+                Gtk.IconSize.MENU,
+            )
+            self.media_card.show_all()
+        else:
+            self._mpris_bus = None
+            self.media_card.hide()
+
+    def _on_brightness_changed(self, sc):
+        v = int(round(sc.get_value()))
+        self.br_lbl.set_text(f"{v}%")
+        if not self._updating_sliders:
+            _set_sys_brightness(self._bl_dev, v, self._bl_max)
+
+    def _on_volume_changed(self, sc):
+        v = int(round(sc.get_value()))
+        self.vol_lbl.set_text(f"{v}%")
+        if not self._updating_sliders:
+            _set_volume(v)
+            GLib.timeout_add(180, self.shell.refresh_panel_state)
+
+    def _on_mute_clicked(self, _b):
+        _toggle_mute()
+        GLib.timeout_add(160, lambda: (self.refresh_ui(), self.shell.refresh_panel_state(), False)[2])
+
+    def _on_mpris_btn(self, method):
+        if self._mpris_bus:
+            _mpris_cmd(self._mpris_bus, method)
+            GLib.timeout_add(250, lambda: (self.refresh_ui(), False)[1])
+
+    def _toggle_wifi(self):
+        wifi_on, _, _ = _read_network_summary()
+        subprocess.Popen(["nmcli", "radio", "wifi", "off" if wifi_on else "on"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        GLib.timeout_add(500, lambda: (self.refresh_ui(), self.shell.refresh_panel_state(), False)[2])
+
+    def _toggle_bt(self):
+        bt_on, _ = _read_bt_summary()
+        subprocess.Popen(["bluetoothctl", "power", "off" if bt_on else "on"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        GLib.timeout_add(500, lambda: (self.refresh_ui(), self.shell.refresh_panel_state(), False)[2])
+
+    def _toggle_dnd(self):
+        self.shell.set_dnd(not self.shell.dnd)
+        self.refresh_ui()
+
+    def _cycle_power_profile(self):
+        cur = _read_power_profile()
+        order = ["power-saver", "balanced", "performance"]
+        nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else "balanced"
+        subprocess.Popen(["powerprofilesctl", "set", nxt], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        GLib.timeout_add(250, lambda: (self.refresh_ui(), False)[1])
+
+    def _toggle_fnlock(self):
+        os.makedirs(os.path.dirname(FNLOCK_FILE), exist_ok=True)
+        if os.path.isfile(FNLOCK_FILE):
+            try:
+                os.unlink(FNLOCK_FILE)
+            except Exception:
+                pass
+        else:
+            open(FNLOCK_FILE, "w").write("1\n")
+        self.refresh_ui()
+
+    def _open_wifi_page(self):
+        self.stack.set_visible_child_name("wifi")
+        self._populate_wifi()
+
+    def _populate_wifi(self):
+        for c in self.wifi_list.get_children():
+            self.wifi_list.remove(c)
+        lbl = Gtk.Label(label="Scanning networks…", xalign=0)
+        lbl.get_style_context().add_class("cc-dim")
+        self.wifi_list.pack_start(lbl, False, False, 4)
+        self.wifi_list.show_all()
+
+        def worker():
+            rc, out = _run(["nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list", "--rescan", "auto"], timeout=6)
+            nets = []
+            seen = set()
+            if rc == 0:
+                for line in out.splitlines():
+                    parts = line.split(":")
+                    if len(parts) >= 4:
+                        in_use = parts[0].strip() == "*"
+                        ssid = parts[1].strip()
+                        sig = parts[2].strip()
+                        sec = parts[3].strip()
+                        if ssid and ssid not in seen:
+                            seen.add(ssid)
+                            nets.append((in_use, ssid, sig, sec))
+            nets.sort(key=lambda x: (not x[0], -(int(x[2]) if x[2].isdigit() else 0)))
+            GLib.idle_add(self._render_wifi, nets[:14])
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _render_wifi(self, nets):
+        for c in self.wifi_list.get_children():
+            self.wifi_list.remove(c)
+        if not nets:
+            l = Gtk.Label(label="No Wi-Fi networks found", xalign=0)
+            l.get_style_context().add_class("cc-dim")
+            self.wifi_list.pack_start(l, False, False, 4)
+        for in_use, ssid, sig, sec in nets:
+            b = Gtk.Button()
+            b.get_style_context().add_class("cc-row-btn")
+            if in_use:
+                b.get_style_context().add_class("cc-connected")
+            hb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            im = Gtk.Image.new_from_icon_name("network-wireless-symbolic", Gtk.IconSize.MENU)
+            im.set_pixel_size(15)
+            hb.pack_start(im, False, False, 0)
+            tl = Gtk.Label(label=ssid, xalign=0)
+            tl.set_ellipsize(Pango.EllipsizeMode.END)
+            hb.pack_start(tl, True, True, 0)
+            st = Gtk.Label(label=("Connected" if in_use else f"{sig}%"))
+            st.get_style_context().add_class("cc-dim")
+            hb.pack_end(st, False, False, 0)
+            b.add(hb)
+            b.connect("clicked", lambda _w, s=ssid, u=in_use, k=sec: self._wifi_click(s, u, k))
+            self.wifi_list.pack_start(b, False, False, 0)
+        self.wifi_list.show_all()
+
+    def _wifi_click(self, ssid, in_use, sec):
+        if in_use:
+            subprocess.Popen(["nmcli", "con", "down", ssid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            GLib.timeout_add(700, self._populate_wifi)
+            return
+        # Try saved connection first; if secured & unsaved, show inline password field
+        rc, _ = _run(["nmcli", "con", "up", ssid], timeout=3.5)
+        if rc == 0:
+            GLib.timeout_add(400, lambda: (self._populate_wifi(), self.shell.refresh_panel_state(), False)[2])
+        elif sec and sec != "--":
+            self._pending_ssid = ssid
+            self._pinned = True
+            self.wifi_pass_entry.set_text("")
+            self.wifi_pass_entry.set_placeholder_text(f"Password for {ssid}…")
+            self.wifi_pass_box.show_all()
+            self.wifi_pass_entry.grab_focus()
+        else:
+            subprocess.Popen(["nmcli", "dev", "wifi", "connect", ssid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            GLib.timeout_add(1200, self._populate_wifi)
+
+    def _submit_wifi_pass(self):
+        ssid = self._pending_ssid
+        pwd = self.wifi_pass_entry.get_text()
+        self.wifi_pass_box.hide()
+        self._pinned = False
+        if ssid and pwd:
+            subprocess.Popen(["nmcli", "dev", "wifi", "connect", ssid, "password", pwd],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            GLib.timeout_add(1600, lambda: (self._populate_wifi(), self.shell.refresh_panel_state(), False)[2])
+
+    def _open_bt_page(self):
+        self.stack.set_visible_child_name("bluetooth")
+        self._populate_bt()
+
+    def _populate_bt(self):
+        for c in self.bt_list.get_children():
+            self.bt_list.remove(c)
+
+        def worker():
+            rc, out = _run(["bluetoothctl", "devices"], timeout=2)
+            rc_c, out_c = _run(["bluetoothctl", "devices", "Connected"], timeout=2)
+            connected = set()
+            if rc_c == 0:
+                for line in out_c.splitlines():
+                    p = line.split(" ", 2)
+                    if len(p) >= 2:
+                        connected.add(p[1])
+            devs = []
+            if rc == 0:
+                for line in out.splitlines():
+                    p = line.split(" ", 2)
+                    if len(p) == 3 and p[0] == "Device":
+                        devs.append((p[1] in connected, p[1], p[2]))
+            devs.sort(key=lambda x: not x[0])
+            GLib.idle_add(self._render_bt, devs)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _render_bt(self, devs):
+        for c in self.bt_list.get_children():
+            self.bt_list.remove(c)
+        if not devs:
+            l = Gtk.Label(label="No paired Bluetooth devices", xalign=0)
+            l.get_style_context().add_class("cc-dim")
+            self.bt_list.pack_start(l, False, False, 4)
+        for is_conn, mac, name in devs:
+            b = Gtk.Button()
+            b.get_style_context().add_class("cc-row-btn")
+            if is_conn:
+                b.get_style_context().add_class("cc-connected")
+            hb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            im = Gtk.Image.new_from_icon_name("bluetooth-active-symbolic", Gtk.IconSize.MENU)
+            im.set_pixel_size(15)
+            hb.pack_start(im, False, False, 0)
+            tl = Gtk.Label(label=name, xalign=0)
+            tl.set_ellipsize(Pango.EllipsizeMode.END)
+            hb.pack_start(tl, True, True, 0)
+            st = Gtk.Label(label="Connected" if is_conn else "Connect")
+            st.get_style_context().add_class("cc-dim")
+            hb.pack_end(st, False, False, 0)
+            b.add(hb)
+            b.connect("clicked", lambda _w, m=mac, c=is_conn: (
+                subprocess.Popen(["bluetoothctl", "disconnect" if c else "connect", m],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
+                GLib.timeout_add(1200, lambda: (self._populate_bt(), self.refresh_ui(), False)[2]),
+            ))
+            self.bt_list.pack_start(b, False, False, 0)
+        self.bt_list.show_all()
+
+    def _open_audio_page(self):
+        self.stack.set_visible_child_name("audio")
+        self._populate_audio()
+
+    def _populate_audio(self):
+        for c in self.audio_list.get_children():
+            self.audio_list.remove(c)
+        rc, out = _run(["wpctl", "status"], timeout=2)
+        sinks = []
+        in_sinks = False
+        if rc == 0:
+            for line in out.splitlines():
+                if "Sinks:" in line:
+                    in_sinks = True
+                    continue
+                if in_sinks:
+                    if not line.strip() or ("Sources:" in line) or ("Filters:" in line) or ("Streams:" in line) or ("Video" in line):
+                        break
+                    m = re.search(r"(\*?)\s*(\d+)\.\s+([^[]+)", line)
+                    if m:
+                        sinks.append((m.group(1) == "*", m.group(2), m.group(3).strip()))
+        for active, sid, name in sinks:
+            b = Gtk.Button()
+            b.get_style_context().add_class("cc-row-btn")
+            if active:
+                b.get_style_context().add_class("cc-connected")
+            hb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            im = Gtk.Image.new_from_icon_name("audio-card-symbolic", Gtk.IconSize.MENU)
+            im.set_pixel_size(15)
+            hb.pack_start(im, False, False, 0)
+            tl = Gtk.Label(label=name, xalign=0)
+            tl.set_ellipsize(Pango.EllipsizeMode.END)
+            hb.pack_start(tl, True, True, 0)
+            b.add(hb)
+            b.connect("clicked", lambda _w, i=sid: (
+                subprocess.Popen(["wpctl", "set-default", i], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
+                GLib.timeout_add(250, self._populate_audio),
+            ))
+            self.audio_list.pack_start(b, False, False, 0)
+        self.audio_list.show_all()
+
+
+class NotificationCalendarPopup(BaseGlassPopup):
+    """Unified Notification Feed & Interactive Calendar popup (Dash Chameleon Blurred Glass)."""
+
+    def __init__(self, shell):
+        super().__init__(shell.chameleon, title="Notifications & Calendar", width=372, radius=12.0)
+        self.shell = shell
+        today = datetime.date.today()
+        self._cal_year = today.year
+        self._cal_month = today.month
+        self._selected_day = today
+
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        vb.set_border_width(14)
+        self.add(vb)
+
+        # 1. Notifications Section
+        n_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        n_title = Gtk.Label(xalign=0)
+        n_title.set_markup("<b>Notifications</b>")
+        n_hdr.pack_start(n_title, True, True, 0)
+
+        self.dnd_chip = Gtk.Button(label="DND")
+        self.dnd_chip.get_style_context().add_class("cc-icon-btn")
+        self.dnd_chip.connect("clicked", lambda *_: (self.shell.set_dnd(not self.shell.dnd), self.refresh_ui()))
+        n_hdr.pack_start(self.dnd_chip, False, False, 0)
+
+        btn_clear = Gtk.Button(label="Clear all")
+        btn_clear.get_style_context().add_class("cc-icon-btn")
+        btn_clear.connect("clicked", lambda *_: (self.shell.clear_notifications(), self.refresh_ui()))
+        n_hdr.pack_start(btn_clear, False, False, 0)
+        vb.pack_start(n_hdr, False, False, 0)
+
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sw.set_min_content_height(110)
+        sw.set_max_content_height(210)
+        self.notif_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        sw.add(self.notif_box)
+        vb.pack_start(sw, False, False, 0)
+
+        # 2. Interactive Calendar Section
+        cal_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        cal_card.get_style_context().add_class("cc-section")
+
+        top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        clk_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.clock_big = Gtk.Label(label="", xalign=0)
+        self.clock_big.get_style_context().add_class("cc-clock-big")
+        self.date_sub = Gtk.Label(label="", xalign=0)
+        self.date_sub.get_style_context().add_class("cc-dim")
+        clk_col.pack_start(self.clock_big, False, False, 0)
+        clk_col.pack_start(self.date_sub, False, False, 0)
+        top_row.pack_start(clk_col, True, True, 0)
+
+        btn_today = Gtk.Button(label="Today")
+        btn_today.get_style_context().add_class("mua-btn")
+        btn_today.set_valign(Gtk.Align.CENTER)
+        btn_today.connect("clicked", self._jump_today)
+        top_row.pack_end(btn_today, False, False, 0)
+        cal_card.pack_start(top_row, False, False, 0)
+
+        nav = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        b_prev = Gtk.Button(label="‹")
+        b_prev.get_style_context().add_class("cc-icon-btn")
+        b_prev.connect("clicked", lambda *_: self._shift_month(-1))
+        self.month_lbl = Gtk.Label(xalign=0.5)
+        b_next = Gtk.Button(label="›")
+        b_next.get_style_context().add_class("cc-icon-btn")
+        b_next.connect("clicked", lambda *_: self._shift_month(1))
+        nav.pack_start(b_prev, False, False, 0)
+        nav.pack_start(self.month_lbl, True, True, 0)
+        nav.pack_start(b_next, False, False, 0)
+        cal_card.pack_start(nav, False, False, 0)
+
+        self.cal_grid = Gtk.Grid()
+        self.cal_grid.set_row_spacing(3)
+        self.cal_grid.set_column_spacing(3)
+        self.cal_grid.set_column_homogeneous(True)
+        cal_card.pack_start(self.cal_grid, False, False, 0)
+
+        vb.pack_start(cal_card, False, False, 0)
+
+        GLib.timeout_add_seconds(1, self._tick_clock)
+
+    def _tick_clock(self):
+        if self.get_visible():
+            now = datetime.datetime.now()
+            self.clock_big.set_text(now.strftime("%-I:%M:%S %p"))
+            self.date_sub.set_text(now.strftime("%A, %B %-d, %Y"))
+        return True
+
+    def _jump_today(self, _b=None):
+        t = datetime.date.today()
+        self._cal_year, self._cal_month, self._selected_day = t.year, t.month, t
+        self._rebuild_calendar()
+
+    def _shift_month(self, delta):
+        m = self._cal_month + delta
+        y = self._cal_year
+        if m < 1:
+            m = 12
+            y -= 1
+        elif m > 12:
+            m = 1
+            y += 1
+        self._cal_year, self._cal_month = y, m
+        self._rebuild_calendar()
+
+    def _rebuild_calendar(self):
+        for c in self.cal_grid.get_children():
+            self.cal_grid.remove(c)
+        self.month_lbl.set_markup(f"<b>{calendar.month_name[self._cal_month]} {self._cal_year}</b>")
+
+        for col, dname in enumerate(["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"]):
+            l = Gtk.Label(label=dname)
+            l.get_style_context().add_class("cc-dim")
+            l.set_markup(f"<small>{dname}</small>")
+            self.cal_grid.attach(l, col, 0, 1, 1)
+
+        today = datetime.date.today()
+        cal = calendar.Calendar(firstweekday=6)
+        weeks = cal.monthdatescalendar(self._cal_year, self._cal_month)
+        for r_idx, week in enumerate(weeks, start=1):
+            for c_idx, day in enumerate(week):
+                b = Gtk.Button(label=str(day.day))
+                sc = b.get_style_context()
+                sc.add_class("cc-cal-day")
+                if day.month != self._cal_month:
+                    sc.add_class("cc-cal-muted")
+                if day == today:
+                    sc.add_class("cc-cal-today")
+                elif day == self._selected_day:
+                    sc.add_class("cc-cal-selected")
+                b.connect("clicked", lambda _w, d=day: (setattr(self, "_selected_day", d), self._rebuild_calendar()))
+                self.cal_grid.attach(b, c_idx, r_idx, 1, 1)
+        self.cal_grid.show_all()
+
+    def refresh_ui(self):
+        now = datetime.datetime.now()
+        self.clock_big.set_text(now.strftime("%-I:%M:%S %p"))
+        self.date_sub.set_text(now.strftime("%A, %B %-d, %Y"))
+
+        sc = self.dnd_chip.get_style_context()
+        if self.shell.dnd:
+            sc.add_class("cc-active")
+            self.dnd_chip.set_label("DND On")
+        else:
+            sc.remove_class("cc-active")
+            self.dnd_chip.set_label("DND")
+
+        for c in self.notif_box.get_children():
+            self.notif_box.remove(c)
+
+        if not self.shell.notifications:
+            empty = Gtk.Label(label="No new notifications")
+            empty.get_style_context().add_class("cc-dim")
+            empty.set_margin_top(26)
+            empty.set_margin_bottom(26)
+            self.notif_box.pack_start(empty, True, True, 0)
+        else:
+            for item in list(self.shell.notifications):
+                card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                card.get_style_context().add_class("cc-notif-card")
+                top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                app_l = Gtk.Label(xalign=0)
+                age = int(max(0, time.time() - item["ts"]))
+                age_s = "now" if age < 60 else (f"{age // 60}m ago" if age < 3600 else f"{age // 3600}h ago")
+                app_l.set_markup(
+                    f"<small><b>{GLib.markup_escape_text(item['app'])}</b> · {age_s}</small>"
+                )
+                app_l.get_style_context().add_class("cc-dim")
+                top.pack_start(app_l, True, True, 0)
+
+                x_btn = Gtk.Button(label="×")
+                x_btn.get_style_context().add_class("cc-icon-btn")
+                x_btn.connect("clicked", lambda _w, nid=item["id"]: (self.shell.dismiss_notification(nid), self.refresh_ui()))
+                top.pack_end(x_btn, False, False, 0)
+                card.pack_start(top, False, False, 0)
+
+                if item["summary"]:
+                    sl = Gtk.Label(label=item["summary"], xalign=0)
+                    sl.set_line_wrap(True)
+                    sl.set_max_width_chars(38)
+                    card.pack_start(sl, False, False, 0)
+                if item["body"]:
+                    bl = Gtk.Label(label=item["body"], xalign=0)
+                    bl.set_line_wrap(True)
+                    bl.set_max_width_chars(40)
+                    bl.get_style_context().add_class("cc-dim")
+                    card.pack_start(bl, False, False, 0)
+                self.notif_box.pack_start(card, False, False, 0)
+
+        self.notif_box.show_all()
+        self._rebuild_calendar()
+
+
+class UnityPanelShell:
+    def __init__(self):
+        install_mua_css()
+        prov = Gtk.CssProvider()
+        prov.load_from_data(PANEL_POPUP_CSS)
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1
+        )
+
+        self.chameleon = ChameleonEngine()
+        self.dnd = os.path.isfile(DND_FILE)
+        self.notifications = []
+        self._next_nid = 1
+        self._unread = 0
+        self._bus = None
+
+        self.cc_popup = ControlCenterPopup(self)
+        self.notif_popup = NotificationCalendarPopup(self)
+
+        self._setup_dbus()
+        self._start_notification_monitor()
+        self.refresh_panel_state()
+        GLib.timeout_add_seconds(3, self.refresh_panel_state)
+
+    def _setup_dbus(self):
+        node_info = Gio.DBusNodeInfo.new_for_xml(INTROSPECTION_XML)
+
+        def on_bus_acquired(conn, _name):
+            self._bus = conn
+            conn.register_object(
+                OBJ_PATH,
+                node_info.interfaces[0],
+                self._on_dbus_call,
+                None,
+                None,
+            )
+
+        Gio.bus_own_name(
+            Gio.BusType.SESSION,
+            BUS_NAME,
+            Gio.BusNameOwnerFlags.REPLACE | Gio.BusNameOwnerFlags.ALLOW_REPLACEMENT,
+            on_bus_acquired,
+            None,
+            None,
+        )
+
+    def _on_dbus_call(self, _conn, _sender, _path, _iface, method, params, invocation):
+        if method == "ToggleControlCenter":
+            GLib.idle_add(self.toggle_control_center)
+        elif method == "ToggleNotificationCenter":
+            GLib.idle_add(self.toggle_notification_center)
+        elif method == "HideAll":
+            GLib.idle_add(self.hide_all)
+        elif method == "RequestStateSync":
+            GLib.idle_add(self.refresh_panel_state)
+        elif method == "AdjustVolume":
+            delta = params.unpack()[0]
+            vol, _ = _read_volume()
+            _set_volume(vol + delta)
+            GLib.timeout_add(160, self.refresh_panel_state)
+        invocation.return_value(None)
+
+    def toggle_control_center(self):
+        if self.notif_popup.get_visible():
+            self.notif_popup.hide()
+        if self.cc_popup.get_visible():
+            self.cc_popup.hide()
+        else:
+            self.cc_popup.refresh_ui()
+            self.cc_popup.show_anchored()
+        return False
+
+    def toggle_notification_center(self):
+        if self.cc_popup.get_visible():
+            self.cc_popup.hide()
+        if self.notif_popup.get_visible():
+            self.notif_popup.hide()
+        else:
+            self._unread = 0
+            self.notif_popup.refresh_ui()
+            self.notif_popup.show_anchored()
+            self.refresh_panel_state()
+        return False
+
+    def hide_all(self):
+        self.cc_popup.hide()
+        self.notif_popup.hide()
+        return False
+
+    def set_dnd(self, enabled):
+        self.dnd = bool(enabled)
+        os.makedirs(os.path.dirname(DND_FILE), exist_ok=True)
+        if self.dnd:
+            open(DND_FILE, "w").write("1\n")
+        elif os.path.isfile(DND_FILE):
+            try:
+                os.unlink(DND_FILE)
+            except Exception:
+                pass
+        self.refresh_panel_state()
+
+    def clear_notifications(self):
+        self.notifications.clear()
+        self._unread = 0
+        self.refresh_panel_state()
+
+    def dismiss_notification(self, nid):
+        self.notifications = [n for n in self.notifications if n["id"] != nid]
+        self._unread = min(self._unread, len(self.notifications))
+        self.refresh_panel_state()
+
+    def _add_notification(self, app, summary, body):
+        if not summary and not body:
+            return False
+        self.notifications.insert(0, {
+            "id": self._next_nid,
+            "app": app or "System",
+            "summary": summary,
+            "body": body,
+            "ts": time.time(),
+        })
+        self._next_nid += 1
+        self.notifications = self.notifications[:25]
+        if not self.notif_popup.get_visible():
+            self._unread += 1
+        else:
+            self.notif_popup.refresh_ui()
+        self.refresh_panel_state()
+        return False
+
+    def _start_notification_monitor(self):
+        """Passively monitors org.freedesktop.Notifications.Notify calls on session D-Bus."""
+        def worker():
+            try:
+                proc = subprocess.Popen(
+                    [
+                        "dbus-monitor", "--session",
+                        "type='method_call',interface='org.freedesktop.Notifications',member='Notify'",
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    bufsize=1,
+                )
+            except Exception:
+                return
+            collecting = False
+            strings = []
+            for raw in proc.stdout:
+                line = raw.strip()
+                if line.startswith("method call") and "member=Notify" in line:
+                    if collecting and len(strings) >= 4:
+                        GLib.idle_add(self._add_notification, strings[0], strings[2], strings[3])
+                    collecting = True
+                    strings = []
+                elif collecting and line.startswith('string "'):
+                    val = line[8:-1] if line.endswith('"') else line[8:]
+                    strings.append(val)
+                    if len(strings) == 4:
+                        GLib.idle_add(self._add_notification, strings[0], strings[2], strings[3])
+                        collecting = False
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def refresh_panel_state(self):
+        _, net_kind, _ = _read_network_summary()
+        vol, muted = _read_volume()
+        has_bat, bat_pct, bat_st = _read_battery()
+
+        cc_svg = _write_cc_pill_svg(net_kind, vol, muted, has_bat, bat_pct, bat_st)
+        notif_svg = _write_notif_dot_svg(self._unread, self.dnd)
+        clock_str = datetime.datetime.now().strftime("%b %-d  %-I:%M %p")
+
+        if self._bus is not None:
+            try:
+                self._bus.emit_signal(
+                    None,
+                    OBJ_PATH,
+                    IFACE_NAME,
+                    "PanelStateChanged",
+                    GLib.Variant("(sss)", (cc_svg, clock_str, notif_svg)),
+                )
+            except Exception:
+                pass
+        return True
+
+
+def main():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    UnityPanelShell()
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
