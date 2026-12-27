@@ -383,6 +383,42 @@ struct Style::Impl
 
   void DrawSide(Side s, WidgetState ws, cairo_t* cr, double w, double h)
   {
+    if (g_getenv("UNITY_AMBIANCE_PANEL") == nullptr)
+    {
+      // Modern Chameleon Glass titlebar: clear top bar to transparent so Compiz's
+      // GPU shader renders live Gaussian blur + BGHash Chameleon + dash_sheen underneath,
+      // and draw only crisp subtle glass hairlines.
+      cairo_save(cr);
+      cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+      cairo_paint(cr);
+      cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+
+      if (s == Side::TOP)
+      {
+        bool focused = (ws == WidgetState::NORMAL || ws == WidgetState::PRELIGHT || ws == WidgetState::PRESSED);
+        // Subtle 1px bright top hairline + crisp bottom divider
+        cairo_set_line_width(cr, 1.0);
+        cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, focused ? 0.22 : 0.12);
+        cairo_move_to(cr, 2.0, 1.5);
+        cairo_line_to(cr, w - 2.0, 1.5);
+        cairo_stroke(cr);
+
+        cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, focused ? 0.12 : 0.07);
+        cairo_move_to(cr, 0.0, h - 0.5);
+        cairo_line_to(cr, w, h - 0.5);
+        cairo_stroke(cr);
+      }
+      else
+      {
+        // Clean 1px translucent dark border on left/right/bottom edges
+        cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.52);
+        cairo_rectangle(cr, 0, 0, w, h);
+        cairo_fill(cr);
+      }
+      cairo_restore(cr);
+      return;
+    }
+
     gtk_style_context_save(ctx_);
     AddContextClasses(s, ws);
     gtk_render_background(ctx_, cr, 0, 0, w, h);
@@ -392,6 +428,37 @@ struct Style::Impl
 
   std::string WindowButtonFile(WindowButtonType type, WidgetState state) const
   {
+    // Unified Dash / MUA circular window controls across all traditional apps too
+    if (g_getenv("UNITY_AMBIANCE_PANEL") == nullptr)
+    {
+      std::string suffix;
+      switch (state)
+      {
+        case WidgetState::PRELIGHT:
+        case WidgetState::BACKDROP_PRELIGHT:
+          suffix = "_dash_prelight.svg";
+          break;
+        case WidgetState::PRESSED:
+        case WidgetState::BACKDROP_PRESSED:
+          suffix = "_dash_pressed.svg";
+          break;
+        case WidgetState::DISABLED:
+        case WidgetState::BACKDROP:
+          suffix = "_dash_disabled.svg";
+          break;
+        default:
+          suffix = "_dash.svg";
+          break;
+      }
+      std::string fname = WBUTTON_NAMES[unsigned(type)] + suffix;
+      for (const char* dir : {"/opt/unity-7.8/share/unity/icons/", "/usr/share/unity/icons/"})
+      {
+        std::string full = std::string(dir) + fname;
+        if (g_file_test(full.c_str(), G_FILE_TEST_EXISTS))
+          return full;
+      }
+    }
+
     auto base_filename = WBUTTON_NAMES[unsigned(type)] + WBUTTON_STATES[unsigned(state)];
     auto const& file_path = parent_->ThemedFilePath(base_filename);
 
@@ -523,14 +590,48 @@ struct Style::Impl
 
   void DrawTitle(std::string const& text, WidgetState ws, cairo_t* cr, double w, double h, nux::Rect const& bg_geo, GtkStyleContext* ctx)
   {
-    gtk_style_context_save(ctx);
-    AddContextClasses(Side::TOP, ws, ctx);
-
     auto const& layout = BuildPangoLayout(title_pango_ctx_, text);
-
     nux::Size extents;
     pango_layout_get_pixel_size(layout, &extents.width, &extents.height);
     pango_layout_set_height(layout, (h >= 0) ? h * PANGO_SCALE : -1);
+
+    if (g_getenv("UNITY_AMBIANCE_PANEL") == nullptr)
+    {
+      bool focused = (ws == WidgetState::NORMAL || ws == WidgetState::PRELIGHT || ws == WidgetState::PRESSED);
+      auto draw_crisp_white = [&]() {
+        cairo_save(cr);
+        cairo_move_to(cr, 0, 1);
+        cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, focused ? 0.55 : 0.30);
+        pango_cairo_show_layout(cr, layout);
+        cairo_move_to(cr, 0, 0);
+        cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, focused ? 0.96 : 0.60);
+        pango_cairo_show_layout(cr, layout);
+        cairo_restore(cr);
+      };
+
+      if (w >= 0 && extents.width > w)
+      {
+        double out_pixels = extents.width - w;
+        double fading_width = std::min<double>(title_fade_, out_pixels);
+        cairo_push_group(cr);
+        draw_crisp_white();
+        cairo_pop_group_to_source(cr);
+        std::shared_ptr<cairo_pattern_t> linpat(cairo_pattern_create_linear(w - fading_width, 0, w, 0),
+                                                cairo_pattern_destroy);
+        cairo_pattern_add_color_stop_rgba(linpat.get(), 0, 0, 0, 0, 1);
+        cairo_pattern_add_color_stop_rgba(linpat.get(), 1, 0, 0, 0, 0);
+        cairo_mask(cr, linpat.get());
+      }
+      else
+      {
+        pango_layout_set_width(layout, (w >= 0) ? w * PANGO_SCALE : -1);
+        draw_crisp_white();
+      }
+      return;
+    }
+
+    gtk_style_context_save(ctx);
+    AddContextClasses(Side::TOP, ws, ctx);
 
     if (w >= 0 && extents.width > w)
     {

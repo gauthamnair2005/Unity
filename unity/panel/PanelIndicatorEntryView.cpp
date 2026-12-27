@@ -56,6 +56,7 @@ PanelIndicatorEntryView::PanelIndicatorEntryView(Entry::Ptr const& proxy, int pa
   , monitor_(0)
   , opacity_(1.0f)
   , draw_active_(false)
+  , hovered_(false)
   , overlay_showing_(false)
   , disabled_(false)
   , focused_(true)
@@ -68,6 +69,8 @@ PanelIndicatorEntryView::PanelIndicatorEntryView(Entry::Ptr const& proxy, int pa
 
   InputArea::mouse_down.connect(sigc::mem_fun(this, &PanelIndicatorEntryView::OnMouseDown));
   InputArea::mouse_up.connect(sigc::mem_fun(this, &PanelIndicatorEntryView::OnMouseUp));
+  InputArea::mouse_enter.connect(sigc::mem_fun(this, &PanelIndicatorEntryView::OnMouseEnter));
+  InputArea::mouse_leave.connect(sigc::mem_fun(this, &PanelIndicatorEntryView::OnMouseLeave));
 
   if (type_ == INDICATOR)
   {
@@ -175,6 +178,24 @@ void PanelIndicatorEntryView::OnMouseUp(int x, int y, long button_flags, long ke
 
     SetOpacity(1.0f);
     QueueDraw();
+  }
+}
+
+void PanelIndicatorEntryView::OnMouseEnter(int, int, unsigned long, unsigned long)
+{
+  if (!hovered_ && !IsDisabled())
+  {
+    hovered_ = true;
+    Refresh();
+  }
+}
+
+void PanelIndicatorEntryView::OnMouseLeave(int, int, unsigned long, unsigned long)
+{
+  if (hovered_)
+  {
+    hovered_ = false;
+    Refresh();
   }
 }
 
@@ -296,11 +317,40 @@ void PanelIndicatorEntryView::DrawEntryContent(cairo_t *cr, unsigned int width, 
   gtk_style_context_add_class(style_context, GTK_STYLE_CLASS_MENUBAR);
   gtk_style_context_add_class(style_context, GTK_STYLE_CLASS_MENUITEM);
 
+  auto draw_glass_pill = [&](double r, double g, double b, double fill_a, double border_a) {
+    double px = 1.5, py = 2.0, pw = width - 3.0, ph = height - 4.0, rad = 4.0;
+    if (pw <= 4.0 || ph <= 4.0) return;
+    cairo_save(cr);
+    cairo_new_sub_path(cr);
+    cairo_arc(cr, px + pw - rad, py + rad, rad, -M_PI / 2.0, 0.0);
+    cairo_arc(cr, px + pw - rad, py + ph - rad, rad, 0.0, M_PI / 2.0);
+    cairo_arc(cr, px + rad, py + ph - rad, rad, M_PI / 2.0, M_PI);
+    cairo_arc(cr, px + rad, py + rad, rad, M_PI, 3.0 * M_PI / 2.0);
+    cairo_close_path(cr);
+    cairo_set_source_rgba(cr, r, g, b, fill_a);
+    cairo_fill_preserve(cr);
+    cairo_set_line_width(cr, 1.0);
+    cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, border_a);
+    cairo_stroke(cr);
+    cairo_restore(cr);
+  };
+
   if (IsActive())
   {
-    gtk_style_context_set_state(style_context, GTK_STATE_FLAG_PRELIGHT);
-    gtk_render_background(style_context, cr, 0, 0, width, height);
-    gtk_render_frame(style_context, cr, 0, 0, width, height);
+    if (g_getenv("UNITY_AMBIANCE_PANEL") == nullptr)
+    {
+      draw_glass_pill(0.867, 0.282, 0.078, 0.52, 0.42);
+    }
+    else
+    {
+      gtk_style_context_set_state(style_context, GTK_STATE_FLAG_PRELIGHT);
+      gtk_render_background(style_context, cr, 0, 0, width, height);
+      gtk_render_frame(style_context, cr, 0, 0, width, height);
+    }
+  }
+  else if (hovered_ && IsSensitive() && !IsDisabled())
+  {
+    draw_glass_pill(1.0, 1.0, 1.0, 0.16, 0.28);
   }
 
   if (!IsFocused())
@@ -361,11 +411,24 @@ void PanelIndicatorEntryView::DrawEntryContent(cairo_t *cr, unsigned int width, 
     pango_layout_get_pixel_size(layout, &extents.width, &extents.height);
     int y = (height - extents.height) / 2;
 
-    if (overlay_showing_ && !IsActive())
+    if ((overlay_showing_ || g_getenv("UNITY_AMBIANCE_PANEL") == nullptr) && !IsActive())
     {
-      cairo_move_to(cr, x, y);
-      cairo_set_source_rgb(cr, 1.0f, 1.0f, 1.0f);
+      cairo_save(cr);
+      cairo_move_to(cr, x, y + 1);
+      cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.45);
       pango_cairo_show_layout(cr, layout);
+      cairo_move_to(cr, x, y);
+      cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, IsFocused() ? 0.96 : 0.65);
+      pango_cairo_show_layout(cr, layout);
+      cairo_restore(cr);
+    }
+    else if (g_getenv("UNITY_AMBIANCE_PANEL") == nullptr)
+    {
+      cairo_save(cr);
+      cairo_move_to(cr, x, y);
+      cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 1.0);
+      pango_cairo_show_layout(cr, layout);
+      cairo_restore(cr);
     }
     else
     {

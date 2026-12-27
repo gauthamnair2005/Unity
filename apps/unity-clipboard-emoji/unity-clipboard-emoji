@@ -32,12 +32,19 @@ import sys
 import threading
 import time
 
+for _p in ("/opt/unity-7.8/lib/mua", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mua")):
+    if os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
+
 import gi
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
-gi.require_version("AppIndicator3", "0.1")
-from gi.repository import AppIndicator3, Gdk, Gio, GLib, Gtk, Pango
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango
+
+from mua.chameleon import ChameleonEngine
+from mua.theme import install_mua_css, paint_mua_glass
+from mua.widgets import MuaDashButton, _set_x11_mua_glass_property
 
 DATA_DIR = os.path.join(GLib.get_user_data_dir(), "unity-7.8")
 CONFIG_DIR = os.path.join(GLib.get_user_config_dir(), "unity-7.8")
@@ -511,88 +518,153 @@ class X11HotkeyListener:
 
 
 def install_css():
+    install_mua_css()
     css = b"""
     window.ce-popup {
-        background-color: #2C2B29;
-        color: #F2F1F0;
-        border: 1px solid #55524D;
+        background-color: transparent;
+        color: #FFFFFF;
+        font-family: "Ubuntu", "Cantarell", sans-serif;
+    }
+    window.ce-popup label {
+        color: #FFFFFF;
+    }
+    window.ce-popup .ce-dim {
+        color: rgba(255, 255, 255, 0.65);
     }
     window.ce-popup entry {
-        background-color: #3B3A37;
+        background-image: none;
+        background-color: rgba(0, 0, 0, 0.36);
         color: #FFFFFF;
-        border: 1px solid #605D58;
+        border: 1px solid rgba(255, 255, 255, 0.45);
+        border-radius: 4px;
+        padding: 6px 10px;
         caret-color: #FFFFFF;
+        box-shadow: none;
+    }
+    window.ce-popup entry:focus {
+        border-color: rgba(255, 255, 255, 0.85);
     }
     window.ce-popup list {
-        background-color: #262523;
-        color: #F2F1F0;
+        background-color: transparent;
+        color: #FFFFFF;
     }
     window.ce-popup list row {
-        padding: 6px 8px;
-        border-bottom: 1px solid #353431;
-    }
-    window.ce-popup list row:selected,
-    window.ce-popup list row:hover {
-        background-color: #E95420;
+        background-color: rgba(255, 255, 255, 0.06);
+        border: 1px solid rgba(255, 255, 255, 0.10);
+        border-radius: 6px;
+        margin: 2px 0;
+        padding: 7px 10px;
         color: #FFFFFF;
+    }
+    window.ce-popup list row:hover {
+        background-color: rgba(255, 255, 255, 0.16);
+        border-color: rgba(255, 255, 255, 0.32);
+    }
+    window.ce-popup list row:selected {
+        background-color: rgba(221, 72, 20, 0.78);
+        border-color: rgba(255, 185, 155, 0.55);
+        color: #FFFFFF;
+    }
+    window.ce-popup button.ce-pill {
+        background-image: none;
+        background-color: rgba(255, 255, 255, 0.09);
+        border: 1px solid rgba(255, 255, 255, 0.22);
+        border-radius: 5px;
+        padding: 4px 10px;
+        color: #FFFFFF;
+        box-shadow: none;
+    }
+    window.ce-popup button.ce-pill:hover {
+        background-color: rgba(255, 255, 255, 0.18);
+        border-color: rgba(255, 255, 255, 0.45);
     }
     button.emoji-tile {
         font-size: 20px;
         padding: 4px;
         min-width: 38px;
         min-height: 38px;
-        background: transparent;
-        border: none;
+        background-image: none;
+        background-color: transparent;
+        border: 1px solid transparent;
         box-shadow: none;
-        border-radius: 5px;
+        border-radius: 6px;
     }
     button.emoji-tile:hover {
-        background-color: rgba(233, 84, 32, 0.35);
+        background-color: rgba(255, 255, 255, 0.18);
+        border-color: rgba(255, 255, 255, 0.35);
     }
     button.cat-btn {
-        padding: 3px 6px;
+        background-image: none;
+        background-color: rgba(255, 255, 255, 0.06);
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        border-radius: 5px;
+        padding: 4px 6px;
         min-width: 28px;
+        box-shadow: none;
+    }
+    button.cat-btn:hover {
+        background-color: rgba(255, 255, 255, 0.16);
     }
     button.cat-btn-active {
-        background-color: #E95420;
+        background-color: rgba(221, 72, 20, 0.88);
+        border-color: rgba(255, 190, 160, 0.55);
         color: #FFFFFF;
     }
     """
     prov = Gtk.CssProvider()
     prov.load_from_data(css)
     Gtk.StyleContext.add_provider_for_screen(
-        Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1,
     )
+
+
+def _setup_chameleon_glass_window(win, chameleon, radius=12):
+    win.set_decorated(False)
+    screen = win.get_screen()
+    visual = screen.get_rgba_visual()
+    if visual is not None and screen.is_composited():
+        win.set_visual(visual)
+    win.set_app_paintable(True)
+    win.connect("realize", lambda *_: _set_x11_mua_glass_property(win.get_window(), 1, radius=radius))
+    win.connect("draw", lambda w, cr: (paint_mua_glass(cr, w.get_allocation().width, w.get_allocation().height, chameleon, radius=float(radius), draw_border=True), False)[1])
+    chameleon.connect("changed", lambda *_: win.queue_draw())
 
 
 class ClipboardPopup(Gtk.Window):
     def __init__(self, app):
         super().__init__(type=Gtk.WindowType.TOPLEVEL, title="Clipboard Manager")
         self.app = app
-        self.set_default_size(460, 470)
+        self.set_default_size(460, 480)
         self.set_position(Gtk.WindowPosition.CENTER)
         self.set_keep_above(True)
         self.set_skip_taskbar_hint(True)
         self.set_skip_pager_hint(True)
-        self.set_decorated(True)
         self.set_icon_name("edit-paste")
+        self.get_style_context().add_class("mua-window")
         self.get_style_context().add_class("ce-popup")
+        _setup_chameleon_glass_window(self, app.chameleon, radius=12)
 
-        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        vbox.set_border_width(10)
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        vbox.set_border_width(12)
         self.add(vbox)
 
-        # Header + Search
+        # Frameless Dash-glass header with Dash close button + drag support
+        hdr_ev = Gtk.EventBox()
+        hdr_ev.set_visible_window(False)
+        hdr_ev.connect("button-press-event", lambda _w, ev: (self.begin_move_drag(ev.button, int(ev.x_root), int(ev.y_root), ev.time), True)[1] if ev.button == 1 else False)
         hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hdr.pack_start(MuaDashButton("close", on_click=self.hide, tooltip="Close (Esc)"), False, False, 0)
         lbl = Gtk.Label()
         lbl.set_markup("<b>Clipboard History</b>  <small>(Super+V)</small>")
         lbl.set_xalign(0)
         hdr.pack_start(lbl, True, True, 0)
         btn_em = Gtk.Button(label="😀 Emojis")
+        btn_em.get_style_context().add_class("ce-pill")
         btn_em.set_tooltip_text("Switch to Emoji Picker (Super+.)")
         btn_em.connect("clicked", lambda *_: (self.hide(), self.app.show_emoji_popup()))
         hdr.pack_end(btn_em, False, False, 0)
-        vbox.pack_start(hdr, False, False, 0)
+        hdr_ev.add(hdr)
+        vbox.pack_start(hdr_ev, False, False, 0)
 
         self.search = Gtk.SearchEntry()
         self.search.set_placeholder_text("Search clipboard history…")
@@ -612,6 +684,7 @@ class ClipboardPopup(Gtk.Window):
         self.lbl_count = Gtk.Label(xalign=0)
         bot.pack_start(self.lbl_count, True, True, 0)
         btn_clr = Gtk.Button(label="Clear Unpinned")
+        btn_clr.get_style_context().add_class("ce-pill")
         btn_clr.connect("clicked", lambda *_: self.app.clear_history(keep_pinned=True))
         bot.pack_end(btn_clr, False, False, 0)
         vbox.pack_start(bot, False, False, 0)
@@ -724,29 +797,36 @@ class EmojiPopup(Gtk.Window):
         self.app = app
         self.current_cat = "Smileys"
         self.cat_buttons = {}
-        self.set_default_size(480, 460)
+        self.set_default_size(480, 470)
         self.set_position(Gtk.WindowPosition.CENTER)
         self.set_keep_above(True)
         self.set_skip_taskbar_hint(True)
         self.set_skip_pager_hint(True)
-        self.set_decorated(True)
         self.set_icon_name("face-smile")
+        self.get_style_context().add_class("mua-window")
         self.get_style_context().add_class("ce-popup")
+        _setup_chameleon_glass_window(self, app.chameleon, radius=12)
 
-        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        vbox.set_border_width(10)
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        vbox.set_border_width(12)
         self.add(vbox)
 
+        hdr_ev = Gtk.EventBox()
+        hdr_ev.set_visible_window(False)
+        hdr_ev.connect("button-press-event", lambda _w, ev: (self.begin_move_drag(ev.button, int(ev.x_root), int(ev.y_root), ev.time), True)[1] if ev.button == 1 else False)
         hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hdr.pack_start(MuaDashButton("close", on_click=self.hide, tooltip="Close (Esc)"), False, False, 0)
         lbl = Gtk.Label()
         lbl.set_markup("<b>Emoji Picker</b>  <small>(Super+.)</small>")
         lbl.set_xalign(0)
         hdr.pack_start(lbl, True, True, 0)
         btn_cb = Gtk.Button(label="📋 Clipboard")
+        btn_cb.get_style_context().add_class("ce-pill")
         btn_cb.set_tooltip_text("Switch to Clipboard Manager (Super+V)")
         btn_cb.connect("clicked", lambda *_: (self.hide(), self.app.show_clipboard_popup()))
         hdr.pack_end(btn_cb, False, False, 0)
-        vbox.pack_start(hdr, False, False, 0)
+        hdr_ev.add(hdr)
+        vbox.pack_start(hdr_ev, False, False, 0)
 
         self.search = Gtk.SearchEntry()
         self.search.set_placeholder_text("Search emojis… (e.g. fire, heart, smile, check, rocket)")
@@ -853,6 +933,7 @@ class EmojiPopup(Gtk.Window):
 class ClipboardEmojiApplet:
     def __init__(self):
         install_css()
+        self.chameleon = ChameleonEngine()
         self.history = self._load_json(HIST_PATH, [])
         self.recent_emojis = self._load_json(EMOJI_RECENT_PATH, [])
         self._ignore_next_clip = None
@@ -863,15 +944,8 @@ class ClipboardEmojiApplet:
         self.clip_popup = ClipboardPopup(self)
         self.emoji_popup = EmojiPopup(self)
 
-        # Panel Indicator (AppIndicator3)
-        self.indicator = AppIndicator3.Indicator.new(
-            "unity-78-clipboard-emoji",
-            "edit-paste-symbolic",
-            AppIndicator3.IndicatorCategory.APPLICATION_STATUS,
-        )
-        self.indicator.set_status(AppIndicator3.IndicatorStatus.ACTIVE)
-        self.indicator.set_title("Clipboard & Emojis")
-        self._rebuild_panel_menu()
+        # Standalone tray indicator removed: Clipboard & Emoji live cleanly in
+        # the unified Control Center plus global Super+V / Super+. hotkeys.
 
         # Session D-Bus control interface
         self._setup_dbus()
@@ -1012,49 +1086,8 @@ class ClipboardEmojiApplet:
         return False
 
     def _rebuild_panel_menu(self):
-        menu = Gtk.Menu()
-
-        mi_cb = Gtk.MenuItem(label="Clipboard Manager…   (Super+V)")
-        mi_cb.connect("activate", lambda *_: self.show_clipboard_popup())
-        menu.append(mi_cb)
-
-        mi_em = Gtk.MenuItem(label="Emoji Picker…   (Super+.)")
-        mi_em.connect("activate", lambda *_: self.show_emoji_popup())
-        menu.append(mi_em)
-
-        menu.append(Gtk.SeparatorMenuItem())
-
-        recent = self.sorted_history()[:8]
-        if recent:
-            for it in recent:
-                txt = " ".join(it["text"].splitlines()).strip()
-                if len(txt) > 42:
-                    txt = txt[:39] + "…"
-                prefix = "★ " if it.get("pinned") else ""
-                mi = Gtk.MenuItem(label=f"{prefix}{txt}")
-                mi.connect("activate", lambda _w, t=it["text"]: self.select_and_paste(t))
-                menu.append(mi)
-        else:
-            mi_empty = Gtk.MenuItem(label="(Clipboard history is empty)")
-            mi_empty.set_sensitive(False)
-            menu.append(mi_empty)
-
-        menu.append(Gtk.SeparatorMenuItem())
-
-        mi_clr = Gtk.MenuItem(label="Clear Clipboard History")
-        mi_clr.connect("activate", lambda *_: self.clear_history(keep_pinned=False))
-        menu.append(mi_clr)
-
-        menu.append(Gtk.SeparatorMenuItem())
-
-        st = load_fnlock()
-        fn_lbl = "Fn-Lock: ON (Standard F1–F12)   [Super+Esc]" if st["fn_lock"] else "Fn-Lock: OFF (F2–F12 Media Keys)   [Super+Esc]"
-        mi_fn = Gtk.MenuItem(label=fn_lbl)
-        mi_fn.connect("activate", lambda *_: self.toggle_fnlock())
-        menu.append(mi_fn)
-
-        menu.show_all()
-        self.indicator.set_menu(menu)
+        # No standalone tray icon; Clipboard & Emoji are accessed via Control Center and Super+V / Super+.
+        return
 
 
 def main():

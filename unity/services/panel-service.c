@@ -1478,6 +1478,12 @@ load_indicators (PanelService *self)
       if (!g_str_has_suffix (name, ".so"))
         continue;
 
+      /* Modern unified panel mode: drop legacy standalone indicators unless UNITY_CLASSIC_INDICATORS is set */
+      if (g_getenv ("UNITY_CLASSIC_INDICATORS") == NULL &&
+          (g_strcmp0 (name, "libprintersmenu.so") == 0 ||
+           g_strcmp0 (name, "libnotifications.so") == 0))
+        continue;
+
       path = g_build_filename (INDICATORDIR, name, NULL);
       g_debug ("Loading: %s", path);
 
@@ -1523,7 +1529,8 @@ load_indicators_from_indicator_files (PanelService *self)
            g_strcmp0 (name, "com.canonical.indicator.power") == 0 ||
            g_strcmp0 (name, "com.canonical.indicator.bluetooth") == 0 ||
            g_strcmp0 (name, "com.canonical.indicator.datetime") == 0 ||
-           g_strcmp0 (name, "com.canonical.indicator.session") == 0))
+           g_strcmp0 (name, "com.canonical.indicator.session") == 0 ||
+           g_strcmp0 (name, "com.canonical.indicator.keyboard") == 0))
         continue;
 
       filename = g_build_filename (INDICATOR_SERVICE_DIR, name, NULL);

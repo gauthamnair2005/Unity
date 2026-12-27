@@ -253,7 +253,7 @@ WindowButtons::WindowButtons()
   , controlled_window(0)
   , opacity(1.0f, sigc::mem_fun(this, &WindowButtons::OpacitySetter))
   , focused(true)
-  , mua_dash_style_(false)
+  , mua_dash_style_(g_getenv("UNITY_AMBIANCE_PANEL") == nullptr)
 {
   controlled_window.changed.connect(sigc::mem_fun(this, &WindowButtons::OnControlledWindowChanged));
   focused.changed.connect(sigc::hide(sigc::mem_fun(this, &WindowButtons::QueueDraw)));
@@ -307,6 +307,12 @@ WindowButtons::WindowButtons()
   but->mouse_leave.connect(lambda_leave);
   but->mouse_move.connect(lambda_moved);
   but->SetVisible(false);
+
+  if (mua_dash_style_)
+  {
+    for (auto* area : GetChildren())
+      static_cast<internal::WindowButton*>(area)->overlay_mode = true;
+  }
 
   SetContentDistribution(nux::MAJOR_POSITION_START);
 
@@ -564,10 +570,11 @@ void WindowButtons::OnSpreadTerminate()
 
 void WindowButtons::SetMuaDashStyle(bool enabled)
 {
-  if (mua_dash_style_ == enabled)
+  bool effective = enabled || (g_getenv("UNITY_AMBIANCE_PANEL") == nullptr);
+  if (mua_dash_style_ == effective)
     return;
 
-  mua_dash_style_ = enabled;
+  mua_dash_style_ = effective;
 
   if (active_overlay_.empty() && !WindowManager::Default().IsScaleActive())
   {

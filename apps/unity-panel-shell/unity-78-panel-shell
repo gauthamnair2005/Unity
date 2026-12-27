@@ -899,7 +899,7 @@ class ControlCenterPopup(BaseGlassPopup):
     def _build_wifi_page(self):
         vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         vb.set_border_width(14)
-        vb.pack_start(self._subpage_header("Wi-Fi Networks", on_refresh=self._populate_wifi), False, False, 0)
+        vb.pack_start(self._subpage_header("Wi-Fi Networks", on_refresh=lambda: self._populate_wifi(rescan=True)), False, False, 0)
 
         self.wifi_pass_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         self.wifi_pass_box.set_no_show_all(True)
@@ -1135,35 +1135,91 @@ class ControlCenterPopup(BaseGlassPopup):
 
     def _open_wifi_page(self):
         self.stack.set_visible_child_name("wifi")
-        self._populate_wifi()
+        # Read cached APs over D-Bus without active RF rescan so Bluetooth audio never cuts out!
+        self._populate_wifi(rescan=False)
 
-    def _populate_wifi(self):
+    def _populate_wifi(self, rescan=False):
         for c in self.wifi_list.get_children():
             self.wifi_list.remove(c)
-        lbl = Gtk.Label(label="Scanning networks…", xalign=0)
+        lbl = Gtk.Label(label="Refreshing networks…" if rescan else "Loading networks…", xalign=0)
         lbl.get_style_context().add_class("cc-dim")
         self.wifi_list.pack_start(lbl, False, False, 4)
         self.wifi_list.show_all()
 
         def worker():
-            rc, out = _run(["nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list", "--rescan", "auto"], timeout=6)
             nets = []
-            seen = set()
-            if rc == 0:
-                for line in out.splitlines():
-                    parts = line.split(":")
-                    if len(parts) >= 4:
-                        in_use = parts[0].strip() == "*"
-                        ssid = parts[1].strip()
-                        sig = parts[2].strip()
-                        sec = parts[3].strip()
-                        if ssid and ssid not in seen:
-                            seen.add(ssid)
-                            nets.append((in_use, ssid, sig, sec))
-            nets.sort(key=lambda x: (not x[0], -(int(x[2]) if x[2].isdigit() else 0)))
+            try:
+                bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+                devs = bus.call_sync(
+                    "org.freedesktop.NetworkManager",
+                    "/org/freedesktop/NetworkManager",
+                    "org.freedesktop.NetworkManager",
+                    "GetDevices",
+                    None, None, Gio.DBusCallFlags.NONE, 1200, None,
+                ).unpack()[0]
+                wifi_dev = None
+                for dpath in devs:
+                    dtype = bus.call_sync(
+                        "org.freedesktop.NetworkManager", dpath,
+                        "org.freedesktop.DBus.Properties", "Get",
+                        GLib.Variant("(ss)", ("org.freedesktop.NetworkManager.Device", "DeviceType")),
+                        None, Gio.DBusCallFlags.NONE, 800, None,
+                    ).unpack()[0]
+                    if dtype == 2:  # NM_DEVICE_TYPE_WIFI
+                        wifi_dev = dpath
+                        break
+                if wifi_dev:
+                    if rescan:
+                        # Only trigger an explicit RF scan when the user clicks Refresh
+                        try:
+                            bus.call(
+                                "org.freedesktop.NetworkManager", wifi_dev,
+                                "org.freedesktop.NetworkManager.Device.Wireless", "RequestScan",
+                                GLib.Variant("(a{sv})", ({},)), None,
+                                Gio.DBusCallFlags.NONE, 2000, None, None, None,
+                            )
+                        except Exception:
+                            pass
+                        time.sleep(0.8)
+                    active_ap = str(bus.call_sync(
+                        "org.freedesktop.NetworkManager", wifi_dev,
+                        "org.freedesktop.DBus.Properties", "Get",
+                        GLib.Variant("(ss)", ("org.freedesktop.NetworkManager.Device.Wireless", "ActiveAccessPoint")),
+                        None, Gio.DBusCallFlags.NONE, 800, None,
+                    ).unpack()[0] or "")
+                    aps = bus.call_sync(
+                        "org.freedesktop.NetworkManager", wifi_dev,
+                        "org.freedesktop.NetworkManager.Device.Wireless", "GetAllAccessPoints",
+                        None, None, Gio.DBusCallFlags.NONE, 1200, None,
+                    ).unpack()[0]
+                    best = {}
+                    for ap in aps:
+                        try:
+                            p = bus.call_sync(
+                                "org.freedesktop.NetworkManager", ap,
+                                "org.freedesktop.DBus.Properties", "GetAll",
+                                GLib.Variant("(s)", ("org.freedesktop.NetworkManager.AccessPoint",)),
+                                None, Gio.DBusCallFlags.NONE, 600, None,
+                            ).unpack()[0]
+                            raw_ssid = bytes(p.get("Ssid") or b"")
+                            ssid = raw_ssid.decode("utf-8", errors="replace").strip()
+                            if not ssid:
+                                continue
+                            sig = int(p.get("Strength", 0))
+                            in_use = (ap == active_ap)
+                            sec = "WPA" if (int(p.get("WpaFlags", 0)) or int(p.get("RsnFlags", 0)) or int(p.get("Flags", 0))) else "--"
+                            prev = best.get(ssid)
+                            if prev is None or in_use or (not prev[0] and sig > int(prev[2])):
+                                best[ssid] = (in_use, ssid, str(sig), sec)
+                        except Exception:
+                            continue
+                    nets = list(best.values())
+                    nets.sort(key=lambda x: (not x[0], -int(x[2])))
+            except Exception:
+                pass
             GLib.idle_add(self._render_wifi, nets[:14])
 
-        threading.Thread(target=worker, daemon=True).start()
+        EXECUTOR.submit(worker)
 
     def _render_wifi(self, nets):
         for c in self.wifi_list.get_children():
@@ -1238,24 +1294,41 @@ class ControlCenterPopup(BaseGlassPopup):
             self.bt_list.remove(c)
 
         def worker():
-            rc, out = _run(["bluetoothctl", "devices"], timeout=2)
-            rc_c, out_c = _run(["bluetoothctl", "devices", "Connected"], timeout=2)
-            connected = set()
-            if rc_c == 0:
-                for line in out_c.splitlines():
-                    p = line.split(" ", 2)
-                    if len(p) >= 2:
-                        connected.add(p[1])
             devs = []
-            if rc == 0:
-                for line in out.splitlines():
-                    p = line.split(" ", 2)
-                    if len(p) == 3 and p[0] == "Device":
-                        devs.append((p[1] in connected, p[1], p[2]))
-            devs.sort(key=lambda x: not x[0])
+            try:
+                bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+                objs = bus.call_sync(
+                    "org.bluez", "/",
+                    "org.freedesktop.DBus.ObjectManager", "GetManagedObjects",
+                    None, None, Gio.DBusCallFlags.NONE, 1200, None,
+                ).unpack()[0]
+                for path, ifaces in objs.items():
+                    if "org.bluez.Device1" in ifaces:
+                        d = ifaces["org.bluez.Device1"]
+                        if d.get("Paired", False) or d.get("Connected", False):
+                            name = str(d.get("Alias") or d.get("Name") or d.get("Address") or "Device")
+                            devs.append((bool(d.get("Connected", False)), path, name))
+                devs.sort(key=lambda x: not x[0])
+            except Exception:
+                pass
             GLib.idle_add(self._render_bt, devs)
 
-        threading.Thread(target=worker, daemon=True).start()
+        EXECUTOR.submit(worker)
+
+    def _bt_toggle_device(self, obj_path, is_conn):
+        def worker():
+            try:
+                bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+                bus.call_sync(
+                    "org.bluez", obj_path, "org.bluez.Device1",
+                    "Disconnect" if is_conn else "Connect",
+                    None, None, Gio.DBusCallFlags.NONE, 6000, None,
+                )
+            except Exception:
+                pass
+            GLib.idle_add(lambda: (self._populate_bt(), self.shell.refresh_async(on_done=lambda s: self.apply_snapshot(s) if self.get_visible() else None), False)[2])
+
+        EXECUTOR.submit(worker)
 
     def _render_bt(self, devs):
         for c in self.bt_list.get_children():
@@ -1264,7 +1337,7 @@ class ControlCenterPopup(BaseGlassPopup):
             l = Gtk.Label(label="No paired Bluetooth devices", xalign=0)
             l.get_style_context().add_class("cc-dim")
             self.bt_list.pack_start(l, False, False, 4)
-        for is_conn, mac, name in devs:
+        for is_conn, obj_path, name in devs:
             b = Gtk.Button()
             b.get_style_context().add_class("cc-row-btn")
             if is_conn:
@@ -1280,11 +1353,7 @@ class ControlCenterPopup(BaseGlassPopup):
             st.get_style_context().add_class("cc-dim")
             hb.pack_end(st, False, False, 0)
             b.add(hb)
-            b.connect("clicked", lambda _w, m=mac, c=is_conn: (
-                subprocess.Popen(["bluetoothctl", "disconnect" if c else "connect", m],
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
-                GLib.timeout_add(1200, lambda: (self._populate_bt(), self.refresh_ui(), False)[2]),
-            ))
+            b.connect("clicked", lambda _w, p=obj_path, c=is_conn: self._bt_toggle_device(p, c))
             self.bt_list.pack_start(b, False, False, 0)
         self.bt_list.show_all()
 

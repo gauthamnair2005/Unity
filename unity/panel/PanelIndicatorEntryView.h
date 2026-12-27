@@ -110,6 +110,8 @@ protected:
 private:
   void OnMouseDown(int x, int y, long button_flags, long key_flags);
   void OnMouseUp(int x, int y, long button_flags, long key_flags);
+  void OnMouseEnter(int x, int y, unsigned long button_flags, unsigned long key_flags);
+  void OnMouseLeave(int x, int y, unsigned long button_flags, unsigned long key_flags);
   void OnMouseWheel(int x, int y, int delta, unsigned long mouse_state, unsigned long key_state);
   void OnActiveChanged(bool is_active);
 
@@ -121,6 +123,7 @@ private:
   int monitor_;
   double opacity_;
   bool draw_active_;
+  bool hovered_;
   bool overlay_showing_;
   bool disabled_;
   bool focused_;

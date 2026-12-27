@@ -3321,7 +3321,23 @@ bool UnityWindow::glDraw(const GLMatrix& matrix,
                                          CompWindowStateMaximizedVertMask |
                                          CompWindowStateFullscreenMask)) != 0;
     float radius = is_max_or_fs ? 0.0f : static_cast<float>(mua_corner_radius_);
-    uScreen->paintMuaBackdropBlur(this, region, attrib.opacity / 65535.0f, radius);
+    CompRect win_rect(window->x(), window->y(), window->width(), window->height());
+    uScreen->paintMuaBackdropBlur(this, win_rect, region, attrib.opacity / 65535.0f, radius, false);
+  }
+  else if (!is_nux_window_ &&
+           g_getenv("UNITY_AMBIANCE_PANEL") == nullptr &&
+           window->border().top > 4 &&
+           !(window_state & (CompWindowStateMaximizedHorzMask |
+                             CompWindowStateMaximizedVertMask |
+                             CompWindowStateFullscreenMask)) &&
+           !(mask & PAINT_WINDOW_ON_TRANSFORMED_SCREEN_MASK) &&
+           window->isMapped() && !window->minimized() && attrib.opacity > 0)
+  {
+    // Traditional app titlebar ONLY: live GPU Gaussian blur + Chameleon glass!
+    auto const& b = window->border();
+    CompRect tb_rect(window->x() - b.left, window->y() - b.top,
+                     window->width() + b.left + b.right, b.top);
+    uScreen->paintMuaBackdropBlur(this, tb_rect, region, attrib.opacity / 65535.0f, 6.0f, true);
   }
 
   deco_win_->Draw(matrix, attrib, region, mask);
@@ -3341,7 +3357,7 @@ bool UnityWindow::damageRect(bool initial, CompRect const& rect)
   if (initial)
   {
     deco_win_->Update();
-    if (is_mua_glass_)
+    if (is_mua_glass_ || window->border().top > 4)
       mua_blur_dirty_ = true;
   }
   else if (!is_mua_glass_ && !uScreen->mua_glass_windows_.empty())
@@ -3624,7 +3640,7 @@ void UnityWindow::getOutputExtents(CompWindowExtents& output)
 
 void UnityWindow::moveNotify(int x, int y, bool immediate)
 {
-  if (is_mua_glass_)
+  if (is_mua_glass_ || window->border().top > 4)
     mua_blur_dirty_ = true;
   deco_win_->UpdateDecorationPositionDelayed();
   PluginAdapter::Default().NotifyMoved(window, x, y);
@@ -3633,7 +3649,7 @@ void UnityWindow::moveNotify(int x, int y, bool immediate)
 
 void UnityWindow::resizeNotify(int x, int y, int w, int h)
 {
-  if (is_mua_glass_)
+  if (is_mua_glass_ || window->border().top > 4)
     mua_blur_dirty_ = true;
   deco_win_->UpdateDecorationPositionDelayed();
   CleanupCachedTextures();
@@ -5101,6 +5117,7 @@ struct MuaBackdropBlurState
   GLint comp_chameleon_loc = -1;
   GLint comp_radius_loc = -1;
   GLint comp_opacity_loc = -1;
+  GLint comp_top_only_loc = -1;
 
   GLuint tex_src = 0;
   int src_w = 0;
@@ -5254,6 +5271,7 @@ struct MuaBackdropBlurState
       "uniform vec4 u_chameleon;\n"
       "uniform float u_radius;\n"
       "uniform float u_opacity;\n"
+      "uniform float u_top_only;\n"
       "varying vec2 v_uv;\n"
       "vec3 blend_overlay(vec3 base, vec3 blend) {\n"
       "  vec3 lt = 2.0 * base * blend;\n"
@@ -5274,13 +5292,16 @@ struct MuaBackdropBlurState
       "  if (u_radius > 0.5) {\n"
       "    vec2 half_sz = u_size * 0.5;\n"
       "    vec2 p = v_uv * u_size - half_sz;\n"
-      "    vec2 q = abs(p) - (half_sz - vec2(u_radius));\n"
-      "    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - u_radius;\n"
+      "    float rad = (u_top_only > 0.5 && p.y < 0.0) ? 0.0 : u_radius;\n"
+      "    vec2 q = abs(p) - (half_sz - vec2(rad));\n"
+      "    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - rad;\n"
       "    mask = clamp(0.5 - d, 0.0, 1.0);\n"
-      "    float inner_ring = smoothstep(-2.2, -1.2, d) * (1.0 - smoothstep(-1.0, -0.2, d));\n"
-      "    float outer_ring = smoothstep(-0.9, -0.1, d);\n"
-      "    col = mix(col, vec3(1.0), inner_ring * 0.22);\n"
-      "    col = mix(col, vec3(0.0), outer_ring * 0.65);\n"
+      "    if (u_top_only < 0.5) {\n"
+      "      float inner_ring = smoothstep(-2.2, -1.2, d) * (1.0 - smoothstep(-1.0, -0.2, d));\n"
+      "      float outer_ring = smoothstep(-0.9, -0.1, d);\n"
+      "      col = mix(col, vec3(1.0), inner_ring * 0.22);\n"
+      "      col = mix(col, vec3(0.0), outer_ring * 0.65);\n"
+      "    }\n"
       "  }\n"
       "  gl_FragColor = vec4(col, mask * u_opacity);\n"
       "}\n";
@@ -5307,6 +5328,7 @@ struct MuaBackdropBlurState
     comp_chameleon_loc = (*GL::getUniformLocation)(comp_prog, "u_chameleon");
     comp_radius_loc = (*GL::getUniformLocation)(comp_prog, "u_radius");
     comp_opacity_loc = (*GL::getUniformLocation)(comp_prog, "u_opacity");
+    comp_top_only_loc = (*GL::getUniformLocation)(comp_prog, "u_top_only");
 
     glGenTextures(1, &tex_src);
     glGenTextures(1, &tex_a);
@@ -5413,15 +5435,15 @@ void UnityWindow::UpdateMuaGlassProperty()
     mua_corner_radius_ = 10;
 }
 
-void UnityScreen::paintMuaBackdropBlur(UnityWindow* uw, CompRegion const& region, float opacity, float radius)
+void UnityScreen::paintMuaBackdropBlur(UnityWindow* uw, CompRect const& target_rect, CompRegion const& region, float opacity, float radius, bool top_only_corners)
 {
   if (!uw || !uw->window || opacity <= 0.01f || Settings::Instance().low_gfx())
     return;
 
-  int x = uw->window->x();
-  int y = uw->window->y();
-  int w = uw->window->width();
-  int h = uw->window->height();
+  int x = target_rect.x();
+  int y = target_rect.y();
+  int w = target_rect.width();
+  int h = target_rect.height();
   if (w <= 2 || h <= 2)
     return;
 
@@ -5620,6 +5642,7 @@ void UnityScreen::paintMuaBackdropBlur(UnityWindow* uw, CompRegion const& region
   (*GL::uniform4f)(st.comp_chameleon_loc, avg.red, avg.green, avg.blue, avg.alpha > 0.05f ? avg.alpha : 0.72f);
   (*GL::uniform1f)(st.comp_radius_loc, radius);
   (*GL::uniform1f)(st.comp_opacity_loc, opacity);
+  (*GL::uniform1f)(st.comp_top_only_loc, top_only_corners ? 1.0f : 0.0f);
   (*GL::enableVertexAttribArray)(st.comp_pos_loc);
   (*GL::enableVertexAttribArray)(st.comp_uv_loc);
   (*GL::vertexAttribPointer)(st.comp_pos_loc, 2, GL_FLOAT, GL_FALSE, 0, quad_pos);

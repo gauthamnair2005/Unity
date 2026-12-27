@@ -2,8 +2,8 @@
 StartLimitIntervalSec=0
 Description=Unity 7.8 Panel Service (self-contained)
 PartOf=graphical-session.target
-After=unity-78-shell.service unity-78-indicator-application.service unity-78-indicator-keyboard.service unity-78-indicator-printers.service
-Wants=unity-78-indicator-application.service unity-78-panel-shell.service unity-78-indicator-keyboard.service unity-78-indicator-printers.service
+After=unity-78-shell.service unity-78-indicator-application.service
+Wants=unity-78-indicator-application.service unity-78-panel-shell.service
 
 [Service]
 Environment=PATH=/opt/unity-7.8/bin:/usr/local/bin:/usr/bin:/bin:/snap/bin
