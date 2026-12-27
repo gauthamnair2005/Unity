@@ -57,6 +57,7 @@ NOTIF_IFACE_NAME = "org.freedesktop.Notifications"
 RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
 CC_PILL_SVG = os.path.join(RUNTIME_DIR, "unity78-cc-pill.svg")
 NOTIF_DOT_SVG = os.path.join(RUNTIME_DIR, "unity78-notif-dot.svg")
+PEEK_SVG = os.path.join(RUNTIME_DIR, "unity78-peek.svg")
 FNLOCK_FILE = os.path.expanduser("~/.config/unity-78/fn-lock")
 DND_FILE = os.path.expanduser("~/.config/unity-78/dnd")
 
@@ -65,6 +66,7 @@ INTROSPECTION_XML = f"""
   <interface name="{IFACE_NAME}">
     <method name="ToggleControlCenter"/>
     <method name="ToggleNotificationCenter"/>
+    <method name="ToggleShowDesktop"/>
     <method name="HideAll"/>
     <method name="RequestStateSync"/>
     <method name="AdjustVolume">
@@ -1035,6 +1037,129 @@ def _write_notif_dot_svg(unread_count, dnd, dark_fg=False, accent_hex="#E95420")
     except Exception:
         pass
     return NOTIF_DOT_SVG
+
+
+def _write_peek_svg(showing_desktop=False, dark_fg=False, accent_hex="#DD4814"):
+    """Render a sleek 10x18 top-right Show Desktop / Peek strip SVG beside the Clock."""
+    fg = "#141414" if dark_fg else "#ffffff"
+    if showing_desktop:
+        bar_fill = accent_hex or "#DD4814"
+        bar_op = "0.92"
+        div_op = "0.55"
+    else:
+        bar_fill = fg
+        bar_op = "0.24"
+        div_op = "0.35"
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="18" viewBox="0 0 10 18">'
+        f'<line x1="1.2" y1="2.5" x2="1.2" y2="15.5" stroke="{fg}" stroke-opacity="{div_op}" stroke-width="1.0" stroke-linecap="round"/>'
+        f'<rect x="4.0" y="2.5" width="5.2" height="13.0" rx="1.6" fill="{bar_fill}" fill-opacity="{bar_op}" stroke="{fg}" stroke-opacity="0.32" stroke-width="0.7"/>'
+        '</svg>'
+    )
+    tmp = PEEK_SVG + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(svg)
+        os.replace(tmp, PEEK_SVG)
+    except Exception:
+        pass
+    return PEEK_SVG
+
+
+_PEEK_X11 = None
+
+
+def _get_peek_x11():
+    """Lazily open X11 + XTest handles for Unity's native Show Desktop (<Control><Super>d) & active-window sync."""
+    global _PEEK_X11
+    if _PEEK_X11 is not None:
+        return _PEEK_X11
+    try:
+        import ctypes
+
+        x11 = ctypes.CDLL("libX11.so.6")
+        xtst = ctypes.CDLL("libXtst.so.6")
+        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        x11.XDefaultRootWindow.restype = ctypes.c_ulong
+        x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        x11.XInternAtom.restype = ctypes.c_ulong
+        x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        x11.XKeysymToKeycode.restype = ctypes.c_uint
+        x11.XGetWindowProperty.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong,
+            ctypes.c_long, ctypes.c_long, ctypes.c_int, ctypes.c_ulong,
+            ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        x11.XGetWindowProperty.restype = ctypes.c_int
+        x11.XFree.argtypes = [ctypes.c_void_p]
+        x11.XFlush.argtypes = [ctypes.c_void_p]
+        xtst.XTestFakeKeyEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+
+        dpy = x11.XOpenDisplay(None)
+        if not dpy:
+            return None
+        root = x11.XDefaultRootWindow(dpy)
+        active_atom = x11.XInternAtom(dpy, b"_NET_ACTIVE_WINDOW", 0)
+        ctrl_kc = x11.XKeysymToKeycode(dpy, 0xFFE3)  # Control_L
+        super_kc = x11.XKeysymToKeycode(dpy, 0xFFEB)  # Super_L
+        d_kc = x11.XKeysymToKeycode(dpy, 0x0064)  # d
+        _PEEK_X11 = (ctypes, x11, xtst, dpy, root, active_atom, ctrl_kc, super_kc, d_kc)
+        return _PEEK_X11
+    except Exception:
+        return None
+
+
+def _get_active_xid():
+    ctx = _get_peek_x11()
+    if not ctx:
+        return 0
+    ctypes, x11, _xtst, dpy, root, active_atom, *_ = ctx
+    try:
+        actual_type = ctypes.c_ulong(0)
+        actual_fmt = ctypes.c_int(0)
+        nitems = ctypes.c_ulong(0)
+        bytes_after = ctypes.c_ulong(0)
+        prop = ctypes.c_void_p(0)
+        rc = x11.XGetWindowProperty(
+            dpy, root, active_atom, 0, 1, 0, 33,  # XA_WINDOW = 33
+            ctypes.byref(actual_type), ctypes.byref(actual_fmt),
+            ctypes.byref(nitems), ctypes.byref(bytes_after), ctypes.byref(prop),
+        )
+        val = 0
+        if rc == 0 and prop.value and nitems.value >= 1:
+            val = int(ctypes.cast(prop, ctypes.POINTER(ctypes.c_ulong))[0])
+        if prop.value:
+            x11.XFree(prop)
+        return val
+    except Exception:
+        return 0
+
+
+def _trigger_unity_show_desktop():
+    """Invoke Compiz/Unity's native smooth 300ms Show Desktop fade (<Control><Super>d)."""
+    ctx = _get_peek_x11()
+    if not ctx:
+        return False
+    _ctypes, x11, xtst, dpy, _root, _atom, ctrl_kc, super_kc, d_kc = ctx
+    if not (ctrl_kc and super_kc and d_kc):
+        return False
+    try:
+        xtst.XTestFakeKeyEvent(dpy, ctrl_kc, 1, 0)
+        xtst.XTestFakeKeyEvent(dpy, super_kc, 1, 0)
+        xtst.XTestFakeKeyEvent(dpy, d_kc, 1, 0)
+        x11.XFlush(dpy)
+        time.sleep(0.025)
+        xtst.XTestFakeKeyEvent(dpy, d_kc, 0, 0)
+        xtst.XTestFakeKeyEvent(dpy, super_kc, 0, 0)
+        xtst.XTestFakeKeyEvent(dpy, ctrl_kc, 0, 0)
+        x11.XFlush(dpy)
+        return True
+    except Exception:
+        return False
 
 
 class SlideBox(Gtk.Box):
@@ -2818,9 +2943,16 @@ class UnityPanelShell:
 
         self._setup_dbus()
         self._setup_notification_daemon()
+        self._showing_desktop = False
+        self._peeking = False
+        self._peek_hover_since = 0.0
+        self._peek_last_click_ts = 0.0
+        self._peek_active_xid = 0
         self.refresh_async(force_emit=True)
         # Lightweight 15s background sync (pure D-Bus + /sys, 0 idle subprocesses when unchanged)
         GLib.timeout_add_seconds(15, self._periodic_refresh)
+        # Lightweight top-right corner hover-to-peek monitor (0 subprocesses)
+        GLib.timeout_add(120, self._poll_peek_hover)
 
     def _setup_dbus(self):
         node_info = Gio.DBusNodeInfo.new_for_xml(INTROSPECTION_XML)
@@ -2849,6 +2981,8 @@ class UnityPanelShell:
             GLib.idle_add(self.toggle_control_center)
         elif method == "ToggleNotificationCenter":
             GLib.idle_add(self.toggle_notification_center)
+        elif method == "ToggleShowDesktop":
+            GLib.idle_add(self.toggle_show_desktop)
         elif method == "HideAll":
             GLib.idle_add(self.hide_all)
         elif method == "RequestStateSync":
@@ -2891,6 +3025,69 @@ class UnityPanelShell:
         self.cc_popup.dismiss()
         self.notif_popup.dismiss()
         return False
+
+    def toggle_show_desktop(self):
+        self.hide_all()
+        self._peek_last_click_ts = time.monotonic()
+        if self._peeking:
+            # User clicked while hover-peeking -> lock Show Desktop ON without toggling off
+            self._peeking = False
+            self._peek_hover_since = 0.0
+            self._showing_desktop = True
+            self._peek_active_xid = _get_active_xid()
+            self.refresh_async(force_emit=True)
+            return False
+        self._showing_desktop = not self._showing_desktop
+        self._peek_hover_since = 0.0
+        self._peek_active_xid = _get_active_xid()
+        _trigger_unity_show_desktop()
+        self.refresh_async(force_emit=True)
+        return False
+
+    def _poll_peek_hover(self):
+        try:
+            display = Gdk.Display.get_default()
+            if display is None:
+                return True
+            seat = display.get_default_seat()
+            ptr = seat.get_pointer() if seat else None
+            if ptr is None:
+                return True
+            _scr, px, py = ptr.get_position()
+            mon = display.get_primary_monitor() or display.get_monitor(0)
+            if mon is None:
+                return True
+            geo = mon.get_geometry()
+            in_corner = (px >= (geo.x + geo.width - 14)) and (py <= (geo.y + 26)) and (py >= geo.y)
+            now = time.monotonic()
+            # If user focused a new window while Show Desktop was locked ON, sync state back to False
+            if self._showing_desktop and not self._peeking and (now - self._peek_last_click_ts) > 0.6:
+                cur_xid = _get_active_xid()
+                if cur_xid and cur_xid != self._peek_active_xid:
+                    self._showing_desktop = False
+                    self._peek_active_xid = cur_xid
+                    self.refresh_async(force_emit=True)
+            if in_corner:
+                if (now - self._peek_last_click_ts) < 0.8:
+                    return True
+                if not self._peeking and not self._showing_desktop:
+                    if self._peek_hover_since <= 0.0:
+                        self._peek_hover_since = now
+                    elif (now - self._peek_hover_since) >= 0.36:
+                        self._peeking = True
+                        self._showing_desktop = True
+                        _trigger_unity_show_desktop()
+                        self.refresh_async(force_emit=True)
+            else:
+                self._peek_hover_since = 0.0
+                if self._peeking:
+                    self._peeking = False
+                    self._showing_desktop = False
+                    _trigger_unity_show_desktop()
+                    self.refresh_async(force_emit=True)
+        except Exception:
+            pass
+        return True
 
     def set_dnd(self, enabled):
         self.dnd = bool(enabled)
@@ -3165,7 +3362,8 @@ class UnityPanelShell:
                 accent_hex = self.chameleon.accent_hex
                 mpris_snap = snap.get("mpris")
                 media_state = mpris_snap[1] if mpris_snap else ""
-                pill_key = (net_kind, vol_bucket, muted, has_bat, bat_pct, bat_st, self._unread > 0, self.dnd, dark_fg, accent_hex, media_state)
+                showing_desk = bool(self._showing_desktop)
+                pill_key = (net_kind, vol_bucket, muted, has_bat, bat_pct, bat_st, self._unread > 0, self.dnd, dark_fg, accent_hex, media_state, showing_desk)
                 changed = force_emit or (pill_key != self._last_pill_key)
                 if changed:
                     cc_svg = _write_cc_pill_svg(
@@ -3173,6 +3371,7 @@ class UnityPanelShell:
                         dark_fg=dark_fg, media_state=media_state, accent_hex=accent_hex,
                     )
                     notif_svg = _write_notif_dot_svg(self._unread, self.dnd, dark_fg=dark_fg, accent_hex=accent_hex)
+                    _write_peek_svg(showing_desktop=showing_desk, dark_fg=dark_fg, accent_hex=accent_hex)
                     clock_str = datetime.datetime.now().strftime("%b %-d  %-I:%M %p")
                 else:
                     cc_svg = notif_svg = clock_str = ""

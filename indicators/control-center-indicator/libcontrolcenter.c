@@ -31,6 +31,7 @@ struct _IndicatorControlCenter
 
   IndicatorObjectEntry *cc_entry;
   IndicatorObjectEntry *clock_entry;
+  IndicatorObjectEntry *peek_entry;
 
   GDBusConnection *bus;
   guint signal_sub_id;
@@ -38,6 +39,7 @@ struct _IndicatorControlCenter
 
   gchar *last_cc_svg;
   gchar *last_notif_svg;
+  gchar *last_peek_svg;
 };
 
 struct _IndicatorControlCenterClass
@@ -112,6 +114,55 @@ update_notif_image (IndicatorControlCenter *self, const gchar *svg_path)
   gtk_widget_hide (GTK_WIDGET (self->clock_entry->image));
 }
 
+static void
+update_peek_image (IndicatorControlCenter *self)
+{
+  if (!self->peek_entry || !self->peek_entry->image)
+    return;
+
+  const gchar *rt = g_get_user_runtime_dir ();
+  gchar *peek_svg = g_build_filename (rt ? rt : "/tmp", "unity78-peek.svg", NULL);
+  GdkPixbuf *pb = load_svg_pixbuf (peek_svg, 18);
+  if (pb)
+    {
+      gtk_image_set_from_pixbuf (self->peek_entry->image, pb);
+      g_object_unref (pb);
+      g_free (self->last_peek_svg);
+      self->last_peek_svg = g_strdup (peek_svg);
+    }
+  else if (!self->last_peek_svg)
+    {
+      /* Crisp 10x18 fallback peek edge bar before panel-shell emits its first SVG */
+      GdkPixbuf *fb = gdk_pixbuf_new (GDK_COLORSPACE_RGB, TRUE, 8, 10, 18);
+      if (fb)
+        {
+          gdk_pixbuf_fill (fb, 0x00000000);
+          guchar *px = gdk_pixbuf_get_pixels (fb);
+          gint rs = gdk_pixbuf_get_rowstride (fb);
+          for (gint y = 2; y < 16; y++)
+            {
+              guchar *row = px + y * rs;
+              /* Subtle left divider hairline at x=1 */
+              row[1 * 4 + 0] = 0xFF;
+              row[1 * 4 + 1] = 0xFF;
+              row[1 * 4 + 2] = 0xFF;
+              row[1 * 4 + 3] = 0x55;
+              /* Subtle edge peek handle at x=5..8 */
+              for (gint x = 5; x <= 8; x++)
+                {
+                  row[x * 4 + 0] = 0xFF;
+                  row[x * 4 + 1] = 0xFF;
+                  row[x * 4 + 2] = 0xFF;
+                  row[x * 4 + 3] = 0x38;
+                }
+            }
+          gtk_image_set_from_pixbuf (self->peek_entry->image, fb);
+          g_object_unref (fb);
+        }
+    }
+  g_free (peek_svg);
+}
+
 static gboolean
 update_local_clock_cb (gpointer user_data)
 {
@@ -166,6 +217,7 @@ on_panel_state_signal (GDBusConnection *conn G_GNUC_UNUSED,
     gtk_label_set_text (self->clock_entry->label, clock_str);
 
   update_notif_image (self, notif_svg);
+  update_peek_image (self);
 }
 
 static void
@@ -194,6 +246,7 @@ cc_get_entries (IndicatorObject *io)
   GList *list = NULL;
   list = g_list_append (list, self->cc_entry);
   list = g_list_append (list, self->clock_entry);
+  list = g_list_append (list, self->peek_entry);
   return list;
 }
 
@@ -201,7 +254,11 @@ static guint
 cc_get_location (IndicatorObject *io, IndicatorObjectEntry *entry)
 {
   IndicatorControlCenter *self = INDICATOR_CONTROL_CENTER (io);
-  return (entry == self->cc_entry) ? 0 : 1;
+  if (entry == self->cc_entry)
+    return 0;
+  if (entry == self->clock_entry)
+    return 1;
+  return 2;
 }
 
 static void
@@ -212,6 +269,8 @@ cc_entry_activate (IndicatorObject *io, IndicatorObjectEntry *entry, guint times
     call_panel_shell (self, "ToggleControlCenter", NULL);
   else if (entry == self->clock_entry)
     call_panel_shell (self, "ToggleNotificationCenter", NULL);
+  else if (entry == self->peek_entry)
+    call_panel_shell (self, "ToggleShowDesktop", NULL);
 }
 
 static void
@@ -249,6 +308,7 @@ indicator_control_center_dispose (GObject *obj)
   g_clear_object (&self->bus);
   g_clear_pointer (&self->last_cc_svg, g_free);
   g_clear_pointer (&self->last_notif_svg, g_free);
+  g_clear_pointer (&self->last_peek_svg, g_free);
 
   G_OBJECT_CLASS (indicator_control_center_parent_class)->dispose (obj);
 }
@@ -295,6 +355,16 @@ indicator_control_center_init (IndicatorControlCenter *self)
   self->clock_entry->image = GTK_IMAGE (gtk_image_new ());
   g_object_ref_sink (self->clock_entry->image);
   gtk_widget_hide (GTK_WIDGET (self->clock_entry->image));
+
+  /* Entry 3: Top-right Show Desktop / Peek strip beside Date & Time */
+  self->peek_entry = g_new0 (IndicatorObjectEntry, 1);
+  self->peek_entry->parent_object = INDICATOR_OBJECT (self);
+  self->peek_entry->name_hint = "unity78-popup-peek-desktop";
+  self->peek_entry->accessible_desc = "Show Desktop";
+  self->peek_entry->image = GTK_IMAGE (gtk_image_new ());
+  g_object_ref_sink (self->peek_entry->image);
+  gtk_widget_show (GTK_WIDGET (self->peek_entry->image));
+  update_peek_image (self);
 
   update_local_clock_cb (self);
   self->clock_timer_id = g_timeout_add_seconds (1, update_local_clock_cb, self);
