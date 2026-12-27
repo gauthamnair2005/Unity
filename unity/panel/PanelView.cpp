@@ -175,9 +175,6 @@ PanelView::PanelView(MockableBaseWindow* parent, menu::Manager::Ptr const& menus
 
   LoadTextures();
   TextureCache::GetDefault().themed_invalidated.connect(sigc::mem_fun(this, &PanelView::LoadTextures));
-
-  if (chameleon_panel_)
-    bg_effect_helper_.enabled = true;
 }
 
 PanelView::~PanelView()
@@ -380,10 +377,14 @@ PanelView::Draw(nux::GraphicsEngine& GfxContext, bool force_draw)
 
   UpdateBackground();
 
+  if (IsTransparent() && !bg_effect_helper_.enabled() && GetTopLevelViewWindow())
+    bg_effect_helper_.enabled = true;
+
   bool overlay_mode = InOverlayMode();
   bool glass_mode = overlay_mode || mua_glass_active_ || chameleon_panel_;
   GfxContext.PushClippingRectangle(isect);
 
+  bool drew_blur = false;
   if (IsTransparent())
   {
     if (BackgroundEffectHelper::blur_type != BLUR_NONE)
@@ -397,6 +398,7 @@ PanelView::Draw(nux::GraphicsEngine& GfxContext, bool force_draw)
 
     if (bg_blur_texture_.IsValid())
     {
+      drew_blur = true;
       nux::TexCoordXForm texxform_blur_bg;
       texxform_blur_bg.flip_v_coord = true;
       texxform_blur_bg.SetTexCoordType(nux::TexCoordXForm::OFFSET_COORD);
@@ -439,7 +441,7 @@ PanelView::Draw(nux::GraphicsEngine& GfxContext, bool force_draw)
       GfxContext.PopClippingRectangle();
     }
 
-    if (glass_mode && !Settings::Instance().low_gfx())
+    if (drew_blur && glass_mode && !Settings::Instance().low_gfx())
     {
       nux::GetPainter().RenderSinglePaintLayer(GfxContext, geo, bg_darken_layer_.get());
 
@@ -466,7 +468,7 @@ PanelView::Draw(nux::GraphicsEngine& GfxContext, bool force_draw)
     }
   }
 
-  if (!glass_mode || !GfxContext.UsingGLSLCodePath())
+  if (!drew_blur || !glass_mode || !GfxContext.UsingGLSLCodePath())
     nux::GetPainter().RenderSinglePaintLayer(GfxContext, geo, bg_layer_.get());
 
   GfxContext.PopClippingRectangle();
@@ -484,7 +486,8 @@ PanelView::DrawContent(nux::GraphicsEngine& GfxContext, bool force_draw)
   nux::Geometry const& geo = GetGeometry();
   bool overlay_mode = InOverlayMode();
   bool glass_mode = overlay_mode || mua_glass_active_ || chameleon_panel_;
-  int bgs = 1;
+  int bgs = 0;
+  bool pushed_blur = false;
 
   GfxContext.PushClippingRectangle(geo);
 
@@ -493,6 +496,7 @@ PanelView::DrawContent(nux::GraphicsEngine& GfxContext, bool force_draw)
 
   if (bg_blur_texture_.IsValid() && IsTransparent())
   {
+    pushed_blur = true;
     nux::Geometry const& geo_absolute = GetAbsoluteGeometry();
     nux::TexCoordXForm texxform_blur_bg;
     texxform_blur_bg.flip_v_coord = true;
@@ -569,8 +573,11 @@ PanelView::DrawContent(nux::GraphicsEngine& GfxContext, bool force_draw)
     }
   }
 
-  if (!glass_mode || !GfxContext.UsingGLSLCodePath())
+  if (!pushed_blur || !glass_mode || !GfxContext.UsingGLSLCodePath())
+  {
     gPainter.PushLayer(GfxContext, geo, bg_layer_.get());
+    bgs++;
+  }
 
   if (glass_mode && !Settings::Instance().low_gfx())
   {
@@ -589,10 +596,12 @@ PanelView::DrawContent(nux::GraphicsEngine& GfxContext, bool force_draw)
                                        nux::color::White,
                                        false,
                                        rop);
+    bgs++;
   }
   layout_->ProcessDraw(GfxContext, force_draw);
 
-  gPainter.PopBackground(bgs);
+  if (bgs > 0)
+    gPainter.PopBackground(bgs);
 
   GfxContext.GetRenderStates().SetBlend(false);
   GfxContext.PopClippingRectangle();
@@ -614,7 +623,10 @@ PanelView::UpdateBackground()
 
   if (overlay_is_open_ || wm.IsScaleActive() || mua_glass_active_ || chameleon_panel_)
   {
-    bg_layer_.reset(new nux::ColorLayer(wm.average_color(), true, rop));
+    rop.Blend = false;
+    nux::Color c = wm.average_color();
+    c.alpha = 1.0f;
+    bg_layer_.reset(new nux::ColorLayer(c, true, rop));
   }
   else
   {

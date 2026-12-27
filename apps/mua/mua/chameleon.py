@@ -8,6 +8,7 @@ root property, computing the EXACT same Chameleon color as Unity 7's `BGHash::Ma
 import colorsys
 import os
 import subprocess
+import threading
 import urllib.parse
 
 import gi
@@ -206,15 +207,25 @@ class ChameleonEngine(GObject.Object):
             self._set_target(CHAMELEON_PRESETS[name], animate=True)
 
     def refresh(self, animate=True):
-        raw = _read_root_representative_color()
-        if raw is None and self._bg is not None:
-            raw = _sample_wallpaper_rgb(self._bg)
-        if raw is not None:
-            self._raw_rgb = raw
-            tuned = _bghash_match_color(*raw)
-        else:
-            tuned = DEFAULT_CHAMELEON_RGB
-        self._set_target(tuned, animate=animate)
+        """Non-blocking background wallpaper/BGHash color sampling (never stalls UI)."""
+        def _worker():
+            raw = _read_root_representative_color()
+            if raw is None and self._bg is not None:
+                raw = _sample_wallpaper_rgb(self._bg)
+            if raw is not None:
+                tuned = _bghash_match_color(*raw)
+            else:
+                tuned = DEFAULT_CHAMELEON_RGB
+
+            def _apply():
+                if raw is not None:
+                    self._raw_rgb = raw
+                self._set_target(tuned, animate=animate)
+                return False
+
+            GLib.idle_add(_apply)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _set_target(self, target, animate=True):
         self._target_rgb = target

@@ -12,6 +12,7 @@ GPU Gaussian blur) anchored beneath Unity 7.8's Chameleon Top Panel:
 """
 
 import calendar
+from concurrent.futures import ThreadPoolExecutor
 import datetime
 import glob
 import os
@@ -21,6 +22,8 @@ import subprocess
 import sys
 import threading
 import time
+
+EXECUTOR = ThreadPoolExecutor(max_workers=6, thread_name_prefix="unity78-panel")
 
 for p in ("/opt/unity-7.8/lib/mua", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mua")):
     if os.path.isdir(p) and p not in sys.path:
@@ -549,6 +552,10 @@ class ControlCenterPopup(BaseGlassPopup):
         self._updating_sliders = False
         self._bl_dev, self._bl_pct, self._bl_max = _read_sys_brightness()
         self._mpris_bus = None
+        self._br_debounce_id = 0
+        self._vol_debounce_id = 0
+        self._pending_br = None
+        self._pending_vol = None
 
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self.add(outer)
@@ -907,19 +914,14 @@ class ControlCenterPopup(BaseGlassPopup):
             subprocess.Popen(["/opt/unity-7.8/libexec/unity-78-session-manager", "--logout"],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    def refresh_ui(self):
-        self.stack.set_visible_child_name("main")
-        self.wifi_pass_box.hide()
-        self._pinned = False
-
-        # Brightness
-        self._bl_dev, self._bl_pct, self._bl_max = _read_sys_brightness()
+    def apply_snapshot(self, snap):
+        """Apply a background-fetched system snapshot onto widgets (0ms UI thread work)."""
+        self._bl_dev, self._bl_pct, self._bl_max = snap["brightness"]
         self._updating_sliders = True
         self.br_scale.set_value(self._bl_pct)
         self.br_lbl.set_text(f"{self._bl_pct}%")
 
-        # Volume
-        vol, muted = _read_volume()
+        vol, muted = snap["volume"]
         self.vol_scale.set_value(vol)
         self.vol_lbl.set_text("Mute" if muted else f"{vol}%")
         self.vol_ic.set_from_icon_name(
@@ -932,40 +934,33 @@ class ControlCenterPopup(BaseGlassPopup):
         )
         self._updating_sliders = False
 
-        # Wi-Fi
-        wifi_on, net_kind, ssid = _read_network_summary()
+        wifi_on, net_kind, ssid = snap["network"]
         self._set_tile_active((self.wifi_btn, self.wifi_arr), wifi_on or net_kind == "ethernet")
         self.wifi_sub.set_markup(f"<small>{GLib.markup_escape_text(ssid)}</small>")
 
-        # Bluetooth
-        bt_on, bt_txt = _read_bt_summary()
+        bt_on, bt_txt = snap["bt"]
         self._set_tile_active((self.bt_btn, self.bt_arr), bt_on)
         self.bt_sub.set_markup(f"<small>{GLib.markup_escape_text(bt_txt)}</small>")
 
-        # DND
         dnd = self.shell.dnd
         self._set_tile_active((self.dnd_btn,), dnd)
         self.dnd_sub.set_markup(f"<small>{'Silenced' if dnd else 'Off'}</small>")
 
-        # Power Profile
-        prof = _read_power_profile()
+        prof = snap["power_profile"]
         self._set_tile_active((self.pwr_btn,), prof == "performance")
         self.pwr_sub.set_markup(f"<small>{GLib.markup_escape_text(prof.replace('-', ' ').title())}</small>")
 
-        # Fn-Lock
         fn_locked = os.path.isfile(FNLOCK_FILE)
         self._set_tile_active((self.fn_btn,), fn_locked)
         self.fn_sub.set_markup(f"<small>{'Function F1-F12' if fn_locked else 'Media Keys'}</small>")
 
-        # Battery footer
-        has_bat, bat_pct, bat_st = _read_battery()
+        has_bat, bat_pct, bat_st = snap["battery"]
         if has_bat:
             self.bat_lbl.set_markup(f"<small>Battery {bat_pct}% • {GLib.markup_escape_text(bat_st)}</small>")
         else:
             self.bat_lbl.set_markup("<small>AC Power</small>")
 
-        # MPRIS2 Media
-        mpris = _read_mpris()
+        mpris = snap["mpris"]
         if mpris:
             bus_n, status, title, artist = mpris
             self._mpris_bus = bus_n
@@ -980,50 +975,76 @@ class ControlCenterPopup(BaseGlassPopup):
             self._mpris_bus = None
             self.media_card.hide()
 
+    def refresh_ui(self):
+        """Instant non-blocking open from cached snapshot + parallel background refresh."""
+        self.stack.set_visible_child_name("main")
+        self.wifi_pass_box.hide()
+        self._pinned = False
+        self.apply_snapshot(self.shell.cached_state)
+        self.shell.refresh_async(on_done=lambda snap: self.apply_snapshot(snap) if self.get_visible() else None)
+
     def _on_brightness_changed(self, sc):
         v = int(round(sc.get_value()))
         self.br_lbl.set_text(f"{v}%")
         if not self._updating_sliders:
-            _set_sys_brightness(self._bl_dev, v, self._bl_max)
+            self._pending_br = (self._bl_dev, v, self._bl_max)
+            if not self._br_debounce_id:
+                self._br_debounce_id = GLib.timeout_add(40, self._flush_brightness)
+
+    def _flush_brightness(self):
+        self._br_debounce_id = 0
+        req = self._pending_br
+        self._pending_br = None
+        if req:
+            EXECUTOR.submit(_set_sys_brightness, *req)
+        return False
 
     def _on_volume_changed(self, sc):
         v = int(round(sc.get_value()))
         self.vol_lbl.set_text(f"{v}%")
         if not self._updating_sliders:
-            _set_volume(v)
-            GLib.timeout_add(180, self.shell.refresh_panel_state)
+            self._pending_vol = v
+            if not self._vol_debounce_id:
+                self._vol_debounce_id = GLib.timeout_add(45, self._flush_volume)
+
+    def _flush_volume(self):
+        self._vol_debounce_id = 0
+        v = self._pending_vol
+        self._pending_vol = None
+        if v is not None:
+            EXECUTOR.submit(_set_volume, v)
+            GLib.timeout_add(220, lambda: (self.shell.refresh_async(), False)[1])
+        return False
 
     def _on_mute_clicked(self, _b):
-        _toggle_mute()
-        GLib.timeout_add(160, lambda: (self.refresh_ui(), self.shell.refresh_panel_state(), False)[2])
+        EXECUTOR.submit(_toggle_mute)
+        GLib.timeout_add(160, lambda: (self.shell.refresh_async(on_done=lambda s: self.apply_snapshot(s) if self.get_visible() else None), False)[1])
 
     def _on_mpris_btn(self, method):
         if self._mpris_bus:
-            _mpris_cmd(self._mpris_bus, method)
-            GLib.timeout_add(250, lambda: (self.refresh_ui(), False)[1])
+            EXECUTOR.submit(_mpris_cmd, self._mpris_bus, method)
+            GLib.timeout_add(250, lambda: (self.shell.refresh_async(on_done=lambda s: self.apply_snapshot(s) if self.get_visible() else None), False)[1])
 
     def _toggle_wifi(self):
-        wifi_on, _, _ = _read_network_summary()
-        subprocess.Popen(["nmcli", "radio", "wifi", "off" if wifi_on else "on"],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        GLib.timeout_add(500, lambda: (self.refresh_ui(), self.shell.refresh_panel_state(), False)[2])
+        wifi_on = self.shell.cached_state["network"][0]
+        EXECUTOR.submit(_run, ["nmcli", "radio", "wifi", "off" if wifi_on else "on"], 3.0)
+        GLib.timeout_add(450, lambda: (self.shell.refresh_async(on_done=lambda s: self.apply_snapshot(s) if self.get_visible() else None), False)[1])
 
     def _toggle_bt(self):
-        bt_on, _ = _read_bt_summary()
-        subprocess.Popen(["bluetoothctl", "power", "off" if bt_on else "on"],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        GLib.timeout_add(500, lambda: (self.refresh_ui(), self.shell.refresh_panel_state(), False)[2])
+        bt_on = self.shell.cached_state["bt"][0]
+        EXECUTOR.submit(_run, ["bluetoothctl", "power", "off" if bt_on else "on"], 3.0)
+        GLib.timeout_add(450, lambda: (self.shell.refresh_async(on_done=lambda s: self.apply_snapshot(s) if self.get_visible() else None), False)[1])
 
     def _toggle_dnd(self):
         self.shell.set_dnd(not self.shell.dnd)
-        self.refresh_ui()
+        self.apply_snapshot(self.shell.cached_state)
 
     def _cycle_power_profile(self):
-        cur = _read_power_profile()
+        cur = self.shell.cached_state["power_profile"]
         order = ["power-saver", "balanced", "performance"]
         nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else "balanced"
-        subprocess.Popen(["powerprofilesctl", "set", nxt], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        GLib.timeout_add(250, lambda: (self.refresh_ui(), False)[1])
+        EXECUTOR.submit(_run, ["powerprofilesctl", "set", nxt], 2.0)
+        GLib.timeout_add(250, lambda: (self.shell.refresh_async(on_done=lambda s: self.apply_snapshot(s) if self.get_visible() else None), False)[1])
 
     def _toggle_fnlock(self):
         os.makedirs(os.path.dirname(FNLOCK_FILE), exist_ok=True)
@@ -1034,7 +1055,7 @@ class ControlCenterPopup(BaseGlassPopup):
                 pass
         else:
             open(FNLOCK_FILE, "w").write("1\n")
-        self.refresh_ui()
+        self.apply_snapshot(self.shell.cached_state)
 
     def _open_wifi_page(self):
         self.stack.set_visible_child_name("wifi")
@@ -1097,23 +1118,30 @@ class ControlCenterPopup(BaseGlassPopup):
 
     def _wifi_click(self, ssid, in_use, sec):
         if in_use:
-            subprocess.Popen(["nmcli", "con", "down", ssid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            GLib.timeout_add(700, self._populate_wifi)
+            EXECUTOR.submit(_run, ["nmcli", "con", "down", ssid], 4.0)
+            GLib.timeout_add(700, lambda: (self._populate_wifi(), self.shell.refresh_async(), False)[2])
             return
-        # Try saved connection first; if secured & unsaved, show inline password field
-        rc, _ = _run(["nmcli", "con", "up", ssid], timeout=3.5)
-        if rc == 0:
-            GLib.timeout_add(400, lambda: (self._populate_wifi(), self.shell.refresh_panel_state(), False)[2])
-        elif sec and sec != "--":
-            self._pending_ssid = ssid
-            self._pinned = True
-            self.wifi_pass_entry.set_text("")
-            self.wifi_pass_entry.set_placeholder_text(f"Password for {ssid}…")
-            self.wifi_pass_box.show_all()
-            self.wifi_pass_entry.grab_focus()
-        else:
-            subprocess.Popen(["nmcli", "dev", "wifi", "connect", ssid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            GLib.timeout_add(1200, self._populate_wifi)
+
+        def _try_connect():
+            rc, _ = _run(["nmcli", "con", "up", ssid], timeout=3.5)
+            def _after():
+                if rc == 0:
+                    self._populate_wifi()
+                    self.shell.refresh_async()
+                elif sec and sec != "--":
+                    self._pending_ssid = ssid
+                    self._pinned = True
+                    self.wifi_pass_entry.set_text("")
+                    self.wifi_pass_entry.set_placeholder_text(f"Password for {ssid}…")
+                    self.wifi_pass_box.show_all()
+                    self.wifi_pass_entry.grab_focus()
+                else:
+                    EXECUTOR.submit(_run, ["nmcli", "dev", "wifi", "connect", ssid], 6.0)
+                    GLib.timeout_add(1200, lambda: (self._populate_wifi(), self.shell.refresh_async(), False)[2])
+                return False
+            GLib.idle_add(_after)
+
+        EXECUTOR.submit(_try_connect)
 
     def _submit_wifi_pass(self):
         ssid = self._pending_ssid
@@ -1191,20 +1219,33 @@ class ControlCenterPopup(BaseGlassPopup):
     def _populate_audio(self):
         for c in self.audio_list.get_children():
             self.audio_list.remove(c)
-        rc, out = _run(["wpctl", "status"], timeout=2)
-        sinks = []
-        in_sinks = False
-        if rc == 0:
-            for line in out.splitlines():
-                if "Sinks:" in line:
-                    in_sinks = True
-                    continue
-                if in_sinks:
-                    if not line.strip() or ("Sources:" in line) or ("Filters:" in line) or ("Streams:" in line) or ("Video" in line):
-                        break
-                    m = re.search(r"(\*?)\s*(\d+)\.\s+([^[]+)", line)
-                    if m:
-                        sinks.append((m.group(1) == "*", m.group(2), m.group(3).strip()))
+        lbl = Gtk.Label(label="Loading audio devices…", xalign=0)
+        lbl.get_style_context().add_class("cc-dim")
+        self.audio_list.pack_start(lbl, False, False, 4)
+        self.audio_list.show_all()
+
+        def worker():
+            rc, out = _run(["wpctl", "status"], timeout=2)
+            sinks = []
+            in_sinks = False
+            if rc == 0:
+                for line in out.splitlines():
+                    if "Sinks:" in line:
+                        in_sinks = True
+                        continue
+                    if in_sinks:
+                        if not line.strip() or ("Sources:" in line) or ("Filters:" in line) or ("Streams:" in line) or ("Video" in line):
+                            break
+                        m = re.search(r"(\*?)\s*(\d+)\.\s+([^[]+)", line)
+                        if m:
+                            sinks.append((m.group(1) == "*", m.group(2), m.group(3).strip()))
+            GLib.idle_add(self._render_audio, sinks)
+
+        EXECUTOR.submit(worker)
+
+    def _render_audio(self, sinks):
+        for c in self.audio_list.get_children():
+            self.audio_list.remove(c)
         for active, sid, name in sinks:
             b = Gtk.Button()
             b.get_style_context().add_class("cc-row-btn")
@@ -1219,8 +1260,8 @@ class ControlCenterPopup(BaseGlassPopup):
             hb.pack_start(tl, True, True, 0)
             b.add(hb)
             b.connect("clicked", lambda _w, i=sid: (
-                subprocess.Popen(["wpctl", "set-default", i], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
-                GLib.timeout_add(250, self._populate_audio),
+                EXECUTOR.submit(_run, ["wpctl", "set-default", i], 2.0),
+                GLib.timeout_add(250, lambda: (self._populate_audio(), False)[1]),
             ))
             self.audio_list.pack_start(b, False, False, 0)
         self.audio_list.show_all()
@@ -1437,14 +1478,24 @@ class UnityPanelShell:
         self._next_nid = 1
         self._unread = 0
         self._bus = None
+        self._refresh_inflight = False
+        self.cached_state = {
+            "brightness": _read_sys_brightness(),
+            "volume": (50, False),
+            "network": (True, "wifi", "Connected"),
+            "bt": (False, "Off"),
+            "power_profile": "balanced",
+            "battery": _read_battery(),
+            "mpris": None,
+        }
 
         self.cc_popup = ControlCenterPopup(self)
         self.notif_popup = NotificationCalendarPopup(self)
 
         self._setup_dbus()
         self._start_notification_monitor()
-        self.refresh_panel_state()
-        GLib.timeout_add_seconds(3, self.refresh_panel_state)
+        self.refresh_async()
+        GLib.timeout_add_seconds(5, self._periodic_refresh)
 
     def _setup_dbus(self):
         node_info = Gio.DBusNodeInfo.new_for_xml(INTROSPECTION_XML)
@@ -1476,12 +1527,12 @@ class UnityPanelShell:
         elif method == "HideAll":
             GLib.idle_add(self.hide_all)
         elif method == "RequestStateSync":
-            GLib.idle_add(self.refresh_panel_state)
+            GLib.idle_add(self.refresh_async)
         elif method == "AdjustVolume":
             delta = params.unpack()[0]
-            vol, _ = _read_volume()
-            _set_volume(vol + delta)
-            GLib.timeout_add(160, self.refresh_panel_state)
+            vol = self.cached_state["volume"][0]
+            EXECUTOR.submit(_set_volume, vol + delta)
+            GLib.timeout_add(160, lambda: (self.refresh_async(), False)[1])
         invocation.return_value(None)
 
     def toggle_control_center(self):
@@ -1586,27 +1637,68 @@ class UnityPanelShell:
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def refresh_panel_state(self):
-        _, net_kind, _ = _read_network_summary()
-        vol, muted = _read_volume()
-        has_bat, bat_pct, bat_st = _read_battery()
-
-        cc_svg = _write_cc_pill_svg(net_kind, vol, muted, has_bat, bat_pct, bat_st)
-        notif_svg = _write_notif_dot_svg(self._unread, self.dnd)
-        clock_str = datetime.datetime.now().strftime("%b %-d  %-I:%M %p")
-
-        if self._bus is not None:
-            try:
-                self._bus.emit_signal(
-                    None,
-                    OBJ_PATH,
-                    IFACE_NAME,
-                    "PanelStateChanged",
-                    GLib.Variant("(sss)", (cc_svg, clock_str, notif_svg)),
-                )
-            except Exception:
-                pass
+    def _periodic_refresh(self):
+        self.refresh_async()
         return True
+
+    def refresh_async(self, on_done=None):
+        """Fan out all system probes across worker threads in parallel (never blocks UI or audio)."""
+        if self._refresh_inflight:
+            return False
+        self._refresh_inflight = True
+
+        def _collect():
+            try:
+                f_net = EXECUTOR.submit(_read_network_summary)
+                f_vol = EXECUTOR.submit(_read_volume)
+                f_bt = EXECUTOR.submit(_read_bt_summary)
+                f_prof = EXECUTOR.submit(_read_power_profile)
+                f_mpris = EXECUTOR.submit(_read_mpris)
+                snap = {
+                    "brightness": _read_sys_brightness(),
+                    "battery": _read_battery(),
+                    "network": f_net.result(timeout=3.0),
+                    "volume": f_vol.result(timeout=3.0),
+                    "bt": f_bt.result(timeout=3.0),
+                    "power_profile": f_prof.result(timeout=3.0),
+                    "mpris": f_mpris.result(timeout=3.0),
+                }
+                _, net_kind, _ = snap["network"]
+                vol, muted = snap["volume"]
+                has_bat, bat_pct, bat_st = snap["battery"]
+                cc_svg = _write_cc_pill_svg(net_kind, vol, muted, has_bat, bat_pct, bat_st)
+                notif_svg = _write_notif_dot_svg(self._unread, self.dnd)
+                clock_str = datetime.datetime.now().strftime("%b %-d  %-I:%M %p")
+            except Exception:
+                snap = None
+                cc_svg = notif_svg = clock_str = ""
+
+            def _apply():
+                self._refresh_inflight = False
+                if snap is not None:
+                    self.cached_state = snap
+                    if self._bus is not None:
+                        try:
+                            self._bus.emit_signal(
+                                None,
+                                OBJ_PATH,
+                                IFACE_NAME,
+                                "PanelStateChanged",
+                                GLib.Variant("(sss)", (cc_svg, clock_str, notif_svg)),
+                            )
+                        except Exception:
+                            pass
+                    if on_done:
+                        on_done(snap)
+                return False
+
+            GLib.idle_add(_apply)
+
+        EXECUTOR.submit(_collect)
+        return False
+
+    def refresh_panel_state(self):
+        return self.refresh_async()
 
 
 def main():

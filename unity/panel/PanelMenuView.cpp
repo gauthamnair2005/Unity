@@ -594,7 +594,9 @@ void PanelMenuView::Draw(nux::GraphicsEngine& GfxContext, bool force_draw)
 
   GfxContext.PushClippingRectangle(geo);
 
-  /* "Clear" out the background */
+  /* Repaint PanelView's Chameleon glass background cleanly before drawing title/menus */
+  nux::GetPainter().PaintBackground(GfxContext, geo);
+
   nux::ROPConfig rop;
   rop.Blend = true;
   rop.SrcBlend = GL_ONE;
@@ -608,12 +610,11 @@ void PanelMenuView::Draw(nux::GraphicsEngine& GfxContext, bool force_draw)
     guint blend_alpha = 0, blend_src = 0, blend_dest = 0;
 
     GfxContext.GetRenderStates().GetBlend(blend_alpha, blend_src, blend_dest);
+    GfxContext.GetRenderStates().SetBlend(true, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 
     if (ShouldDrawFadingTitle())
     {
       UpdateTitleGradientTexture();
-
-      GfxContext.GetRenderStates().SetBlend(true, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 
       nux::TexCoordXForm texxform0;
       nux::TexCoordXForm texxform1;

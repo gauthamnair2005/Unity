@@ -3321,9 +3321,7 @@ bool UnityWindow::glDraw(const GLMatrix& matrix,
                                          CompWindowStateMaximizedVertMask |
                                          CompWindowStateFullscreenMask)) != 0;
     float radius = is_max_or_fs ? 0.0f : static_cast<float>(mua_corner_radius_);
-    uScreen->paintMuaBackdropBlur(window->x(), window->y(),
-                                  window->width(), window->height(),
-                                  attrib.opacity / 65535.0f, radius);
+    uScreen->paintMuaBackdropBlur(this, region, attrib.opacity / 65535.0f, radius);
   }
 
   deco_win_->Draw(matrix, attrib, region, mask);
@@ -3341,7 +3339,30 @@ bool UnityWindow::damageRect(bool initial, CompRect const& rect)
     return true;
 
   if (initial)
+  {
     deco_win_->Update();
+    if (is_mua_glass_)
+      mua_blur_dirty_ = true;
+  }
+  else if (!is_mua_glass_ && !uScreen->mua_glass_windows_.empty())
+  {
+    int64_t now_us = g_get_monotonic_time();
+    CompRect dmg_screen(window->x() + rect.x(), window->y() + rect.y(), rect.width(), rect.height());
+    for (UnityWindow* mw : uScreen->mua_glass_windows_)
+    {
+      if (!mw || !mw->window || !mw->window->isMapped() || mw->window->minimized())
+        continue;
+      if (!mw->mua_blur_dirty_ && (now_us - mw->mua_last_blur_us_) >= 85000)
+      {
+        CompRect mgeo(mw->window->x(), mw->window->y(), mw->window->width(), mw->window->height());
+        if (!(dmg_screen & mgeo).isEmpty())
+        {
+          mw->mua_blur_dirty_ = true;
+          uScreen->cScreen->damageRegion(mgeo);
+        }
+      }
+    }
+  }
 
   return cWindow->damageRect(initial, rect);
 }
@@ -3603,6 +3624,8 @@ void UnityWindow::getOutputExtents(CompWindowExtents& output)
 
 void UnityWindow::moveNotify(int x, int y, bool immediate)
 {
+  if (is_mua_glass_)
+    mua_blur_dirty_ = true;
   deco_win_->UpdateDecorationPositionDelayed();
   PluginAdapter::Default().NotifyMoved(window, x, y);
   window->moveNotify(x, y, immediate);
@@ -3610,6 +3633,8 @@ void UnityWindow::moveNotify(int x, int y, bool immediate)
 
 void UnityWindow::resizeNotify(int x, int y, int w, int h)
 {
+  if (is_mua_glass_)
+    mua_blur_dirty_ = true;
   deco_win_->UpdateDecorationPositionDelayed();
   CleanupCachedTextures();
   PluginAdapter::Default().NotifyResized(window, x, y, w, h);
@@ -4446,6 +4471,15 @@ UnityWindow::UnityWindow(CompWindow* window)
   , is_nux_window_(PluginAdapter::IsNuxWindow(window))
   , is_mua_glass_(false)
   , mua_corner_radius_(10)
+  , mua_blur_tex_(0)
+  , mua_blur_w_(0)
+  , mua_blur_h_(0)
+  , mua_blur_x_(0)
+  , mua_blur_y_(0)
+  , mua_blur_tex_w_(0)
+  , mua_blur_tex_h_(0)
+  , mua_blur_dirty_(true)
+  , mua_last_blur_us_(0)
 {
   UpdateMuaGlassProperty();
   WindowInterface::setHandler(window);
@@ -4844,6 +4878,13 @@ void UnityWindow::paintThumbnail(nux::Geometry const& geo, float alpha, float pa
 
 UnityWindow::~UnityWindow()
 {
+  uScreen->mua_glass_windows_.erase(this);
+  if (mua_blur_tex_)
+  {
+    glDeleteTextures(1, &mua_blur_tex_);
+    mua_blur_tex_ = 0;
+  }
+
   if (uScreen->newFocusedWindow && UnityWindow::get(uScreen->newFocusedWindow) == this)
     uScreen->newFocusedWindow = NULL;
 
@@ -5272,7 +5313,20 @@ void UnityWindow::UpdateMuaGlassProperty()
   };
 
   long val = 0;
-  is_mua_glass_ = (read_cardinal(uScreen->mua_glass_atom_, val) && val != 0);
+  bool next_mua = (read_cardinal(uScreen->mua_glass_atom_, val) && val != 0);
+  if (next_mua != is_mua_glass_)
+  {
+    is_mua_glass_ = next_mua;
+    if (is_mua_glass_)
+    {
+      uScreen->mua_glass_windows_.insert(this);
+      mua_blur_dirty_ = true;
+    }
+    else
+    {
+      uScreen->mua_glass_windows_.erase(this);
+    }
+  }
 
   long rad = 10;
   if (read_cardinal(uScreen->mua_radius_atom_, rad) && rad >= 0 && rad <= 48)
@@ -5281,9 +5335,16 @@ void UnityWindow::UpdateMuaGlassProperty()
     mua_corner_radius_ = 10;
 }
 
-void UnityScreen::paintMuaBackdropBlur(int x, int y, int w, int h, float opacity, float radius)
+void UnityScreen::paintMuaBackdropBlur(UnityWindow* uw, CompRegion const& region, float opacity, float radius)
 {
-  if (w <= 2 || h <= 2 || opacity <= 0.01f || Settings::Instance().low_gfx())
+  if (!uw || !uw->window || opacity <= 0.01f || Settings::Instance().low_gfx())
+    return;
+
+  int x = uw->window->x();
+  int y = uw->window->y();
+  int w = uw->window->width();
+  int h = uw->window->height();
+  if (w <= 2 || h <= 2)
     return;
 
   auto& st = GetMuaBlurState();
@@ -5305,6 +5366,24 @@ void UnityScreen::paintMuaBackdropBlur(int x, int y, int w, int h, float opacity
   if (cw <= 2 || ch <= 2)
     return;
 
+  CompRect full_rect(cx0, cy0, cw, ch);
+  CompRegion clipped_region = region & full_rect;
+  if (clipped_region.isEmpty())
+    return;
+
+  bool geo_changed = (cx0 != uw->mua_blur_x_ || cy0 != uw->mua_blur_y_ ||
+                      cw != uw->mua_blur_w_ || ch != uw->mua_blur_h_);
+  bool needs_capture = (uw->mua_blur_dirty_ || geo_changed || uw->mua_blur_tex_ == 0);
+  // Only capture framebuffer when Compiz repainted the ENTIRE window rect cleanly behind us!
+  bool full_bg_clean = region.contains(full_rect);
+
+  if (needs_capture && !full_bg_clean)
+    cScreen->damageRegion(full_rect);
+
+  bool do_capture = needs_capture && full_bg_clean;
+  if (!do_capture && uw->mua_blur_tex_ == 0)
+    return;
+
   GLint prev_prog = 0;
   GLint prev_draw_fbo = 0;
   GLint prev_read_fbo = 0;
@@ -5313,6 +5392,7 @@ void UnityScreen::paintMuaBackdropBlur(int x, int y, int w, int h, float opacity
   GLint prev_vbo = 0;
   GLint prev_src_rgb = GL_ONE, prev_dst_rgb = GL_ZERO;
   GLint prev_src_a = GL_ONE, prev_dst_a = GL_ZERO;
+  GLint prev_scissor_box[4] = {0, 0, 0, 0};
   GLboolean prev_blend = glIsEnabled(GL_BLEND);
   GLboolean prev_scissor = glIsEnabled(GL_SCISSOR_TEST);
   GLboolean prev_depth = glIsEnabled(GL_DEPTH_TEST);
@@ -5334,85 +5414,111 @@ void UnityScreen::paintMuaBackdropBlur(int x, int y, int w, int h, float opacity
   glGetIntegerv(GL_BLEND_DST_RGB, &prev_dst_rgb);
   glGetIntegerv(GL_BLEND_SRC_ALPHA, &prev_src_a);
   glGetIntegerv(GL_BLEND_DST_ALPHA, &prev_dst_a);
-
-  st.ensureBuffers(cw, ch);
-
-  // Restore draw/read FBO for capture
-#ifndef USE_GLES
-  (*GL::bindFramebuffer)(GL_DRAW_FRAMEBUFFER_EXT, prev_draw_fbo);
-  (*GL::bindFramebuffer)(GL_READ_FRAMEBUFFER_EXT, prev_draw_fbo);
-#else
-  (*GL::bindFramebuffer)(GL_FRAMEBUFFER, prev_draw_fbo);
-#endif
-
-  int gl_x = vp[0] + cx0;
-  int gl_y = vp[1] + (vp[3] - cy1);
-  glBindTexture(GL_TEXTURE_2D, st.tex_src);
-  glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, gl_x, gl_y, cw, ch);
+  glGetIntegerv(GL_SCISSOR_BOX, prev_scissor_box);
 
   if (GL::bindBuffer)
     (*GL::bindBuffer)(GL_ARRAY_BUFFER, 0);
 
-  glDisable(GL_BLEND);
-  glDisable(GL_SCISSOR_TEST);
   glDisable(GL_DEPTH_TEST);
   glDisable(GL_CULL_FACE);
 
-  float u_max = static_cast<float>(cw) / static_cast<float>(st.src_w);
-  float v_max = static_cast<float>(ch) / static_cast<float>(st.src_h);
-
   const GLfloat full_pos[8] = {-1.0f, -1.0f,  1.0f, -1.0f,  -1.0f, 1.0f,  1.0f, 1.0f};
-  const GLfloat src_uv[8]   = { 0.0f,  0.0f, u_max,  0.0f,   0.0f, v_max, u_max, v_max};
-  const GLfloat unit_uv[8]  = { 0.0f,  0.0f,  1.0f,  0.0f,   0.0f,  1.0f,  1.0f,  1.0f};
+  const GLfloat unit_uv[8]  = { 0.0f,  0.0f,  1.0f,  0.0f,   0.0f,  1.0f,  1.0f, 1.0f};
 
-  (*GL::useProgram)(st.blur_prog);
-  (*GL::uniform1i)(st.blur_tex_loc, 0);
-  (*GL::enableVertexAttribArray)(st.blur_pos_loc);
-  (*GL::enableVertexAttribArray)(st.blur_uv_loc);
-  (*GL::vertexAttribPointer)(st.blur_pos_loc, 2, GL_FLOAT, GL_FALSE, 0, full_pos);
+  if (do_capture)
+  {
+    st.ensureBuffers(cw, ch);
 
-  glViewport(0, 0, st.blur_w, st.blur_h);
+    if (uw->mua_blur_tex_ == 0)
+      glGenTextures(1, &uw->mua_blur_tex_);
+    if (uw->mua_blur_tex_w_ != st.blur_w || uw->mua_blur_tex_h_ != st.blur_h)
+    {
+      uw->mua_blur_tex_w_ = st.blur_w;
+      uw->mua_blur_tex_h_ = st.blur_h;
+      glBindTexture(GL_TEXTURE_2D, uw->mua_blur_tex_);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, st.blur_w, st.blur_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    }
 
-  // Pass 1H: src -> fbo_a
-  (*GL::bindFramebuffer)(GL_FRAMEBUFFER_EXT, st.fbo_a);
-  glBindTexture(GL_TEXTURE_2D, st.tex_src);
-  (*GL::vertexAttribPointer)(st.blur_uv_loc, 2, GL_FLOAT, GL_FALSE, 0, src_uv);
-  (*GL::uniform2f)(st.blur_dir_loc, 1.8f / static_cast<float>(st.src_w), 0.0f);
-  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-
-  // Pass 1V: tex_a -> fbo_b
-  (*GL::bindFramebuffer)(GL_FRAMEBUFFER_EXT, st.fbo_b);
-  glBindTexture(GL_TEXTURE_2D, st.tex_a);
-  (*GL::vertexAttribPointer)(st.blur_uv_loc, 2, GL_FLOAT, GL_FALSE, 0, unit_uv);
-  (*GL::uniform2f)(st.blur_dir_loc, 0.0f, 1.8f / static_cast<float>(st.blur_h));
-  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-
-  // Pass 2H: tex_b -> fbo_a (wider Dash-grade Gaussian sigma)
-  (*GL::bindFramebuffer)(GL_FRAMEBUFFER_EXT, st.fbo_a);
-  glBindTexture(GL_TEXTURE_2D, st.tex_b);
-  (*GL::uniform2f)(st.blur_dir_loc, 3.2f / static_cast<float>(st.blur_w), 0.0f);
-  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-
-  // Pass 2V: tex_a -> fbo_b
-  (*GL::bindFramebuffer)(GL_FRAMEBUFFER_EXT, st.fbo_b);
-  glBindTexture(GL_TEXTURE_2D, st.tex_a);
-  (*GL::uniform2f)(st.blur_dir_loc, 0.0f, 3.2f / static_cast<float>(st.blur_h));
-  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-
-  (*GL::disableVertexAttribArray)(st.blur_pos_loc);
-  (*GL::disableVertexAttribArray)(st.blur_uv_loc);
-
-  // Pass 3: Composite blurred backdrop back onto screen with SDF rounded corners
 #ifndef USE_GLES
-  (*GL::bindFramebuffer)(GL_DRAW_FRAMEBUFFER_EXT, prev_draw_fbo);
-  (*GL::bindFramebuffer)(GL_READ_FRAMEBUFFER_EXT, prev_read_fbo);
+    (*GL::bindFramebuffer)(GL_DRAW_FRAMEBUFFER_EXT, prev_draw_fbo);
+    (*GL::bindFramebuffer)(GL_READ_FRAMEBUFFER_EXT, prev_draw_fbo);
 #else
-  (*GL::bindFramebuffer)(GL_FRAMEBUFFER, prev_draw_fbo);
+    (*GL::bindFramebuffer)(GL_FRAMEBUFFER, prev_draw_fbo);
 #endif
-  glViewport(vp[0], vp[1], vp[2], vp[3]);
-  if (prev_scissor) glEnable(GL_SCISSOR_TEST);
+
+    int gl_x = vp[0] + cx0;
+    int gl_y = vp[1] + (vp[3] - cy1);
+    glBindTexture(GL_TEXTURE_2D, st.tex_src);
+    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, gl_x, gl_y, cw, ch);
+
+    glDisable(GL_BLEND);
+    glDisable(GL_SCISSOR_TEST);
+
+    float u_max = static_cast<float>(cw) / static_cast<float>(st.src_w);
+    float v_max = static_cast<float>(ch) / static_cast<float>(st.src_h);
+    const GLfloat src_uv[8] = {0.0f, 0.0f, u_max, 0.0f, 0.0f, v_max, u_max, v_max};
+
+    (*GL::useProgram)(st.blur_prog);
+    (*GL::uniform1i)(st.blur_tex_loc, 0);
+    (*GL::enableVertexAttribArray)(st.blur_pos_loc);
+    (*GL::enableVertexAttribArray)(st.blur_uv_loc);
+    (*GL::vertexAttribPointer)(st.blur_pos_loc, 2, GL_FLOAT, GL_FALSE, 0, full_pos);
+
+    glViewport(0, 0, st.blur_w, st.blur_h);
+
+    (*GL::bindFramebuffer)(GL_FRAMEBUFFER_EXT, st.fbo_a);
+    glBindTexture(GL_TEXTURE_2D, st.tex_src);
+    (*GL::vertexAttribPointer)(st.blur_uv_loc, 2, GL_FLOAT, GL_FALSE, 0, src_uv);
+    (*GL::uniform2f)(st.blur_dir_loc, 1.8f / static_cast<float>(st.src_w), 0.0f);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+    (*GL::bindFramebuffer)(GL_FRAMEBUFFER_EXT, st.fbo_b);
+    (*GL::framebufferTexture2D)(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, GL_TEXTURE_2D, st.tex_b, 0);
+    glBindTexture(GL_TEXTURE_2D, st.tex_a);
+    (*GL::vertexAttribPointer)(st.blur_uv_loc, 2, GL_FLOAT, GL_FALSE, 0, unit_uv);
+    (*GL::uniform2f)(st.blur_dir_loc, 0.0f, 1.8f / static_cast<float>(st.blur_h));
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+    (*GL::bindFramebuffer)(GL_FRAMEBUFFER_EXT, st.fbo_a);
+    glBindTexture(GL_TEXTURE_2D, st.tex_b);
+    (*GL::uniform2f)(st.blur_dir_loc, 3.2f / static_cast<float>(st.blur_w), 0.0f);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+    (*GL::bindFramebuffer)(GL_FRAMEBUFFER_EXT, st.fbo_b);
+    (*GL::framebufferTexture2D)(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, GL_TEXTURE_2D, uw->mua_blur_tex_, 0);
+    glBindTexture(GL_TEXTURE_2D, st.tex_a);
+    (*GL::uniform2f)(st.blur_dir_loc, 0.0f, 3.2f / static_cast<float>(st.blur_h));
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+    (*GL::framebufferTexture2D)(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, GL_TEXTURE_2D, st.tex_b, 0);
+
+    (*GL::disableVertexAttribArray)(st.blur_pos_loc);
+    (*GL::disableVertexAttribArray)(st.blur_uv_loc);
+
+    uw->mua_blur_x_ = cx0;
+    uw->mua_blur_y_ = cy0;
+    uw->mua_blur_w_ = cw;
+    uw->mua_blur_h_ = ch;
+    uw->mua_blur_dirty_ = false;
+    uw->mua_last_blur_us_ = g_get_monotonic_time();
+
+#ifndef USE_GLES
+    (*GL::bindFramebuffer)(GL_DRAW_FRAMEBUFFER_EXT, prev_draw_fbo);
+    (*GL::bindFramebuffer)(GL_READ_FRAMEBUFFER_EXT, prev_read_fbo);
+#else
+    (*GL::bindFramebuffer)(GL_FRAMEBUFFER, prev_draw_fbo);
+#endif
+    glViewport(vp[0], vp[1], vp[2], vp[3]);
+  }
+
+  // Composite cached blur strictly clipped to Compiz's damage `region`
   glEnable(GL_BLEND);
   glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+  glEnable(GL_SCISSOR_TEST);
 
   float nx0 = 2.0f * static_cast<float>(cx0) / static_cast<float>(vp[2]) - 1.0f;
   float nx1 = 2.0f * static_cast<float>(cx1) / static_cast<float>(vp[2]) - 1.0f;
@@ -5421,7 +5527,7 @@ void UnityScreen::paintMuaBackdropBlur(int x, int y, int w, int h, float opacity
   const GLfloat quad_pos[8] = {nx0, ny0,  nx1, ny0,  nx0, ny1,  nx1, ny1};
 
   (*GL::useProgram)(st.comp_prog);
-  glBindTexture(GL_TEXTURE_2D, st.tex_b);
+  glBindTexture(GL_TEXTURE_2D, uw->mua_blur_tex_);
   (*GL::uniform1i)(st.comp_tex_loc, 0);
   (*GL::uniform2f)(st.comp_size_loc, static_cast<float>(cw), static_cast<float>(ch));
   (*GL::uniform1f)(st.comp_radius_loc, radius);
@@ -5430,16 +5536,40 @@ void UnityScreen::paintMuaBackdropBlur(int x, int y, int w, int h, float opacity
   (*GL::enableVertexAttribArray)(st.comp_uv_loc);
   (*GL::vertexAttribPointer)(st.comp_pos_loc, 2, GL_FLOAT, GL_FALSE, 0, quad_pos);
   (*GL::vertexAttribPointer)(st.comp_uv_loc, 2, GL_FLOAT, GL_FALSE, 0, unit_uv);
-  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+  for (CompRect const& r : clipped_region.rects())
+  {
+    int sx = vp[0] + r.x();
+    int sy = vp[1] + (vp[3] - r.y2());
+    int sw = r.width();
+    int sh = r.height();
+    if (prev_scissor)
+    {
+      int ix0 = std::max(sx, prev_scissor_box[0]);
+      int iy0 = std::max(sy, prev_scissor_box[1]);
+      int ix1 = std::min(sx + sw, prev_scissor_box[0] + prev_scissor_box[2]);
+      int iy1 = std::min(sy + sh, prev_scissor_box[1] + prev_scissor_box[3]);
+      if (ix1 <= ix0 || iy1 <= iy0)
+        continue;
+      glScissor(ix0, iy0, ix1 - ix0, iy1 - iy0);
+    }
+    else
+    {
+      glScissor(sx, sy, sw, sh);
+    }
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+  }
+
   (*GL::disableVertexAttribArray)(st.comp_pos_loc);
   (*GL::disableVertexAttribArray)(st.comp_uv_loc);
 
-  // Restore all OpenGL state cleanly
   (*GL::useProgram)(prev_prog);
   if (GL::bindBuffer)
     (*GL::bindBuffer)(GL_ARRAY_BUFFER, prev_vbo);
   glBindTexture(GL_TEXTURE_2D, prev_tex2d);
   (*GL::activeTexture)(prev_active_tex);
+  glScissor(prev_scissor_box[0], prev_scissor_box[1], prev_scissor_box[2], prev_scissor_box[3]);
+  if (!prev_scissor) glDisable(GL_SCISSOR_TEST);
   if (!prev_blend) glDisable(GL_BLEND);
   glBlendFuncSeparate(prev_src_rgb, prev_dst_rgb, prev_src_a, prev_dst_a);
   if (prev_depth) glEnable(GL_DEPTH_TEST);
@@ -5447,4 +5577,3 @@ void UnityScreen::paintMuaBackdropBlur(int x, int y, int w, int h, float opacity
 }
 
 } // namespace unity
-
