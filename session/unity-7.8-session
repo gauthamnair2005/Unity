@@ -40,7 +40,8 @@ if [[ "${UNITY_78_WAYLAND_HOSTED:-}" == "1" ]]; then
   export ELECTRON_OZONE_PLATFORM_HINT="x11"
   export GTK_CSD="0"
   export LD_PRELOAD="libgtk-nocsd.so.0"
-  dbus-update-activation-environment --systemd WAYLAND_DISPLAY= XDG_SESSION_TYPE XDG_SESSION_DESKTOP ELECTRON_OZONE_PLATFORM_HINT GTK_CSD LD_PRELOAD 2>/dev/null || true
+  systemctl --user unset-environment WAYLAND_DISPLAY 2>/dev/null || true
+  dbus-update-activation-environment --systemd XDG_SESSION_TYPE XDG_SESSION_DESKTOP ELECTRON_OZONE_PLATFORM_HINT GTK_CSD LD_PRELOAD 2>/dev/null || true
 fi
 
 # Auto-configure Hardware GPU Video Acceleration (VA-API / EGL / DMABUF) for Firefox, Chromium & GStreamer
