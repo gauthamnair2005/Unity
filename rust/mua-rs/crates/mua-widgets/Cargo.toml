@@ -1,0 +1,18 @@
+[package]
+name = "mua-widgets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "100% identical Rust Modern Unity App (MUA) GTK3/Cairo widget kit (MuaWindow, MuaGlassCard, MuaLensBar, MuaTile, MuaDialog)"
+
+[dependencies]
+cairo-rs.workspace = true
+gdk.workspace = true
+gdk-pixbuf.workspace = true
+gio.workspace = true
+glib.workspace = true
+gtk.workspace = true
+pango.workspace = true
+mua-chameleon = { path = "../mua-chameleon" }
+mua-theme = { path = "../mua-theme" }
+mua-wayland = { path = "../mua-wayland" }

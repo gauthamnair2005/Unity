@@ -1,0 +1,11 @@
+[package]
+name = "mua-showcase"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Reference native Rust Modern Unity App demonstrating 100% identical Unity 7.8 Chameleon Glass UI"
+
+[dependencies]
+glib.workspace = true
+gtk.workspace = true
+mua-widgets = { path = "../../crates/mua-widgets" }

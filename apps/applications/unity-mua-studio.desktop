@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=MUA Studio
+GenericName=Modern Unity App SDK & IDE
+Comment=Build native Rust (mua-rs) and Python Modern Unity Apps with live Chameleon Glass UI kit and Wayland tools
+Exec=/opt/unity-7.8/bin/unity-mua-studio %F
+Icon=unity-mua-studio
+Terminal=false
+Type=Application
+Categories=Development;IDE;GTK;
+Keywords=ide;sdk;mua;rust;python;code;editor;studio;unity;wayland;
+StartupNotify=true

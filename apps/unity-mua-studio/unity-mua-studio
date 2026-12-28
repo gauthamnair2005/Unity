@@ -1,0 +1,1295 @@
+#!/usr/bin/env python3
+"""
+MUA Studio — Modern Unity App SDK & Integrated Development Environment (IDE)
+Full-featured IDE for developing Rust (`mua-rs`) and Python (`mua`) Modern Unity Apps
+with 100% identical Unity 7.8 Chameleon Blurred Glass UI across X11, XWayland, and Native Wayland:
+  - Multi-tab GtkSourceView 4 code editor (Rust, Python, TOML, CSS, JSON, Vala, C, Markdown)
+    with line numbers, syntax highlighting, bracket matching, auto-indent, and Find & Replace
+  - Project Explorer with quick-switch workspaces (mua-rs Rust SDK, Python MUA SDK, Unity Apps)
+  - Integrated Build/Run Console (`cargo check`, `cargo build`, `cargo run`, `py_compile`, run)
+    + Embedded interactive Vte 2.91 Terminal
+  - New MUA App Project Wizard (Rust `mua-rs` & Python `mua` templates + `.desktop` generator)
+  - Live Interactive MUA UI Component Gallery with Rust & Python snippet insertion
+  - Live Rustification & XWayland -> Full Native Wayland Migration Tracker & Diagnostics
+"""
+
+import glob
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+
+for _p in ("/opt/unity-7.8/lib/mua", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mua")):
+    if os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango
+
+try:
+    gi.require_version("GtkSource", "4")
+    from gi.repository import GtkSource
+    HAS_GTKSOURCE = True
+except Exception:
+    GtkSource = None
+    HAS_GTKSOURCE = False
+
+try:
+    gi.require_version("Vte", "2.91")
+    from gi.repository import Vte
+    HAS_VTE = True
+except Exception:
+    Vte = None
+    HAS_VTE = False
+
+from mua import (
+    MuaApplication,
+    MuaDialog,
+    MuaGlassCard,
+    MuaLensBar,
+    MuaSearchBar,
+    MuaSectionHeader,
+    MuaSliderRow,
+    MuaSwitchRow,
+    MuaTile,
+    MuaWindow,
+)
+
+UNITY_REPO = "/home/gauthamnair2005/Projects/Unity"
+MUA_RS_ROOT = os.path.join(UNITY_REPO, "rust", "mua-rs")
+MUA_PY_ROOT = os.path.join(UNITY_REPO, "apps", "mua")
+DEFAULT_PROJECTS_DIR = os.path.expanduser("~/MUA-Projects")
+
+IDE_CSS = b"""
+.ide-toolbar {
+    background-color: rgba(0, 0, 0, 0.22);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+    padding: 5px 10px;
+}
+.ide-console, .ide-console text {
+    background-color: rgba(8, 10, 14, 0.72);
+    color: #E2E8F0;
+    font-family: "Ubuntu Mono", "JetBrains Mono", monospace;
+    font-size: 11px;
+}
+.ide-code-preview, .ide-code-preview text {
+    background-color: rgba(8, 10, 14, 0.65);
+    color: #E2E8F0;
+    font-family: "Ubuntu Mono", "JetBrains Mono", monospace;
+    font-size: 11px;
+}
+.ide-badge-rust {
+    background-color: rgba(221, 72, 20, 0.85);
+    color: #FFFFFF;
+    border-radius: 10px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 600;
+}
+.ide-badge-py {
+    background-color: rgba(42, 123, 222, 0.80);
+    color: #FFFFFF;
+    border-radius: 10px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 600;
+}
+.ide-badge-ok {
+    background-color: rgba(39, 174, 96, 0.80);
+    color: #FFFFFF;
+    border-radius: 10px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 600;
+}
+"""
+
+SNIPPETS = [
+    (
+        "MuaGlassCard + Section",
+        "Frosted translucent card with header icon",
+        """let card = MuaGlassCard::new(8);
+card.widget.pack_start(
+    &mua_section_header("Card Title", Some("emblem-system-symbolic")),
+    false, false, 0,
+);""",
+        """card = MuaGlassCard(spacing=8)
+card.pack_start(MuaSectionHeader("Card Title", "emblem-system-symbolic"), False, False, 0)""",
+    ),
+    (
+        "MuaSwitchRow",
+        "Chameleon accent toggle switch row",
+        """let sw = mua_switch_row("Enable Feature", "Applies live via tweak.json", true, |on| {
+    println!("Toggled: {on}");
+});""",
+        """sw = MuaSwitchRow("Enable Feature", "Applies live via tweak.json", True, lambda on: print(on))""",
+    ),
+    (
+        "MuaSliderRow",
+        "Accent-highlighted continuous slider",
+        """let sl = mua_slider_row("Glass Opacity", 45.0, 100.0, 1.0, 72.0, |val| {
+    println!("Value: {val}");
+});""",
+        """sl = MuaSliderRow("Glass Opacity", 45, 100, 1, 72, on_change=lambda v: print(v))""",
+    ),
+    (
+        "MuaLensBar",
+        "Dash bottom scope bar with white triangle pip",
+        """let lens = MuaLensBar::new(
+    &[("home", "Home", "user-home-symbolic"), ("settings", "Settings", "emblem-system-symbolic")],
+    move |id| stack.set_visible_child_name(id),
+);
+win.set_lens_bar(&lens);""",
+        """lens = MuaLensBar([("home", "Home", "user-home-symbolic"), ("settings", "Settings", "emblem-system-symbolic")], on_select=stack.set_visible_child_name)
+self.set_lens_bar(lens)""",
+    ),
+    (
+        "MuaDialog",
+        "Frameless Unity shutdown-style glass modal",
+        """show_mua_dialog(&win.window, &win.chameleon, "Confirm Action", "Proceed with this change?");""",
+        """dlg = MuaDialog(self, self.chameleon, "Confirm Action", "Proceed with this change?", [("OK", "emblem-default-symbolic", lambda: None)])
+dlg.show_all()""",
+    ),
+    (
+        "MuaSearchBar",
+        "Authentic Dash search entry",
+        """let search = mua_search_bar("Search items…", |query| println!("Filter: {query}"));""",
+        """search = MuaSearchBar("Search items…", on_changed=lambda q: print(q))""",
+    ),
+]
+
+
+def _slugify(name):
+    s = re.sub(r"[^a-zA-Z0-9]+", "-", (name or "my-mua-app").strip().lower()).strip("-")
+    return s or "my-mua-app"
+
+
+def _rust_template(app_name, slug, app_id, template_key):
+    mua_widgets_path = os.path.join(MUA_RS_ROOT, "crates", "mua-widgets")
+    cargo_toml = f"""[package]
+name = "{slug}"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+glib = "0.18"
+gtk = "0.18"
+mua-widgets = {{ path = "{mua_widgets_path}" }}
+"""
+    if template_key == "lens":
+        main_rs = f"""use gtk::prelude::*;
+use mua_widgets::{{mua_search_bar, mua_section_header, mua_tile, MuaApplication, MuaGlassCard, MuaLensBar, MuaWindow}};
+use std::rc::Rc;
+
+fn main() -> glib::ExitCode {{
+    let app = MuaApplication::new("{app_id}");
+    app.run_with(|gtk_app| {{
+        let win = Rc::new(MuaWindow::new(gtk_app, "{app_name}", 920, 600, 10.0));
+        let stack = gtk::Stack::new();
+        stack.set_transition_type(gtk::StackTransitionType::Crossfade);
+        win.content_area.pack_start(&stack, true, true, 0);
+
+        let home = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        home.set_border_width(16);
+        home.pack_start(&mua_search_bar("Search {app_name}…", |_| {{}}), false, false, 0);
+        let card = MuaGlassCard::new(8);
+        card.widget.pack_start(&mua_section_header("Welcome to {app_name}", Some("user-home-symbolic")), false, false, 0);
+        let w_c = win.clone();
+        card.widget.pack_start(&mua_tile("Run Action", "Native Rust MUA", "emblem-default-symbolic", move || {{
+            w_c.show_toast("Action triggered from native Rust!", 1800);
+        }}), false, false, 0);
+        home.pack_start(&card.widget, false, false, 0);
+        stack.add_named(&home, "home");
+
+        let about = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        about.set_border_width(16);
+        let ac = MuaGlassCard::new(6);
+        ac.widget.pack_start(&mua_section_header("About {app_name}", Some("help-about-symbolic")), false, false, 0);
+        ac.widget.pack_start(&gtk::Label::new(Some("Built with mua-rs — 100% Unity 7.8 Chameleon Glass UI.")), false, false, 0);
+        about.pack_start(&ac.widget, false, false, 0);
+        stack.add_named(&about, "about");
+
+        let st = stack.clone();
+        let bar = MuaLensBar::new(&[("home", "Home", "user-home-symbolic"), ("about", "About", "help-about-symbolic")], move |id| {{
+            st.set_visible_child_name(id);
+        }});
+        win.set_lens_bar(&bar);
+        win.show_all();
+    }})
+}}
+"""
+    elif template_key == "utility":
+        main_rs = f"""use gtk::prelude::*;
+use mua_widgets::{{mua_section_header, mua_slider_row, mua_switch_row, show_mua_dialog, DisplayBackend, MuaApplication, MuaGlassCard, MuaWindow}};
+use std::rc::Rc;
+
+fn main() -> glib::ExitCode {{
+    let app = MuaApplication::new("{app_id}");
+    app.run_with(|gtk_app| {{
+        let win = Rc::new(MuaWindow::new(gtk_app, "{app_name}", 820, 520, 10.0));
+        let vb = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        vb.set_border_width(16);
+
+        let card = MuaGlassCard::new(10);
+        card.widget.pack_start(&mua_section_header("{app_name} Controls", Some("preferences-system-symbolic")), false, false, 0);
+        let w1 = win.clone();
+        card.widget.pack_start(&mua_switch_row("Live Mode", &format!("Backend: {{}}", DisplayBackend::detect().label()), true, move |on| {{
+            w1.show_toast(if on {{ "Enabled" }} else {{ "Disabled" }}, 1400);
+        }}), false, false, 0);
+        card.widget.pack_start(&mua_slider_row("Intensity", 0.0, 100.0, 1.0, 75.0, |_| {{}}), false, false, 0);
+
+        let btn = gtk::Button::with_label("Open Glass Dialog");
+        btn.style_context().add_class("mua-btn");
+        btn.style_context().add_class("mua-btn-accent");
+        btn.set_halign(gtk::Align::Start);
+        let w2 = win.clone();
+        btn.connect_clicked(move |_| show_mua_dialog(&w2.window, &w2.chameleon, "{app_name}", "Native Rust MUA utility dialog."));
+        card.widget.pack_start(&btn, false, false, 4);
+
+        vb.pack_start(&card.widget, false, false, 0);
+        win.content_area.pack_start(&vb, true, true, 0);
+        win.show_all();
+    }})
+}}
+"""
+    else:
+        main_rs = f"""use gtk::prelude::*;
+use mua_widgets::{{mua_section_header, DisplayBackend, MuaApplication, MuaGlassCard, MuaWindow}};
+use std::rc::Rc;
+
+fn main() -> glib::ExitCode {{
+    let app = MuaApplication::new("{app_id}");
+    app.run_with(|gtk_app| {{
+        let win = Rc::new(MuaWindow::new(gtk_app, "{app_name}", 800, 520, 10.0));
+        let vb = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        vb.set_border_width(16);
+
+        let card = MuaGlassCard::new(8);
+        card.widget.pack_start(&mua_section_header("{app_name}", Some("antigravity-symbolic")), false, false, 0);
+        let lbl = gtk::Label::new(Some(&format!(
+            "Running natively in Rust on {{}} • Accent {{}}",
+            DisplayBackend::detect().label(),
+            win.chameleon.accent_hex(),
+        )));
+        lbl.set_xalign(0.0);
+        lbl.style_context().add_class("mua-dim");
+        card.widget.pack_start(&lbl, false, false, 0);
+
+        let btn = gtk::Button::with_label("Show MUA Toast");
+        btn.style_context().add_class("mua-btn");
+        btn.style_context().add_class("mua-btn-accent");
+        btn.set_halign(gtk::Align::Start);
+        let w_c = win.clone();
+        btn.connect_clicked(move |_| w_c.show_toast("Hello from {app_name} (Rust mua-rs)!", 2000));
+        card.widget.pack_start(&btn, false, false, 4);
+
+        vb.pack_start(&card.widget, false, false, 0);
+        win.content_area.pack_start(&vb, true, true, 0);
+        win.show_all();
+    }})
+}}
+"""
+    desktop = f"""[Desktop Entry]
+Name={app_name}
+Comment=Native Rust Modern Unity App built with MUA Studio
+Exec={slug}
+Icon=application-x-executable
+Terminal=false
+Type=Application
+Categories=Utility;GTK;
+"""
+    return {"Cargo.toml": cargo_toml, "src/main.rs": main_rs, f"{slug}.desktop": desktop}
+
+
+def _python_template(app_name, slug, app_id, template_key):
+    script = f"""#!/usr/bin/env python3
+import os, sys
+for _p in ("/opt/unity-7.8/lib/mua", "{MUA_PY_ROOT}"):
+    if os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk
+from mua import MuaApplication, MuaGlassCard, MuaLensBar, MuaSectionHeader, MuaSwitchRow, MuaWindow
+
+
+class AppWindow(MuaWindow):
+    def __init__(self, app):
+        super().__init__(app, title="{app_name}", width=860, height=560, frameless=True, radius=10.0)
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        vb.set_border_width(16)
+
+        card = MuaGlassCard(spacing=10)
+        card.pack_start(MuaSectionHeader("{app_name}", "antigravity-symbolic"), False, False, 0)
+        card.pack_start(MuaSwitchRow("Chameleon Glass Sync", "Automatically follows wallpaper & accent", True, lambda v: self.show_toast(f"Sync: {{v}}", 1400)), False, False, 0)
+        btn = Gtk.Button(label="Say Hello")
+        btn.get_style_context().add_class("mua-btn")
+        btn.get_style_context().add_class("mua-btn-accent")
+        btn.set_halign(Gtk.Align.START)
+        btn.connect("clicked", lambda *_: self.show_toast("Hello from {app_name} (Python MUA)!", 1800))
+        card.pack_start(btn, False, False, 4)
+
+        vb.pack_start(card, False, False, 0)
+        self.content_area.pack_start(vb, True, True, 0)
+
+
+class App(MuaApplication):
+    def __init__(self):
+        super().__init__("{app_id}")
+
+    def do_activate(self):
+        win = self.get_active_window() or AppWindow(self)
+        win.show_all()
+        win.present()
+
+
+if __name__ == "__main__":
+    sys.exit(App().run([]))
+"""
+    desktop = f"""[Desktop Entry]
+Name={app_name}
+Comment=Python Modern Unity App built with MUA Studio
+Exec={slug}
+Icon=application-x-executable
+Terminal=false
+Type=Application
+Categories=Utility;GTK;
+"""
+    return {slug: script, f"{slug}.desktop": desktop}
+
+
+class EditorTab:
+    def __init__(self, path, on_change, on_cursor):
+        self.path = path
+        self.dirty = False
+
+        if HAS_GTKSOURCE:
+            self.buf = GtkSource.Buffer()
+            lm = GtkSource.LanguageManager.get_default()
+            lang = lm.guess_language(path, None)
+            if lang is not None:
+                self.buf.set_language(lang)
+            sm = GtkSource.StyleSchemeManager.get_default()
+            for scheme_id in ("oblivion", "cobalt", "solarized-dark", "classic-dark"):
+                sc = sm.get_scheme(scheme_id)
+                if sc is not None:
+                    self.buf.set_style_scheme(sc)
+                    break
+            self.buf.set_highlight_matching_brackets(True)
+            self.view = GtkSource.View.new_with_buffer(self.buf)
+            self.view.set_show_line_numbers(True)
+            self.view.set_highlight_current_line(True)
+            self.view.set_auto_indent(True)
+            self.view.set_indent_width(4)
+            self.view.set_insert_spaces_instead_of_tabs(True)
+            self.view.set_tab_width(4)
+        else:
+            self.buf = Gtk.TextBuffer()
+            self.view = Gtk.TextView.new_with_buffer(self.buf)
+
+        self.view.set_monospace(True)
+        self.view.get_style_context().add_class("mua-editor")
+        self.view.set_left_margin(8)
+        self.view.set_top_margin(6)
+
+        if path and os.path.isfile(path):
+            try:
+                txt = open(path, "r", encoding="utf-8", errors="replace").read()
+                self.buf.set_text(txt)
+            except Exception as e:
+                self.buf.set_text(f"// Could not read file: {e}\n")
+
+        self.buf.connect("changed", lambda *_: self._mark_dirty(on_change))
+        self.buf.connect("notify::cursor-position", lambda *_: on_cursor(self))
+
+        self.scroll = Gtk.ScrolledWindow()
+        self.scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        self.scroll.add(self.view)
+        self.scroll.show_all()
+
+    def _mark_dirty(self, cb):
+        if not self.dirty:
+            self.dirty = True
+            cb(self)
+
+    def get_text(self):
+        return self.buf.get_text(self.buf.get_start_iter(), self.buf.get_end_iter(), True)
+
+    def save(self):
+        if not self.path:
+            return False
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write(self.get_text())
+        self.dirty = False
+        return True
+
+    def insert_text_at_cursor(self, snippet):
+        self.buf.insert_at_cursor(snippet + "\n")
+        self.view.grab_focus()
+
+
+class MuaStudioWindow(MuaWindow):
+    def __init__(self, app, start_path=None):
+        super().__init__(app, title="MUA Studio — SDK & IDE", width=1240, height=760, frameless=True, radius=10.0)
+        self.set_icon_name("unity-mua-studio")
+
+        prov = Gtk.CssProvider()
+        prov.load_from_data(IDE_CSS)
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_USER + 3)
+
+        self.workspace_dir = start_path if (start_path and os.path.isdir(start_path)) else (
+            MUA_RS_ROOT if os.path.isdir(MUA_RS_ROOT) else (UNITY_REPO if os.path.isdir(UNITY_REPO) else DEFAULT_PROJECTS_DIR)
+        )
+        self.tabs = {}  # scroll_widget -> EditorTab
+        self._tab_labels = {}  # scroll_widget -> Gtk.Label
+        self._proc = None
+
+        self._build_menus()
+        self._build_ui()
+        self.load_workspace(self.workspace_dir)
+
+        if start_path and os.path.isfile(start_path):
+            self.open_file(start_path)
+        else:
+            default_rs = os.path.join(MUA_RS_ROOT, "examples", "mua-showcase", "src", "main.rs")
+            if os.path.isfile(default_rs):
+                self.open_file(default_rs)
+
+        self.connect("key-press-event", self._on_key_press)
+        self.connect("destroy", self._on_destroy)
+
+    def _build_menus(self):
+        self.add_menu("_File", [
+            ("_New MUA Project…", lambda: self._switch_lens("wizard"), "<Control><Shift>n"),
+            ("New _File…", self.action_new_file, "<Control>n"),
+            ("_Open Folder…", self.action_open_folder, "<Control>o"),
+            None,
+            ("_Save", self.action_save, "<Control>s"),
+            ("Save _All", self.action_save_all, "<Control><Shift>s"),
+            ("_Close Tab", self.action_close_tab, "<Control>w"),
+            None,
+            ("_Quit", self.close, "<Control>q"),
+        ])
+        self.add_menu("_Edit", [
+            ("_Find / Replace", self.toggle_find_bar, "<Control>f"),
+        ])
+        self.add_menu("_Build", [
+            ("_Check Project (cargo check / py_compile)", self.action_check, "<Control>b"),
+            ("_Build Project (cargo build)", self.action_build, "F7"),
+            ("_Run Project", self.action_run, "F5"),
+            ("_Stop Running Process", self.action_stop),
+        ])
+        self.add_menu("_View", [
+            ("_IDE Workspace", lambda: self._switch_lens("workspace")),
+            ("_New App Wizard", lambda: self._switch_lens("wizard")),
+            ("_UI Kit & Snippets", lambda: self._switch_lens("gallery")),
+            ("_Rust & Wayland Roadmap", lambda: self._switch_lens("migration")),
+        ])
+
+    def _build_ui(self):
+        # Quick header actions
+        for lbl, tip, cb, acc in (
+            ("New App", "Create a new Rust or Python MUA project", lambda: self._switch_lens("wizard"), False),
+            ("Check", "Run cargo check or py_compile (Ctrl+B)", self.action_check, False),
+            ("Build", "Compile Rust project (F7)", self.action_build, False),
+            ("▶ Run", "Build & run active MUA app (F5)", self.action_run, True),
+        ):
+            b = Gtk.Button(label=lbl)
+            b.get_style_context().add_class("mua-btn" if acc else "mua-icon-btn")
+            if acc:
+                b.get_style_context().add_class("mua-btn-accent")
+            b.set_tooltip_text(tip)
+            b.connect("clicked", lambda _w, fn=cb: fn())
+            self.header_right.pack_start(b, False, False, 0)
+
+        self.stack = Gtk.Stack()
+        self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.stack.set_transition_duration(140)
+        self.content_area.pack_start(self.stack, True, True, 0)
+
+        self.stack.add_named(self._build_ide_page(), "workspace")
+        self.stack.add_named(self._build_wizard_page(), "wizard")
+        self.stack.add_named(self._build_gallery_page(), "gallery")
+        self.stack.add_named(self._build_migration_page(), "migration")
+
+        self.lens_bar = MuaLensBar([
+            ("workspace", "IDE", "code-symbolic"),
+            ("wizard", "New App", "list-add-symbolic"),
+            ("gallery", "UI Kit", "view-grid-symbolic"),
+            ("migration", "Rust & Wayland", "preferences-desktop-symbolic"),
+        ], on_select=self._switch_lens, show_labels=True)
+        self.set_lens_bar(self.lens_bar)
+
+    def _switch_lens(self, key):
+        self.stack.set_visible_child_name(key)
+        self.lens_bar.set_active(key)
+        if key == "migration":
+            self._refresh_migration_status()
+
+    # ── Scope 1: Full IDE Workspace ─────────────────────────────────────────
+
+    def _build_ide_page(self):
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+
+        # Secondary workspace bar
+        tb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        tb.get_style_context().add_class("ide-toolbar")
+
+        self.ws_combo = Gtk.ComboBoxText()
+        for label, path in (
+            ("Rust MUA SDK (mua-rs)", MUA_RS_ROOT),
+            ("Rust Wayland Compositor (wayland-rs)", os.path.join(UNITY_REPO, "wayland-rs")),
+            ("Python MUA SDK (apps/mua)", MUA_PY_ROOT),
+            ("Unity 7.8 Apps", os.path.join(UNITY_REPO, "apps")),
+        ):
+            if os.path.isdir(path):
+                self.ws_combo.append(path, label)
+        self.ws_combo.set_active(0)
+        self.ws_combo.connect("changed", self._on_ws_combo_changed)
+        tb.pack_start(self.ws_combo, False, False, 0)
+
+        for lbl, cb in (
+            ("Open Folder…", self.action_open_folder),
+            ("New File", self.action_new_file),
+            ("Save", self.action_save),
+            ("Find", self.toggle_find_bar),
+            ("Stop", self.action_stop),
+        ):
+            b = Gtk.Button(label=lbl)
+            b.get_style_context().add_class("mua-icon-btn")
+            b.connect("clicked", lambda _w, fn=cb: fn())
+            tb.pack_start(b, False, False, 0)
+
+        self.lbl_cursor = Gtk.Label(label="Ready", xalign=1)
+        self.lbl_cursor.get_style_context().add_class("mua-dim")
+        tb.pack_end(self.lbl_cursor, False, False, 6)
+        outer.pack_start(tb, False, False, 0)
+
+        # Horizontal Paned: Project Explorer | Editor + Bottom Console/Terminal
+        hpaned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+        hpaned.set_position(250)
+        outer.pack_start(hpaned, True, True, 0)
+
+        # Left Sidebar: File Tree
+        tree_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        tree_box.get_style_context().add_class("mua-sidebar")
+        tree_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        tree_hdr.set_border_width(6)
+        self.lbl_ws_name = Gtk.Label(label="Explorer", xalign=0)
+        self.lbl_ws_name.set_ellipsize(Pango.EllipsizeMode.END)
+        tree_hdr.pack_start(self.lbl_ws_name, True, True, 0)
+        b_ref = Gtk.Button()
+        b_ref.get_style_context().add_class("mua-icon-btn")
+        b_ref.set_tooltip_text("Refresh Tree")
+        b_ref.add(Gtk.Image.new_from_icon_name("view-refresh-symbolic", Gtk.IconSize.MENU))
+        b_ref.connect("clicked", lambda *_: self.load_workspace(self.workspace_dir))
+        tree_hdr.pack_end(b_ref, False, False, 0)
+        tree_box.pack_start(tree_hdr, False, False, 0)
+
+        # TreeStore: display_name, icon_name, full_path, is_dir
+        self.tree_store = Gtk.TreeStore(str, str, str, bool)
+        self.tree_view = Gtk.TreeView(model=self.tree_store)
+        self.tree_view.set_headers_visible(False)
+        col = Gtk.TreeViewColumn("Files")
+        cr_ic = Gtk.CellRendererPixbuf()
+        cr_tx = Gtk.CellRendererText()
+        cr_tx.set_property("ellipsize", Pango.EllipsizeMode.END)
+        col.pack_start(cr_ic, False)
+        col.pack_start(cr_tx, True)
+        col.add_attribute(cr_ic, "icon-name", 1)
+        col.add_attribute(cr_tx, "text", 0)
+        self.tree_view.append_column(col)
+        self.tree_view.connect("row-activated", self._on_tree_activated)
+
+        tsw = Gtk.ScrolledWindow()
+        tsw.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        tsw.add(self.tree_view)
+        tree_box.pack_start(tsw, True, True, 0)
+        hpaned.pack1(tree_box, False, False)
+
+        # Right Vertical Paned: Find + Editor Notebook | Build Output + Vte Terminal
+        vpaned = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL)
+        vpaned.set_position(460)
+        hpaned.pack2(vpaned, True, False)
+
+        ed_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+
+        # Collapsible Find / Replace Bar
+        self.find_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.find_bar.set_border_width(6)
+        self.find_bar.set_no_show_all(True)
+        self.find_entry = Gtk.Entry()
+        self.find_entry.set_placeholder_text("Find…")
+        self.find_entry.connect("activate", lambda *_: self._find_next())
+        self.repl_entry = Gtk.Entry()
+        self.repl_entry.set_placeholder_text("Replace with…")
+        b_fn = Gtk.Button(label="Next")
+        b_fn.get_style_context().add_class("mua-btn")
+        b_fn.connect("clicked", lambda *_: self._find_next())
+        b_rp = Gtk.Button(label="Replace All")
+        b_rp.get_style_context().add_class("mua-btn")
+        b_rp.connect("clicked", lambda *_: self._replace_all())
+        b_fc = Gtk.Button(label="✕")
+        b_fc.get_style_context().add_class("mua-icon-btn")
+        b_fc.connect("clicked", lambda *_: self.find_bar.hide())
+        for w in (self.find_entry, self.repl_entry, b_fn, b_rp, b_fc):
+            w.show()
+            self.find_bar.pack_start(w, w in (self.find_entry, self.repl_entry), w in (self.find_entry, self.repl_entry), 0)
+        ed_wrap.pack_start(self.find_bar, False, False, 0)
+
+        self.notebook = Gtk.Notebook()
+        self.notebook.set_scrollable(True)
+        self.notebook.connect("switch-page", self._on_tab_switched)
+        ed_wrap.pack_start(self.notebook, True, True, 0)
+        vpaned.pack1(ed_wrap, True, False)
+
+        # Bottom Pane: Build Console + Embedded Vte Terminal
+        self.bottom_nb = Gtk.Notebook()
+
+        self.console_buf = Gtk.TextBuffer()
+        self.console_view = Gtk.TextView(buffer=self.console_buf)
+        self.console_view.set_editable(False)
+        self.console_view.set_monospace(True)
+        self.console_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.console_view.get_style_context().add_class("ide-console")
+        csw = Gtk.ScrolledWindow()
+        csw.add(self.console_view)
+        self.bottom_nb.append_page(csw, Gtk.Label(label="Build & Run Output"))
+
+        if HAS_VTE:
+            self.vte = Vte.Terminal()
+            self.vte.set_scrollback_lines(4000)
+            try:
+                bg = Gdk.RGBA(0.04, 0.05, 0.08, 0.85)
+                fg = Gdk.RGBA(0.92, 0.94, 0.97, 1.0)
+                self.vte.set_colors(fg, bg, [])
+                self.vte.spawn_async(
+                    Vte.PtyFlags.DEFAULT,
+                    self.workspace_dir if os.path.isdir(self.workspace_dir) else os.path.expanduser("~"),
+                    ["/bin/bash"],
+                    None,
+                    GLib.SpawnFlags.DEFAULT,
+                    None,
+                    None,
+                    -1,
+                    None,
+                    None,
+                )
+            except Exception:
+                pass
+            vsw = Gtk.ScrolledWindow()
+            vsw.add(self.vte)
+            self.bottom_nb.append_page(vsw, Gtk.Label(label="Terminal"))
+
+        vpaned.pack2(self.bottom_nb, False, False)
+        return outer
+
+    # ── Scope 2: New MUA App Project Wizard ─────────────────────────────────
+
+    def _build_wizard_page(self):
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        vb.set_border_width(22)
+
+        card = MuaGlassCard(spacing=12)
+        card.pack_start(MuaSectionHeader("New Modern Unity App (MUA) Project Wizard", "list-add-symbolic"), False, False, 0)
+        desc = Gtk.Label(
+            label="Scaffold a runnable Rust (mua-rs) or Python (mua) application with identical Unity 7.8 Chameleon Glass UI, Dash SVG window controls, and .desktop launcher.",
+            xalign=0,
+        )
+        desc.set_line_wrap(True)
+        desc.get_style_context().add_class("mua-dim")
+        card.pack_start(desc, False, False, 0)
+
+        grid = Gtk.Grid(column_spacing=12, row_spacing=10)
+        self.wiz_name = Gtk.Entry()
+        self.wiz_name.set_text("My Unity App")
+        self.wiz_lang = Gtk.ComboBoxText()
+        self.wiz_lang.append("rust", "Rust — Native Compiled (mua-rs SDK — Recommended)")
+        self.wiz_lang.append("python", "Python 3 — Rapid Prototyping (mua SDK)")
+        self.wiz_lang.set_active_id("rust")
+
+        self.wiz_tpl = Gtk.ComboBoxText()
+        self.wiz_tpl.append("blank", "Blank Chameleon Glass App")
+        self.wiz_tpl.append("lens", "Multi-Lens App (Dash Bottom MuaLensBar + Stack)")
+        self.wiz_tpl.append("utility", "System Utility (Switches, Sliders, MuaDialog)")
+        self.wiz_tpl.set_active_id("lens")
+
+        self.wiz_dir = Gtk.Entry()
+        self.wiz_dir.set_text(DEFAULT_PROJECTS_DIR)
+
+        rows = [
+            ("App Name", self.wiz_name),
+            ("Language / SDK", self.wiz_lang),
+            ("Template", self.wiz_tpl),
+            ("Parent Folder", self.wiz_dir),
+        ]
+        for idx, (lbl, widget) in enumerate(rows):
+            l = Gtk.Label(label=lbl, xalign=0)
+            l.set_width_chars(18)
+            widget.set_hexpand(True)
+            grid.attach(l, 0, idx, 1, 1)
+            grid.attach(widget, 1, idx, 1, 1)
+        card.pack_start(grid, False, False, 4)
+
+        b_create = Gtk.Button(label="Create Project & Open in IDE")
+        b_create.get_style_context().add_class("mua-btn")
+        b_create.get_style_context().add_class("mua-btn-accent")
+        b_create.set_halign(Gtk.Align.START)
+        b_create.connect("clicked", lambda *_: self._create_new_project())
+        card.pack_start(b_create, False, False, 4)
+
+        vb.pack_start(card, False, False, 0)
+        sw.add(vb)
+        return sw
+
+    def _create_new_project(self):
+        app_name = self.wiz_name.get_text().strip() or "My Unity App"
+        slug = _slugify(app_name)
+        lang = self.wiz_lang.get_active_id() or "rust"
+        tpl = self.wiz_tpl.get_active_id() or "blank"
+        parent = os.path.expanduser(self.wiz_dir.get_text().strip() or DEFAULT_PROJECTS_DIR)
+        proj_dir = os.path.join(parent, slug)
+        app_id = "org.unity78." + "".join(p.capitalize() for p in slug.split("-"))
+
+        try:
+            os.makedirs(proj_dir, exist_ok=True)
+            files = _rust_template(app_name, slug, app_id, tpl) if lang == "rust" else _python_template(app_name, slug, app_id, tpl)
+            first_code = None
+            for rel, content in files.items():
+                full = os.path.join(proj_dir, rel)
+                os.makedirs(os.path.dirname(full), exist_ok=True)
+                with open(full, "w", encoding="utf-8") as f:
+                    f.write(content)
+                if rel == slug:
+                    os.chmod(full, 0o755)
+                if rel.endswith(".rs") or rel == slug:
+                    first_code = full
+            self.load_workspace(proj_dir)
+            if first_code:
+                self.open_file(first_code)
+            self._switch_lens("workspace")
+            self.show_toast(f"Created {lang.upper()} MUA project at {proj_dir}", 2800)
+        except Exception as e:
+            self.show_toast(f"Project creation failed: {e}", 3500)
+
+    # ── Scope 3: Live MUA UI Kit & Snippets ─────────────────────────────────
+
+    def _build_gallery_page(self):
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        vb.set_border_width(16)
+
+        # Live interactive component playground
+        live = MuaGlassCard(spacing=10)
+        live.pack_start(MuaSectionHeader("Live Interactive MUA Components (100% Parity in Rust & Python)", "view-grid-symbolic"), False, False, 0)
+        live.pack_start(MuaSearchBar("Try typing in MuaSearchBar…", on_changed=lambda _q: None), False, False, 0)
+        live.pack_start(MuaSwitchRow("MuaSwitchRow", "Live Chameleon accent toggle", True, lambda v: self.show_toast(f"Switch → {v}", 1200)), False, False, 0)
+        live.pack_start(MuaSliderRow("MuaSliderRow", 0, 100, 1, 68, on_change=lambda _v: None), False, False, 0)
+
+        hbtn = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        b1 = Gtk.Button(label="Primary Accent Button")
+        b1.get_style_context().add_class("mua-btn")
+        b1.get_style_context().add_class("mua-btn-accent")
+        b1.connect("clicked", lambda *_: self.show_toast("MuaToast triggered!", 1600))
+        b2 = Gtk.Button(label="Test MuaDialog")
+        b2.get_style_context().add_class("mua-btn")
+        b2.connect("clicked", lambda *_: MuaDialog(self, self.chameleon, "MUA Glass Dialog", "Identical Unity 7.8 Chameleon Glass modal in Rust (`mua-widgets`) and Python (`mua`).", [("Close", "window-close-symbolic", lambda: None)]).show_all())
+        hbtn.pack_start(b1, False, False, 0)
+        hbtn.pack_start(b2, False, False, 0)
+        live.pack_start(hbtn, False, False, 2)
+        vb.pack_start(live, False, False, 0)
+
+        # Code snippets gallery
+        for title, sub, rust_code, py_code in SNIPPETS:
+            c = MuaGlassCard(spacing=8)
+            hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            tl = Gtk.Label(xalign=0)
+            tl.set_markup(f"<b>{GLib.markup_escape_text(title)}</b>  <span alpha='65%'>— {GLib.markup_escape_text(sub)}</span>")
+            hdr.pack_start(tl, True, True, 0)
+
+            br = Gtk.Button(label="Insert Rust")
+            br.get_style_context().add_class("mua-btn")
+            br.get_style_context().add_class("mua-btn-accent")
+            br.connect("clicked", lambda _w, code=rust_code: self._insert_snippet(code))
+            hdr.pack_end(br, False, False, 0)
+
+            bp = Gtk.Button(label="Insert Python")
+            bp.get_style_context().add_class("mua-btn")
+            bp.connect("clicked", lambda _w, code=py_code: self._insert_snippet(code))
+            hdr.pack_end(bp, False, False, 0)
+            c.pack_start(hdr, False, False, 0)
+
+            cols = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            for lang_lbl, code in (("Rust (mua-rs)", rust_code), ("Python (mua)", py_code)):
+                box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+                ll = Gtk.Label(label=lang_lbl, xalign=0)
+                ll.get_style_context().add_class("mua-dim")
+                box.pack_start(ll, False, False, 0)
+                tv = Gtk.TextView()
+                tv.set_editable(False)
+                tv.set_monospace(True)
+                tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+                tv.get_style_context().add_class("ide-code-preview")
+                tv.get_buffer().set_text(code)
+                box.pack_start(tv, True, True, 0)
+                cols.pack_start(box, True, True, 0)
+            c.pack_start(cols, False, False, 0)
+            vb.pack_start(c, False, False, 0)
+
+        sw.add(vb)
+        return sw
+
+    def _insert_snippet(self, code):
+        tab = self._current_tab()
+        if tab is None:
+            self.show_toast("Open a file in the IDE tab first", 2000)
+            return
+        tab.insert_text_at_cursor(code)
+        self._switch_lens("workspace")
+        self.show_toast("Snippet inserted at cursor", 1500)
+
+    # ── Scope 4: Rustification & Wayland Migration Dashboard ────────────────
+
+    def _build_migration_page(self):
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        vb.set_border_width(16)
+
+        status_card = MuaGlassCard(spacing=8)
+        status_card.pack_start(MuaSectionHeader("Rust & Native Wayland SDK Status", "preferences-desktop-symbolic"), False, False, 0)
+        self.mig_status_lbl = Gtk.Label(xalign=0)
+        self.mig_status_lbl.set_line_wrap(True)
+        status_card.pack_start(self.mig_status_lbl, False, False, 0)
+
+        act_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        b_show = Gtk.Button(label="▶ Launch Native Rust mua-showcase")
+        b_show.get_style_context().add_class("mua-btn")
+        b_show.get_style_context().add_class("mua-btn-accent")
+        b_show.connect("clicked", lambda *_: self._launch_rust_showcase())
+        act_row.pack_start(b_show, False, False, 0)
+
+        b_open_rm = Gtk.Button(label="Open Full Roadmap in IDE")
+        b_open_rm.get_style_context().add_class("mua-btn")
+        b_open_rm.connect("clicked", lambda *_: (self.open_file(os.path.join(UNITY_REPO, "docs", "RUST_MUA_WAYLAND_ROADMAP.md")), self._switch_lens("workspace")))
+        act_row.pack_start(b_open_rm, False, False, 0)
+        status_card.pack_start(act_row, False, False, 4)
+        vb.pack_start(status_card, False, False, 0)
+
+        # Component migration matrix
+        mat_card = MuaGlassCard(spacing=8)
+        mat_card.pack_start(MuaSectionHeader("Gradual Rustification & Wayland Migration Matrix", "view-list-symbolic"), False, False, 0)
+        matrix = [
+            ("unity-compositor (Smithay 0.7 DRM/KMS)", "Rust", "Phase W1 → W3 Rootless → W4 Native Shell", os.path.join(UNITY_REPO, "wayland-rs", "src", "drm_backend.rs")),
+            ("mua-rs SDK (chameleon/theme/widgets/wayland)", "Rust", "Stage 1 Live — 100% MUA UI Parity", os.path.join(MUA_RS_ROOT, "crates", "mua-widgets", "src", "lib.rs")),
+            ("unity-78-media-monitor & unity-78-osk", "Python → Rust", "Stage 2 — Layer-Shell / Native Wayland ready", os.path.join(UNITY_REPO, "apps", "unity-osk", "unity-78-osk")),
+            ("unity-task-manager (DRM RC6/fdinfo GPU)", "Python → Rust", "Stage 2 — Zero-overhead /proc + DRM telemetry", os.path.join(UNITY_REPO, "apps", "unity-task-manager", "unity-task-manager")),
+            ("unity-78-panel-shell (Control/Notif Center)", "Python → Rust", "Stage 3 — Native Wayland layer-shell popups", os.path.join(UNITY_REPO, "apps", "unity-panel-shell", "unity-78-panel-shell")),
+            ("MUA Apps Suite (Files, Settings, Music, Videos…)", "Python → Rust", "Stage 4 — App-by-app zero-regression port", os.path.join(UNITY_REPO, "apps", "unity-settings", "unity-control-center")),
+        ]
+        for comp, stack_tag, stage, path in matrix:
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            l1 = Gtk.Label(label=comp, xalign=0)
+            l1.set_width_chars(38)
+            l1.set_ellipsize(Pango.EllipsizeMode.END)
+            badge = Gtk.Label(label=stack_tag)
+            badge.get_style_context().add_class("ide-badge-rust" if stack_tag == "Rust" else "ide-badge-py")
+            l2 = Gtk.Label(label=stage, xalign=0)
+            l2.get_style_context().add_class("mua-dim")
+            l2.set_ellipsize(Pango.EllipsizeMode.END)
+            b_ed = Gtk.Button(label="Edit")
+            b_ed.get_style_context().add_class("mua-icon-btn")
+            b_ed.connect("clicked", lambda _w, p=path: (self.open_file(p), self._switch_lens("workspace")))
+            row.pack_start(l1, False, False, 0)
+            row.pack_start(badge, False, False, 0)
+            row.pack_start(l2, True, True, 0)
+            row.pack_end(b_ed, False, False, 0)
+            mat_card.pack_start(row, False, False, 0)
+        vb.pack_start(mat_card, False, False, 0)
+
+        sw.add(vb)
+        self._refresh_migration_status()
+        return sw
+
+    def _refresh_migration_status(self):
+        rustc = shutil.which("rustc")
+        rustc_ver = "Not installed"
+        if rustc:
+            try:
+                rustc_ver = subprocess.check_output(["rustc", "--version"], text=True, timeout=2).strip()
+            except Exception:
+                rustc_ver = rustc
+        backend = "Native Wayland" if os.environ.get("WAYLAND_DISPLAY") else (
+            "Unity 7.8 XWayland (Rust DRM Host)" if os.environ.get("UNITY_78_WAYLAND_HOSTED") == "1" else "X11"
+        )
+        showcase_bin = "/opt/unity-7.8/bin/mua-showcase"
+        if not os.path.isfile(showcase_bin):
+            showcase_bin = os.path.join(MUA_RS_ROOT, "target", "release", "mua-showcase")
+        compiled = "Compiled & Ready" if os.path.isfile(showcase_bin) else "Source Ready (click Build in mua-rs)"
+        va = os.environ.get("LIBVA_DRIVER_NAME", "auto")
+        self.mig_status_lbl.set_markup(
+            f"<b>Toolchain:</b> {GLib.markup_escape_text(rustc_ver)}\n"
+            f"<b>Active Display Protocol:</b> {GLib.markup_escape_text(backend)}  •  <b>VA-API Driver:</b> {GLib.markup_escape_text(va)}\n"
+            f"<b>mua-rs Showcase Binary:</b> {GLib.markup_escape_text(compiled)}"
+        )
+
+    def _launch_rust_showcase(self):
+        for cand in (
+            "/opt/unity-7.8/bin/mua-showcase",
+            os.path.join(MUA_RS_ROOT, "target", "release", "mua-showcase"),
+            os.path.join(MUA_RS_ROOT, "target", "debug", "mua-showcase"),
+        ):
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                subprocess.Popen([cand], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self.show_toast("Launched native Rust mua-showcase!", 1800)
+                return
+        self.load_workspace(MUA_RS_ROOT)
+        self._switch_lens("workspace")
+        self.action_run()
+
+    # ── Workspace Tree & Editor Helpers ─────────────────────────────────────
+
+    def _on_ws_combo_changed(self, cb):
+        p = cb.get_active_id()
+        if p and os.path.isdir(p) and p != self.workspace_dir:
+            self.load_workspace(p)
+
+    def load_workspace(self, root_dir):
+        if not os.path.isdir(root_dir):
+            return
+        self.workspace_dir = os.path.abspath(root_dir)
+        self.lbl_ws_name.set_text(os.path.basename(self.workspace_dir))
+        self.tree_store.clear()
+        self._populate_tree(None, self.workspace_dir, depth=0)
+        self.tree_view.expand_to_path(Gtk.TreePath.new_first())
+
+    def _populate_tree(self, parent_iter, folder, depth):
+        if depth > 4:
+            return
+        try:
+            entries = sorted(os.listdir(folder), key=lambda n: (not os.path.isdir(os.path.join(folder, n)), n.lower()))
+        except Exception:
+            return
+        for name in entries:
+            if name in (".git", "target", "__pycache__", "node_modules", ".venv"):
+                continue
+            full = os.path.join(folder, name)
+            is_dir = os.path.isdir(full)
+            icon = "folder-symbolic" if is_dir else (
+                "text-x-script-symbolic" if name.endswith((".rs", ".py", ".sh", ".vala", ".c", ".cpp")) else "text-x-generic-symbolic"
+            )
+            it = self.tree_store.append(parent_iter, [name, icon, full, is_dir])
+            if is_dir:
+                self._populate_tree(it, full, depth + 1)
+
+    def _on_tree_activated(self, tv, path, _col):
+        it = self.tree_store.get_iter(path)
+        if not it:
+            return
+        full = self.tree_store[it][2]
+        is_dir = self.tree_store[it][3]
+        if is_dir:
+            if tv.row_expanded(path):
+                tv.collapse_row(path)
+            else:
+                tv.expand_row(path, False)
+        elif os.path.isfile(full):
+            self.open_file(full)
+
+    def open_file(self, path):
+        path = os.path.abspath(path)
+        for sw, tab in self.tabs.items():
+            if tab.path == path:
+                idx = self.notebook.page_num(sw)
+                if idx >= 0:
+                    self.notebook.set_current_page(idx)
+                return
+
+        tab = EditorTab(path, self._on_tab_dirty, self._update_cursor_lbl)
+        self.tabs[tab.scroll] = tab
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        lbl = Gtk.Label(label=os.path.basename(path))
+        self._tab_labels[tab.scroll] = lbl
+        b_x = Gtk.Button(label="×")
+        b_x.get_style_context().add_class("mua-icon-btn")
+        b_x.connect("clicked", lambda _w, s=tab.scroll: self._close_tab_widget(s))
+        hdr.pack_start(lbl, False, False, 0)
+        hdr.pack_start(b_x, False, False, 0)
+        hdr.show_all()
+
+        idx = self.notebook.append_page(tab.scroll, hdr)
+        self.notebook.set_current_page(idx)
+        self._update_cursor_lbl(tab)
+
+    def _current_tab(self):
+        idx = self.notebook.get_current_page()
+        if idx < 0:
+            return None
+        return self.tabs.get(self.notebook.get_nth_page(idx))
+
+    def _on_tab_dirty(self, tab):
+        lbl = self._tab_labels.get(tab.scroll)
+        if lbl and tab.path:
+            lbl.set_text(("● " if tab.dirty else "") + os.path.basename(tab.path))
+
+    def _on_tab_switched(self, _nb, page, _idx):
+        tab = self.tabs.get(page)
+        if tab:
+            self._update_cursor_lbl(tab)
+
+    def _update_cursor_lbl(self, tab):
+        if tab is not self._current_tab():
+            return
+        it = tab.buf.get_iter_at_mark(tab.buf.get_insert())
+        ln = it.get_line() + 1
+        col = it.get_line_offset() + 1
+        lang = os.path.splitext(tab.path or "")[1].lstrip(".").upper() or "TEXT"
+        self.lbl_cursor.set_text(f"{lang}  •  Ln {ln}, Col {col}")
+
+    def _close_tab_widget(self, sw):
+        idx = self.notebook.page_num(sw)
+        if idx >= 0:
+            self.notebook.remove_page(idx)
+        self.tabs.pop(sw, None)
+        self._tab_labels.pop(sw, None)
+
+    def action_close_tab(self):
+        tab = self._current_tab()
+        if tab:
+            self._close_tab_widget(tab.scroll)
+
+    def action_save(self):
+        tab = self._current_tab()
+        if tab and tab.save():
+            self._on_tab_dirty(tab)
+            self.show_toast(f"Saved {os.path.basename(tab.path)}", 1400)
+
+    def action_save_all(self):
+        cnt = 0
+        for tab in self.tabs.values():
+            if tab.dirty and tab.save():
+                self._on_tab_dirty(tab)
+                cnt += 1
+        self.show_toast(f"Saved {cnt} file(s)" if cnt else "All files already saved", 1500)
+
+    def action_open_folder(self):
+        dlg = Gtk.FileChooserDialog(title="Open Project Folder", transient_for=self, action=Gtk.FileChooserAction.SELECT_FOLDER)
+        dlg.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_Open", Gtk.ResponseType.OK)
+        folder = dlg.get_filename() if dlg.run() == Gtk.ResponseType.OK else None
+        dlg.destroy()
+        if folder:
+            self.load_workspace(folder)
+
+    def action_new_file(self):
+        dlg = Gtk.Dialog(title="New File", transient_for=self, flags=0)
+        dlg.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_Create", Gtk.ResponseType.OK)
+        ent = Gtk.Entry()
+        ent.set_placeholder_text("relative/path/file.rs")
+        ent.set_width_chars(34)
+        ent.set_activates_default(True)
+        dlg.set_default_response(Gtk.ResponseType.OK)
+        box = dlg.get_content_area()
+        box.set_border_width(12)
+        box.pack_start(ent, False, False, 6)
+        dlg.show_all()
+        rel = ent.get_text().strip() if dlg.run() == Gtk.ResponseType.OK else ""
+        dlg.destroy()
+        if rel:
+            full = os.path.join(self.workspace_dir, rel)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            if not os.path.exists(full):
+                open(full, "w", encoding="utf-8").close()
+            self.load_workspace(self.workspace_dir)
+            self.open_file(full)
+
+    def toggle_find_bar(self):
+        if self.find_bar.get_visible():
+            self.find_bar.hide()
+        else:
+            self.find_bar.show()
+            self.find_entry.grab_focus()
+
+    def _find_next(self):
+        tab = self._current_tab()
+        q = self.find_entry.get_text()
+        if not tab or not q:
+            return
+        ins = tab.buf.get_iter_at_mark(tab.buf.get_insert())
+        res = ins.forward_search(q, Gtk.TextSearchFlags.CASE_INSENSITIVE, None)
+        if res is None:
+            res = tab.buf.get_start_iter().forward_search(q, Gtk.TextSearchFlags.CASE_INSENSITIVE, None)
+        if res is not None:
+            s, e = res
+            tab.buf.select_range(s, e)
+            tab.view.scroll_to_iter(s, 0.2, False, 0.0, 0.0)
+        else:
+            self.show_toast(f"Not found: {q}", 1400)
+
+    def _replace_all(self):
+        tab = self._current_tab()
+        q = self.find_entry.get_text()
+        rep = self.repl_entry.get_text()
+        if not tab or not q:
+            return
+        txt = tab.get_text()
+        cnt = txt.count(q)
+        if cnt > 0:
+            tab.buf.set_text(txt.replace(q, rep))
+            self.show_toast(f"Replaced {cnt} occurrence(s)", 1600)
+
+    # ── Build & Run Engine ──────────────────────────────────────────────────
+
+    def _console_clear(self):
+        self.console_buf.set_text("")
+        self.bottom_nb.set_current_page(0)
+
+    def _console_append(self, text):
+        def _do():
+            end = self.console_buf.get_end_iter()
+            self.console_buf.insert(end, text)
+            mark = self.console_buf.create_mark(None, self.console_buf.get_end_iter(), False)
+            self.console_view.scroll_to_mark(mark, 0.0, False, 0.0, 0.0)
+            return False
+        GLib.idle_add(_do)
+
+    def _find_cargo_dir(self):
+        tab = self._current_tab()
+        start = os.path.dirname(tab.path) if (tab and tab.path) else self.workspace_dir
+        cur = start
+        for _ in range(6):
+            if os.path.isfile(os.path.join(cur, "Cargo.toml")):
+                return cur
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+        if os.path.isfile(os.path.join(self.workspace_dir, "Cargo.toml")):
+            return self.workspace_dir
+        return None
+
+    def _run_cmd(self, cmd, cwd):
+        self.action_stop()
+        self._console_clear()
+        self._console_append(f"$ (cd {cwd}) {' '.join(cmd)}\n\n")
+
+        def _worker():
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=cwd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                    start_new_session=True,
+                )
+                self._proc = proc
+                for line in proc.stdout:
+                    self._console_append(line)
+                rc = proc.wait()
+                self._console_append(f"\n[Process exited with code {rc}]\n")
+            except Exception as e:
+                self._console_append(f"\n[Execution error: {e}]\n")
+            finally:
+                self._proc = None
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def action_stop(self):
+        if self._proc and self._proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(self._proc.pid), signal.SIGTERM)
+                self._console_append("\n[Stopped]\n")
+            except Exception:
+                pass
+            self._proc = None
+
+    def action_check(self):
+        self.action_save_all()
+        cdir = self._find_cargo_dir()
+        if cdir:
+            self._run_cmd(["cargo", "check"], cdir)
+            return
+        tab = self._current_tab()
+        if tab and tab.path and (tab.path.endswith(".py") or "python3" in tab.get_text()[:60]):
+            self._run_cmd(["python3", "-m", "py_compile", tab.path], self.workspace_dir)
+            return
+        self.show_toast("No Cargo.toml or Python file active", 2000)
+
+    def action_build(self):
+        self.action_save_all()
+        cdir = self._find_cargo_dir()
+        if cdir:
+            self._run_cmd(["cargo", "build"], cdir)
+        else:
+            self.action_check()
+
+    def action_run(self):
+        self.action_save_all()
+        cdir = self._find_cargo_dir()
+        if cdir:
+            # If workspace root (mua-rs), run mua-showcase binary
+            cmd = ["cargo", "run", "-p", "mua-showcase"] if os.path.abspath(cdir) == os.path.abspath(MUA_RS_ROOT) else ["cargo", "run"]
+            self._run_cmd(cmd, cdir)
+            return
+        tab = self._current_tab()
+        if tab and tab.path:
+            self._run_cmd(["python3", tab.path], os.path.dirname(tab.path))
+            return
+        self.show_toast("Open a Rust project or Python MUA file to run", 2000)
+
+    def _on_key_press(self, _w, ev):
+        ctrl = bool(ev.state & Gdk.ModifierType.CONTROL_MASK)
+        if ev.keyval == Gdk.KEY_F5:
+            self.action_run()
+            return True
+        if ev.keyval == Gdk.KEY_F7:
+            self.action_build()
+            return True
+        if ctrl and ev.keyval in (Gdk.KEY_s, Gdk.KEY_S):
+            self.action_save()
+            return True
+        if ctrl and ev.keyval in (Gdk.KEY_f, Gdk.KEY_F):
+            self.toggle_find_bar()
+            return True
+        return False
+
+    def _on_destroy(self, _w):
+        self.action_stop()
+
+
+class MuaStudioApp(MuaApplication):
+    def __init__(self, start_path=None):
+        super().__init__("org.unity78.MuaStudio")
+        self._start = start_path
+
+    def do_activate(self):
+        win = self.get_active_window()
+        if win is None:
+            win = MuaStudioWindow(self, self._start)
+            win.show_all()
+        else:
+            if self._start and os.path.isfile(self._start):
+                win.open_file(self._start)
+            win.present()
+
+
+def main():
+    arg = sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else None
+    return MuaStudioApp(arg).run([])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

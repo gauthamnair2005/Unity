@@ -1,0 +1,12 @@
+[package]
+name = "mua-chameleon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unity 7.8 BGHash Chameleon color engine, adaptive accent derivation, and live tweak.json sync"
+
+[dependencies]
+gdk-pixbuf.workspace = true
+gio.workspace = true
+glib.workspace = true
+serde_json.workspace = true

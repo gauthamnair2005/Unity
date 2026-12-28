@@ -1,0 +1,563 @@
+//! `mua-widgets` — Declarative Rust Modern Unity App (MUA) UI Component Library.
+//!
+//! Delivers **100% identical** Unity 7.8 Chameleon Blurred Glass appearance and interaction
+//! patterns as the Python `mua` SDK so apps can be gradually migrated to Rust (and from
+//! XWayland to Native Wayland via `mua-wayland`) with zero visual or behavioral differences.
+
+pub use mua_chameleon::ChameleonEngine;
+pub use mua_theme::{install_mua_css, paint_mua_glass, update_mua_accent_css};
+pub use mua_wayland::DisplayBackend;
+
+use gdk::prelude::*;
+use gtk::prelude::*;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::path::Path;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+fn find_unity_asset(filename: &str) -> Option<String> {
+    for dir in [mua_theme::UNITY_ICON_DIR, "/usr/share/unity/icons"] {
+        let p = Path::new(dir).join(filename);
+        if p.is_file() {
+            return Some(p.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+fn load_dash_button_image(asset: &str, fallback_icon: &str, size: i32) -> gtk::Image {
+    if let Some(p) = find_unity_asset(asset) {
+        if let Ok(pb) = gdk_pixbuf::Pixbuf::from_file_at_scale(&p, size, size, true) {
+            return gtk::Image::from_pixbuf(Some(&pb));
+        }
+    }
+    let img = gtk::Image::from_icon_name(Some(fallback_icon), gtk::IconSize::Menu);
+    img.set_pixel_size(size);
+    img
+}
+
+/// Top-level MUA application wrapper matching `MuaApplication(app_id)`.
+pub struct MuaApplication {
+    pub app: gtk::Application,
+}
+
+impl MuaApplication {
+    pub fn new(app_id: &str) -> Self {
+        let app = gtk::Application::new(Some(app_id), gio::ApplicationFlags::FLAGS_NONE);
+        Self { app }
+    }
+
+    pub fn run_with<F>(&self, on_activate: F) -> glib::ExitCode
+    where
+        F: Fn(&gtk::Application) + 'static,
+    {
+        self.app.connect_activate(move |app| {
+            on_activate(app);
+        });
+        self.app.run()
+    }
+}
+
+/// Main Chameleon Blurred Glass window with authentic Unity Dash SVG controls,
+/// drag-move header, Top Panel merge, cubic ease-out fade-in, toast overlay, and bottom lens slot.
+pub struct MuaWindow {
+    pub window: gtk::ApplicationWindow,
+    pub chameleon: ChameleonEngine,
+    pub header_right: gtk::Box,
+    pub content_area: gtk::Box,
+    lens_slot: gtk::Box,
+    toast_label: gtk::Label,
+    toast_id: Rc<Cell<u32>>,
+}
+
+impl MuaWindow {
+    pub fn new(app: &gtk::Application, title: &str, width: i32, height: i32, radius: f64) -> Self {
+        let chameleon = ChameleonEngine::new();
+        install_mua_css(Some(&chameleon.accent_hex()));
+
+        let window = gtk::ApplicationWindow::new(app);
+        window.set_title(title);
+        window.set_default_size(width, height);
+        window.set_decorated(false);
+        window.set_app_paintable(true);
+        window.style_context().add_class("mua-window");
+
+        if let Some(screen) = gtk::prelude::WidgetExt::screen(&window) {
+            if let Some(visual) = screen.rgba_visual() {
+                window.set_visual(Some(&visual));
+            }
+        }
+
+        let overlay = gtk::Overlay::new();
+        let root_vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        overlay.add(&root_vbox);
+        window.add(&overlay);
+
+        // Header bar with authentic Unity Dash SVG Close/Min/Max on the left (Unity 7 layout!)
+        let header_ev = gtk::EventBox::new();
+        header_ev.set_visible_window(false);
+        let header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        header.style_context().add_class("mua-header");
+        header_ev.add(&header);
+
+        let btn_close = gtk::Button::new();
+        btn_close.style_context().add_class("mua-win-btn");
+        btn_close.set_tooltip_text(Some("Close"));
+        btn_close.set_image(Some(&load_dash_button_image("close_dash.svg", "window-close-symbolic", 18)));
+        {
+            let w = window.clone();
+            btn_close.connect_clicked(move |_| w.close());
+        }
+
+        let btn_min = gtk::Button::new();
+        btn_min.style_context().add_class("mua-win-btn");
+        btn_min.set_tooltip_text(Some("Minimize"));
+        btn_min.set_image(Some(&load_dash_button_image("minimize_dash.svg", "window-minimize-symbolic", 18)));
+        {
+            let w = window.clone();
+            btn_min.connect_clicked(move |_| w.iconify());
+        }
+
+        let btn_max = gtk::Button::new();
+        btn_max.style_context().add_class("mua-win-btn");
+        btn_max.set_tooltip_text(Some("Maximize"));
+        btn_max.set_image(Some(&load_dash_button_image("maximize_dash.svg", "window-maximize-symbolic", 18)));
+        {
+            let w = window.clone();
+            btn_max.connect_clicked(move |_| {
+                if w.is_maximized() {
+                    w.unmaximize();
+                } else {
+                    w.maximize();
+                }
+            });
+        }
+
+        header.pack_start(&btn_close, false, false, 0);
+        header.pack_start(&btn_min, false, false, 0);
+        header.pack_start(&btn_max, false, false, 0);
+
+        let title_lbl = gtk::Label::new(Some(title));
+        title_lbl.style_context().add_class("mua-title");
+        title_lbl.set_margin_start(8);
+        title_lbl.set_ellipsize(pango::EllipsizeMode::End);
+        header.pack_start(&title_lbl, true, true, 0);
+
+        let header_right = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        header.pack_end(&header_right, false, false, 0);
+
+        // Drag-to-move and double-click maximize on header
+        {
+            let w = window.clone();
+            header_ev.connect_button_press_event(move |_, ev| {
+                if ev.button() == 1 {
+                    if ev.event_type() == gdk::EventType::DoubleButtonPress {
+                        if w.is_maximized() { w.unmaximize(); } else { w.maximize(); }
+                    } else {
+                        let (rx, ry) = ev.root();
+                        w.begin_move_drag(1, rx as i32, ry as i32, ev.time());
+                    }
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            });
+        }
+
+        root_vbox.pack_start(&header_ev, false, false, 0);
+
+        let content_area = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root_vbox.pack_start(&content_area, true, true, 0);
+
+        let lens_slot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        root_vbox.pack_end(&lens_slot, false, false, 0);
+
+        // Floating toast pill overlay
+        let toast_label = gtk::Label::new(None);
+        toast_label.style_context().add_class("mua-toast");
+        toast_label.set_halign(gtk::Align::Center);
+        toast_label.set_valign(gtk::Align::End);
+        toast_label.set_margin_bottom(58);
+        toast_label.set_no_show_all(true);
+        overlay.add_overlay(&toast_label);
+
+        // GPU Chameleon Glass surface draw + X11/Wayland hint registration
+        {
+            let ch = chameleon.clone();
+            window.connect_realize(move |w| {
+                mua_wayland::apply_mua_glass_hint(w, ch.glass_enabled(), radius as u32);
+            });
+        }
+        {
+            let ch = chameleon.clone();
+            window.connect_draw(move |w, cr| {
+                let alloc = w.allocation();
+                let r = if w.is_maximized() { 0.0 } else { radius };
+                paint_mua_glass(cr, alloc.width() as f64, alloc.height() as f64, &ch, r, !w.is_maximized());
+                glib::Propagation::Proceed
+            });
+        }
+        // Live Chameleon & accent updates without restart
+        {
+            let w = window.clone();
+            chameleon.connect_changed(move |ch| {
+                update_mua_accent_css(&ch.accent_hex());
+                if w.is_realized() {
+                    mua_wayland::apply_mua_glass_hint(&w, ch.glass_enabled(), radius as u32);
+                }
+                w.queue_draw();
+            });
+        }
+
+        // Smooth cubic ease-out open animation
+        {
+            let ch = chameleon.clone();
+            let animated = Rc::new(Cell::new(false));
+            window.connect_map(move |w| {
+                if animated.replace(true) || !ch.animations_enabled() {
+                    return;
+                }
+                let dur_ms = ch.animation_duration_ms().max(80) as f64;
+                let start = Instant::now();
+                let w_weak = w.downgrade();
+                w.set_opacity(0.08);
+                glib::timeout_add_local(Duration::from_millis(16), move || {
+                    let Some(win) = w_weak.upgrade() else {
+                        return glib::ControlFlow::Break;
+                    };
+                    if !win.is_visible() {
+                        win.set_opacity(1.0);
+                        return glib::ControlFlow::Break;
+                    }
+                    let t = (start.elapsed().as_secs_f64() * 1000.0 / dur_ms).clamp(0.0, 1.0);
+                    let ease = 1.0 - (1.0 - t).powi(3);
+                    win.set_opacity(0.08 + 0.92 * ease);
+                    if t >= 1.0 {
+                        win.set_opacity(1.0);
+                        glib::ControlFlow::Break
+                    } else {
+                        glib::ControlFlow::Continue
+                    }
+                });
+            });
+        }
+
+        Self {
+            window,
+            chameleon,
+            header_right,
+            content_area,
+            lens_slot,
+            toast_label,
+            toast_id: Rc::new(Cell::new(0)),
+        }
+    }
+
+    pub fn set_lens_bar(&self, bar: &MuaLensBar) {
+        for ch in self.lens_slot.children() {
+            self.lens_slot.remove(&ch);
+        }
+        self.lens_slot.pack_start(&bar.container, true, true, 0);
+        bar.container.show_all();
+    }
+
+    pub fn show_toast(&self, msg: &str, duration_ms: u64) {
+        self.toast_label.set_text(msg);
+        self.toast_label.show();
+        let next_gen = self.toast_id.get().wrapping_add(1);
+        self.toast_id.set(next_gen);
+        let lbl = self.toast_label.clone();
+        let gen_ref = self.toast_id.clone();
+        glib::timeout_add_local_once(Duration::from_millis(duration_ms), move || {
+            if gen_ref.get() == next_gen {
+                lbl.hide();
+            }
+        });
+    }
+
+    pub fn show_all(&self) {
+        self.window.show_all();
+    }
+}
+
+/// Translucent frosted glass container card (`MuaGlassCard`).
+pub struct MuaGlassCard {
+    pub widget: gtk::Box,
+}
+
+impl MuaGlassCard {
+    pub fn new(spacing: i32) -> Self {
+        let widget = gtk::Box::new(gtk::Orientation::Vertical, spacing);
+        widget.style_context().add_class("mua-card");
+        Self { widget }
+    }
+}
+
+/// Section header with symbolic icon (`MuaSectionHeader`).
+pub fn mua_section_header(title: &str, icon_name: Option<&str>) -> gtk::Box {
+    let hb = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    hb.style_context().add_class("mua-section-header");
+    if let Some(ic) = icon_name {
+        let img = gtk::Image::from_icon_name(Some(ic), gtk::IconSize::Menu);
+        img.set_pixel_size(16);
+        hb.pack_start(&img, false, false, 0);
+    }
+    let lbl = gtk::Label::new(Some(title));
+    lbl.set_xalign(0.0);
+    hb.pack_start(&lbl, true, true, 0);
+    hb
+}
+
+/// Authentic Dash search entry (`MuaSearchBar`).
+pub fn mua_search_bar<F: Fn(String) + 'static>(placeholder: &str, on_changed: F) -> gtk::Entry {
+    let entry = gtk::Entry::new();
+    entry.set_placeholder_text(Some(placeholder));
+    entry.style_context().add_class("mua-search");
+    entry.set_icon_from_icon_name(gtk::EntryIconPosition::Primary, Some("system-search-symbolic"));
+    entry.connect_changed(move |e| on_changed(e.text().to_string()));
+    entry
+}
+
+/// MUA Glass Switch Row (`MuaSwitchRow`).
+pub fn mua_switch_row<F: Fn(bool) + 'static>(title: &str, subtitle: &str, active: bool, on_toggle: F) -> gtk::Box {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    let vb = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    let lbl = gtk::Label::new(Some(title));
+    lbl.set_xalign(0.0);
+    vb.pack_start(&lbl, false, false, 0);
+    if !subtitle.is_empty() {
+        let sub = gtk::Label::new(None);
+        sub.set_xalign(0.0);
+        sub.style_context().add_class("mua-dim");
+        sub.set_markup(&format!("<small>{}</small>", glib::markup_escape_text(subtitle)));
+        vb.pack_start(&sub, false, false, 0);
+    }
+    row.pack_start(&vb, true, true, 0);
+
+    let sw = gtk::Switch::new();
+    sw.set_valign(gtk::Align::Center);
+    sw.set_active(active);
+    sw.style_context().add_class("mua-switch");
+    sw.connect_active_notify(move |s| on_toggle(s.is_active()));
+    row.pack_end(&sw, false, false, 0);
+    row
+}
+
+/// MUA Glass Slider Row (`MuaSliderRow`).
+pub fn mua_slider_row<F: Fn(f64) + 'static>(
+    title: &str,
+    min: f64,
+    max: f64,
+    step: f64,
+    value: f64,
+    on_change: F,
+) -> gtk::Box {
+    let vb = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let lbl = gtk::Label::new(Some(title));
+    lbl.set_xalign(0.0);
+    let val_lbl = gtk::Label::new(Some(&format!("{:.0}", value)));
+    val_lbl.style_context().add_class("mua-dim");
+    top.pack_start(&lbl, true, true, 0);
+    top.pack_end(&val_lbl, false, false, 0);
+    vb.pack_start(&top, false, false, 0);
+
+    let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, min, max, step);
+    scale.set_draw_value(false);
+    scale.set_value(value);
+    scale.style_context().add_class("mua-slider");
+    scale.connect_value_changed(move |sc| {
+        let v = sc.value();
+        val_lbl.set_text(&format!("{:.0}", v));
+        on_change(v);
+    });
+    vb.pack_start(&scale, false, false, 0);
+    vb
+}
+
+/// Clickable Dash glass tile (`MuaTile`).
+pub fn mua_tile<F: Fn() + 'static>(title: &str, subtitle: &str, icon_name: &str, on_click: F) -> gtk::Button {
+    let btn = gtk::Button::new();
+    btn.style_context().add_class("mua-tile");
+    let vb = gtk::Box::new(gtk::Orientation::Vertical, 5);
+    vb.set_halign(gtk::Align::Center);
+    vb.set_valign(gtk::Align::Center);
+    let img = gtk::Image::from_icon_name(Some(icon_name), gtk::IconSize::Dialog);
+    img.set_pixel_size(32);
+    vb.pack_start(&img, false, false, 0);
+    let t = gtk::Label::new(None);
+    t.set_markup(&format!("<b>{}</b>", glib::markup_escape_text(title)));
+    t.set_ellipsize(pango::EllipsizeMode::End);
+    vb.pack_start(&t, false, false, 0);
+    if !subtitle.is_empty() {
+        let s = gtk::Label::new(None);
+        s.style_context().add_class("mua-dim");
+        s.set_markup(&format!("<small>{}</small>", glib::markup_escape_text(subtitle)));
+        s.set_ellipsize(pango::EllipsizeMode::End);
+        vb.pack_start(&s, false, false, 0);
+    }
+    btn.add(&vb);
+    btn.connect_clicked(move |_| on_click());
+    btn
+}
+
+/// Authentic Unity Dash white downward triangle pip above the active Lens icon.
+struct DashLensPip {
+    area: gtk::DrawingArea,
+    active: Rc<Cell<bool>>,
+}
+
+impl DashLensPip {
+    fn new() -> Self {
+        let area = gtk::DrawingArea::new();
+        area.set_size_request(14, 7);
+        area.set_halign(gtk::Align::Center);
+        let active = Rc::new(Cell::new(false));
+        let act_c = active.clone();
+        area.connect_draw(move |w, cr| {
+            if !act_c.get() {
+                return glib::Propagation::Proceed;
+            }
+            let cx = w.allocated_width() as f64 / 2.0;
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.96);
+            cr.move_to(cx - 5.0, 0.5);
+            cr.line_to(cx + 5.0, 0.5);
+            cr.line_to(cx, 6.0);
+            cr.close_path();
+            let _ = cr.fill();
+            glib::Propagation::Proceed
+        });
+        Self { area, active }
+    }
+
+    fn set_active(&self, active: bool) {
+        self.active.set(active);
+        self.area.queue_draw();
+    }
+}
+
+/// Authentic Unity 7 Dash Bottom Lens Bar (`MuaLensBar`) with white active triangle pip.
+#[derive(Clone)]
+pub struct MuaLensBar {
+    pub container: gtk::Box,
+    buttons: Rc<RefCell<HashMap<String, (gtk::Button, Rc<DashLensPip>)>>>,
+}
+
+impl MuaLensBar {
+    pub fn new<F: Fn(&str) + 'static>(lenses: &[(&str, &str, &str)], on_select: F) -> Self {
+        let container = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        container.style_context().add_class("mua-lens-bar");
+        let inner = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+        inner.set_halign(gtk::Align::Center);
+        container.pack_start(&inner, true, true, 0);
+
+        let buttons: Rc<RefCell<HashMap<String, (gtk::Button, Rc<DashLensPip>)>>> =
+            Rc::new(RefCell::new(HashMap::new()));
+        let on_sel = Rc::new(on_select);
+
+        let bar = Self {
+            container,
+            buttons: buttons.clone(),
+        };
+
+        for &(lid, title, icon) in lenses {
+            let btn = gtk::Button::new();
+            btn.style_context().add_class("mua-lens-btn");
+            btn.set_tooltip_text(Some(title));
+
+            let col = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            col.set_halign(gtk::Align::Center);
+            let pip = Rc::new(DashLensPip::new());
+            col.pack_start(&pip.area, false, false, 0);
+
+            let hb = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            hb.set_halign(gtk::Align::Center);
+            let img = gtk::Image::from_icon_name(Some(icon), gtk::IconSize::Menu);
+            img.set_pixel_size(18);
+            hb.pack_start(&img, false, false, 0);
+            hb.pack_start(&gtk::Label::new(Some(title)), false, false, 0);
+            col.pack_start(&hb, false, false, 0);
+
+            btn.add(&col);
+            inner.pack_start(&btn, false, false, 0);
+            buttons.borrow_mut().insert(lid.to_string(), (btn.clone(), pip));
+
+            let bar_c = bar.clone();
+            let cb_c = on_sel.clone();
+            let id_owned = lid.to_string();
+            btn.connect_clicked(move |_| {
+                bar_c.set_active(&id_owned);
+                cb_c(&id_owned);
+            });
+        }
+
+        if let Some(&(first_id, _, _)) = lenses.first() {
+            bar.set_active(first_id);
+        }
+        bar
+    }
+
+    pub fn set_active(&self, lid: &str) {
+        for (k, (btn, pip)) in self.buttons.borrow().iter() {
+            let is_sel = k == lid;
+            let sc = btn.style_context();
+            if is_sel {
+                sc.add_class("mua-lens-active");
+            } else {
+                sc.remove_class("mua-lens-active");
+            }
+            pip.set_active(is_sel);
+        }
+    }
+}
+
+/// Frameless Chameleon Glass modal dialog matching Unity's Shutdown Prompt (`MuaDialog`).
+pub fn show_mua_dialog(parent: &gtk::ApplicationWindow, chameleon: &ChameleonEngine, title: &str, message: &str) {
+    let dlg = gtk::Window::new(gtk::WindowType::Toplevel);
+    dlg.set_title(title);
+    dlg.set_transient_for(Some(parent));
+    dlg.set_modal(true);
+    dlg.set_decorated(false);
+    dlg.set_resizable(false);
+    dlg.set_position(gtk::WindowPosition::CenterOnParent);
+    dlg.set_app_paintable(true);
+    dlg.style_context().add_class("mua-window");
+    if let Some(screen) = gtk::prelude::WidgetExt::screen(&dlg) {
+        if let Some(visual) = screen.rgba_visual() {
+            dlg.set_visual(Some(&visual));
+        }
+    }
+    let ch_r = chameleon.clone();
+    dlg.connect_realize(move |w| {
+        mua_wayland::apply_mua_glass_hint_window(w, ch_r.glass_enabled(), 10);
+    });
+    let ch_d = chameleon.clone();
+    dlg.connect_draw(move |w, cr| {
+        let a = w.allocation();
+        paint_mua_glass(cr, a.width() as f64, a.height() as f64, &ch_d, 10.0, true);
+        glib::Propagation::Proceed
+    });
+
+    let vb = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    vb.set_border_width(20);
+    let t = gtk::Label::new(None);
+    t.set_markup(&format!("<span size='large'><b>{}</b></span>", glib::markup_escape_text(title)));
+    vb.pack_start(&t, false, false, 0);
+
+    let m = gtk::Label::new(Some(message));
+    m.set_line_wrap(true);
+    m.set_max_width_chars(44);
+    m.style_context().add_class("mua-dim");
+    vb.pack_start(&m, false, false, 0);
+
+    let ok = gtk::Button::with_label("Close");
+    ok.style_context().add_class("mua-btn");
+    ok.style_context().add_class("mua-btn-accent");
+    ok.set_halign(gtk::Align::Center);
+    let d_c = dlg.clone();
+    ok.connect_clicked(move |_| d_c.close());
+    vb.pack_start(&ok, false, false, 4);
+
+    dlg.add(&vb);
+    dlg.show_all();
+}

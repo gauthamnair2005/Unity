@@ -1,0 +1,12 @@
+[package]
+name = "mua-wayland"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Seamless X11 / XWayland / Native Wayland display backend & GPU blur bridge for Rust MUA apps"
+
+[dependencies]
+gdk.workspace = true
+gtk.workspace = true
+glib.workspace = true
+libloading.workspace = true

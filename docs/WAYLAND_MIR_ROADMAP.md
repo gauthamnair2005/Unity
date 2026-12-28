@@ -27,4 +27,13 @@ Instead of rewriting 250,000+ lines of Compiz/Nux/Unity UI from scratch (which b
 
 ---
 
+## Gradual Rustification & Full Native Wayland Migration Plan
+
+See **[RUST_MUA_WAYLAND_ROADMAP.md](RUST_MUA_WAYLAND_ROADMAP.md)** for the full phased roadmap covering:
+- **`rust/mua-rs/`** — Native Rust MUA SDK crates (`mua-chameleon`, `mua-theme`, `mua-widgets`, `mua-wayland`) delivering 100% identical Unity 7.8 Chameleon Glass UI
+- **MUA Studio (`unity-mua-studio`)** — Full-fledged MUA SDK & IDE app for Rust and Python MUA development
+- **Gradual XWayland → Rootless XWayland → Full Native Wayland** migration of `unity-compositor` with zero visual regression
+
+---
+
 > **AI-Assisted Development Note:** The Rust Wayland compositor (`wayland-rs/`) and this roadmap were created with AI-generated assistance guided by a structured architectural roadmap, deliberate human prompts, and iterative inputs, and have been thoroughly checked and tested on live DRM/KMS and nested sessions.
