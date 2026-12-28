@@ -30,10 +30,44 @@ from mua import MuaApplication, MuaDialog, MuaWindow
 Gst.init(None)
 
 MEDIA_EXTS = {
-    ".mp4", ".mkv", ".webm", ".avi", ".mov", ".m4v", ".flv", ".wmv", ".mpg", ".mpeg", ".ts",
-    ".mp3", ".flac", ".ogg", ".opus", ".wav", ".m4a", ".aac", ".wma", ".aiff",
+    ".mp4", ".mkv", ".webm", ".avi", ".mov", ".m4v", ".flv", ".wmv", ".mpg", ".mpeg", ".ts", ".ogv",
 }
 SUB_EXTS = {".srt", ".vtt", ".ass", ".ssa", ".sub"}
+
+VIDEOS_MPRIS_XML = """
+<node>
+  <interface name="org.mpris.MediaPlayer2">
+    <method name="Raise"/>
+    <method name="Quit"/>
+    <property name="CanQuit" type="b" access="read"/>
+    <property name="CanRaise" type="b" access="read"/>
+    <property name="HasTrackList" type="b" access="read"/>
+    <property name="Identity" type="s" access="read"/>
+    <property name="DesktopEntry" type="s" access="read"/>
+  </interface>
+  <interface name="org.mpris.MediaPlayer2.Player">
+    <method name="Next"/><method name="Previous"/><method name="Pause"/>
+    <method name="PlayPause"/><method name="Stop"/><method name="Play"/>
+    <property name="PlaybackStatus" type="s" access="read"/>
+    <property name="Metadata" type="a{sv}" access="read"/>
+    <property name="Position" type="x" access="read"/>
+    <property name="CanGoNext" type="b" access="read"/>
+    <property name="CanGoPrevious" type="b" access="read"/>
+    <property name="CanPlay" type="b" access="read"/>
+    <property name="CanPause" type="b" access="read"/>
+    <property name="CanControl" type="b" access="read"/>
+  </interface>
+</node>
+"""
+
+
+def _boost_va_decoders():
+    """Prioritize hardware VA-API video decoders (Intel/AMD 4K H.264/HEVC/VP9) in GStreamer."""
+    reg = Gst.Registry.get()
+    for name in ("vah264dec", "vah265dec", "vavp9dec", "vavp8dec", "vaav1dec", "vaapidecodebin"):
+        feat = reg.find_feature(name, Gst.ElementFactory)
+        if feat is not None:
+            feat.set_rank(Gst.Rank.PRIMARY + 64)
 
 
 def fmt_time(ns):
@@ -62,8 +96,10 @@ def _run_native_dialog(args):
 
 class MediaPlayerWindow(MuaWindow):
     def __init__(self, app, initial_paths):
-        super().__init__(app, title="Media Player", width=980, height=610, frameless=True, radius=10.0)
+        super().__init__(app, title="Videos", width=980, height=610, frameless=True, radius=10.0)
         self.set_icon_name("unity-media-player")
+        _boost_va_decoders()
+        self._mpris_conn = None
 
         self.playlist = []  # list of (title, uri)
         self.current_idx = -1
@@ -76,11 +112,21 @@ class MediaPlayerWindow(MuaWindow):
         self.subtitles_enabled = True
         self.duration_ns = 0
 
-        # GStreamer 1.0 playbin + gtksink
+        # GStreamer 1.0 playbin + hardware-accelerated gtkglsink (fallback to gtksink)
         self.playbin = Gst.ElementFactory.make("playbin", "player")
-        self.gtksink = Gst.ElementFactory.make("gtksink", "vsink")
+        self.gtksink = None
+        glsink = Gst.ElementFactory.make("gtkglsink", "vsink_gl")
+        if glsink is not None:
+            glbin = Gst.ElementFactory.make("glsinkbin", "vsink_bin")
+            if glbin is not None:
+                glbin.set_property("sink", glsink)
+                self.playbin.set_property("video-sink", glbin)
+                self.gtksink = glsink
+        if self.gtksink is None:
+            self.gtksink = Gst.ElementFactory.make("gtksink", "vsink")
+            if self.gtksink is not None:
+                self.playbin.set_property("video-sink", self.gtksink)
         if self.gtksink is not None:
-            self.playbin.set_property("video-sink", self.gtksink)
             self.video_widget = self.gtksink.get_property("widget")
         else:
             self.video_widget = Gtk.DrawingArea()
@@ -94,6 +140,7 @@ class MediaPlayerWindow(MuaWindow):
 
         self._build_menus()
         self._build_ui()
+        self._setup_mpris()
         GLib.timeout_add(300, self.on_tick)
 
         if initial_paths:
@@ -184,9 +231,9 @@ class MediaPlayerWindow(MuaWindow):
         em_ic.set_pixel_size(56)
         self.empty_box.pack_start(em_ic, False, False, 0)
         em_t = Gtk.Label()
-        em_t.set_markup("<span size='large'><b>Drop or Open Media to Play</b></span>")
+        em_t.set_markup("<span size='large'><b>Drop or Open Videos to Play</b></span>")
         self.empty_box.pack_start(em_t, False, False, 0)
-        btn_open_big = Gtk.Button(label="Open Media Files…")
+        btn_open_big = Gtk.Button(label="Open Video Files…")
         btn_open_big.get_style_context().add_class("mua-btn")
         btn_open_big.get_style_context().add_class("mua-btn-accent")
         btn_open_big.set_halign(Gtk.Align.CENTER)
@@ -350,11 +397,12 @@ class MediaPlayerWindow(MuaWindow):
         self.empty_box.hide()
         self.play_img.set_from_icon_name("media-playback-pause-symbolic", Gtk.IconSize.MENU)
         self.lbl_now.set_text(title)
-        ttl = f"{title} — Media Player"
+        ttl = f"{title} — Videos"
         self.set_title(ttl)
         if getattr(self, "title_label", None):
             self.title_label.set_text(ttl)
         self.pl_view.set_cursor(Gtk.TreePath.new_from_indices([idx]))
+        self._emit_mpris_props()
 
     def toggle_play_pause(self):
         if self.current_idx < 0:
@@ -371,6 +419,7 @@ class MediaPlayerWindow(MuaWindow):
             self.playbin.set_state(Gst.State.PLAYING)
             self.is_playing = True
             self.play_img.set_from_icon_name("media-playback-pause-symbolic", Gtk.IconSize.MENU)
+        self._emit_mpris_props()
 
     def stop_playback(self):
         self.playbin.set_state(Gst.State.READY)
@@ -379,6 +428,77 @@ class MediaPlayerWindow(MuaWindow):
         self.seek_scale.set_value(0)
         self.lbl_pos.set_text("00:00")
         self.lbl_now.set_text("Stopped")
+        self._emit_mpris_props()
+
+    def _setup_mpris(self):
+        try:
+            self._mpris_conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            info = Gio.DBusNodeInfo.new_for_xml(VIDEOS_MPRIS_XML)
+            for iface in info.interfaces:
+                self._mpris_conn.register_object(
+                    "/org/mpris/MediaPlayer2", iface, self._on_mpris_call, self._on_mpris_prop, None
+                )
+            Gio.bus_own_name_on_connection(
+                self._mpris_conn, "org.mpris.MediaPlayer2.unityvideos", Gio.BusNameOwnerFlags.NONE, None, None
+            )
+        except Exception:
+            self._mpris_conn = None
+
+    def _on_mpris_call(self, _c, _s, _p, _i, method, _params, inv):
+        actions = {
+            "Raise": self.present, "Quit": self.close, "PlayPause": self.toggle_play_pause,
+            "Stop": self.stop_playback, "Next": self.next_track, "Previous": self.prev_track,
+        }
+        if method == "Play" and not self.is_playing:
+            GLib.idle_add(self.toggle_play_pause)
+        elif method == "Pause" and self.is_playing:
+            GLib.idle_add(self.toggle_play_pause)
+        elif method in actions:
+            GLib.idle_add(actions[method])
+        inv.return_value(None)
+
+    def _on_mpris_prop(self, _c, _s, _p, iface, prop):
+        if iface == "org.mpris.MediaPlayer2":
+            if prop == "Identity": return GLib.Variant("s", "Videos")
+            if prop == "DesktopEntry": return GLib.Variant("s", "unity-media-player")
+            if prop in ("CanQuit", "CanRaise"): return GLib.Variant("b", True)
+            if prop == "HasTrackList": return GLib.Variant("b", False)
+        elif iface == "org.mpris.MediaPlayer2.Player":
+            if prop == "PlaybackStatus":
+                return GLib.Variant("s", "Playing" if self.is_playing else ("Paused" if self.current_idx >= 0 else "Stopped"))
+            if prop == "Metadata":
+                title = self.playlist[self.current_idx][0] if 0 <= self.current_idx < len(self.playlist) else ""
+                return GLib.Variant("a{sv}", {
+                    "xesam:title": GLib.Variant("s", title),
+                    "xesam:artist": GLib.Variant("as", ["Videos"]),
+                    "mpris:length": GLib.Variant("x", int(self.duration_ns // 1000)),
+                })
+            if prop == "Position":
+                ok, pos = self.playbin.query_position(Gst.Format.TIME)
+                return GLib.Variant("x", int(pos // 1000) if ok and pos >= 0 else 0)
+            if prop in ("CanGoNext", "CanGoPrevious", "CanPlay", "CanPause", "CanControl"):
+                return GLib.Variant("b", True)
+        return None
+
+    def _emit_mpris_props(self):
+        if not self._mpris_conn:
+            return
+        try:
+            st = "Playing" if self.is_playing else ("Paused" if self.current_idx >= 0 else "Stopped")
+            title = self.playlist[self.current_idx][0] if 0 <= self.current_idx < len(self.playlist) else ""
+            self._mpris_conn.emit_signal(
+                None, "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties", "PropertiesChanged",
+                GLib.Variant("(sa{sv}as)", ("org.mpris.MediaPlayer2.Player", {
+                    "PlaybackStatus": GLib.Variant("s", st),
+                    "Metadata": GLib.Variant("a{sv}", {
+                        "xesam:title": GLib.Variant("s", title),
+                        "xesam:artist": GLib.Variant("as", ["Videos"]),
+                        "mpris:length": GLib.Variant("x", int(self.duration_ns // 1000)),
+                    }),
+                }, [])),
+            )
+        except Exception:
+            pass
 
     def next_track(self):
         if not self.playlist:

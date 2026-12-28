@@ -899,7 +899,8 @@ class MuaLensBar(Gtk.Box):
             self._buttons[lid] = btn
             self._pips[lid] = pip
 
-    def select(self, lid):
+    def set_active(self, lid):
+        """Highlight active lens button & pip without re-invoking the on_select callback."""
         for k, b in self._buttons.items():
             sc = b.get_style_context()
             is_sel = k == lid
@@ -908,6 +909,9 @@ class MuaLensBar(Gtk.Box):
             else:
                 sc.remove_class("mua-lens-active")
             self._pips[k].set_active(is_sel)
+
+    def select(self, lid):
+        self.set_active(lid)
         if self._on_select:
             self._on_select(lid)
 

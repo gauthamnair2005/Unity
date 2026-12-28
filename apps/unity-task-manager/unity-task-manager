@@ -325,6 +325,9 @@ class SystemTelemetry:
         self._nvidia_lock = threading.Lock()
         self._nvidia_cache = []
         self._nvidia_polling = False
+        self._prev_gpu_rc6 = {}
+        self._prev_gpu_fdinfo = {}
+        self._prev_gpu_fdinfo_ts = 0.0
 
         # Static / semi-static hardware info
         self.cpu_model = self._detect_cpu_model()
@@ -409,6 +412,13 @@ class SystemTelemetry:
             if not prod_name:
                 prod_name = f"{vendor_name} Graphics ({device_id or base})"
             hwmons = sorted(glob.glob(os.path.join(dev_dir, "hwmon", "hwmon*")))
+            # Resolve matching /dev/dri/renderD* node for this PCI GPU
+            render_node = ""
+            dev_real = os.path.realpath(dev_dir)
+            for rn in sorted(glob.glob("/sys/class/drm/renderD*")):
+                if os.path.realpath(os.path.join(rn, "device")) == dev_real:
+                    render_node = "/dev/dri/" + os.path.basename(rn)
+                    break
             cards.append(
                 {
                     "id": base,
@@ -416,8 +426,10 @@ class SystemTelemetry:
                     "vendor": vendor_name,
                     "driver": driver or "drm",
                     "pci_slot": pci_slot,
+                    "card_dir": path,
                     "dev_dir": dev_dir,
                     "hwmon_dir": hwmons[0] if hwmons else "",
+                    "render_node": render_node,
                 }
             )
         return cards
@@ -752,8 +764,143 @@ class SystemTelemetry:
             with self._nvidia_lock:
                 self._nvidia_cache = rows
                 self._nvidia_polling = False
+        self._prev_gpu_rc6 = {}
+        self._prev_gpu_fdinfo = {}
+        self._prev_gpu_fdinfo_ts = 0.0
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def _sample_drm_fdinfo(self):
+        """Zero-root DRM client engine & memory telemetry from /proc/[pid]/fdinfo/*."""
+        now = time.monotonic()
+        dt_ns = max(1e6, (now - self._prev_gpu_fdinfo_ts) * 1e9) if self._prev_gpu_fdinfo_ts > 0 else 0.0
+        self._prev_gpu_fdinfo_ts = now
+
+        # Aggregate cumulative ns & current resident bytes per PCI device, deduplicating (pid, drm-client-id)
+        seen_clients = set()
+        totals = {}  # pdev -> {render_ns, video_ns, copy_ns, vpp_ns, mem_bytes}
+        try:
+            pids = [d for d in os.listdir("/proc") if d.isdigit()]
+        except Exception:
+            pids = []
+
+        for pid in pids:
+            fd_dir = f"/proc/{pid}/fd"
+            try:
+                fds = os.listdir(fd_dir)
+            except Exception:
+                continue
+            for fd in fds:
+                try:
+                    target = os.readlink(f"{fd_dir}/{fd}")
+                except Exception:
+                    continue
+                if not target.startswith("/dev/dri/"):
+                    continue
+                txt = _read_text(f"/proc/{pid}/fdinfo/{fd}")
+                if "drm-pdev:" not in txt:
+                    continue
+                pdev = ""
+                cid = ""
+                eng_render = eng_video = eng_copy = eng_vpp = 0
+                mem_b = 0
+                for line in txt.splitlines():
+                    if ":" not in line:
+                        continue
+                    k, v = line.split(":", 1)
+                    k = k.strip()
+                    v = v.strip()
+                    if k == "drm-pdev":
+                        pdev = v
+                    elif k == "drm-client-id":
+                        cid = v
+                    elif k in ("drm-engine-render", "drm-engine-gfx", "drm-engine-rcs"):
+                        try:
+                            eng_render = int(v.split()[0])
+                        except Exception:
+                            pass
+                    elif k in ("drm-engine-video", "drm-engine-dec", "drm-engine-vcs"):
+                        try:
+                            eng_video = int(v.split()[0])
+                        except Exception:
+                            pass
+                    elif k in ("drm-engine-video-enhance", "drm-engine-vecs"):
+                        try:
+                            eng_vpp = int(v.split()[0])
+                        except Exception:
+                            pass
+                    elif k in ("drm-engine-copy", "drm-engine-dma", "drm-engine-bcs"):
+                        try:
+                            eng_copy = int(v.split()[0])
+                        except Exception:
+                            pass
+                    elif k in ("drm-resident-system0", "drm-resident-vram0", "drm-resident-memory"):
+                        parts = v.split()
+                        if parts and parts[0].isdigit():
+                            val = int(parts[0])
+                            unit = parts[1].lower() if len(parts) > 1 else ""
+                            if unit.startswith("k"):
+                                val *= 1024
+                            elif unit.startswith("m"):
+                                val *= 1024 * 1024
+                            elif unit.startswith("g"):
+                                val *= 1024 * 1024 * 1024
+                            mem_b += val
+                if not pdev:
+                    continue
+                key = (pid, cid or fd, pdev)
+                if key in seen_clients:
+                    continue
+                seen_clients.add(key)
+                rec = totals.setdefault(pdev, {"render_ns": 0, "video_ns": 0, "copy_ns": 0, "vpp_ns": 0, "mem_bytes": 0, "clients": 0})
+                rec["render_ns"] += eng_render
+                rec["video_ns"] += eng_video
+                rec["copy_ns"] += eng_copy
+                rec["vpp_ns"] += eng_vpp
+                rec["mem_bytes"] += mem_b
+                rec["clients"] += 1
+
+        rates = {}
+        for pdev, rec in totals.items():
+            prev = self._prev_gpu_fdinfo.get(pdev)
+            r_pct = v_pct = c_pct = 0.0
+            if prev and dt_ns > 0:
+                dr = max(0, rec["render_ns"] - prev["render_ns"])
+                dv = max(0, (rec["video_ns"] + rec["vpp_ns"]) - (prev["video_ns"] + prev["vpp_ns"]))
+                dc = max(0, rec["copy_ns"] - prev["copy_ns"])
+                r_pct = min(100.0, 100.0 * dr / dt_ns)
+                v_pct = min(100.0, 100.0 * dv / dt_ns)
+                c_pct = min(100.0, 100.0 * dc / dt_ns)
+            rates[pdev] = {
+                "render_pct": r_pct,
+                "video_pct": v_pct,
+                "copy_pct": c_pct,
+                "mem_bytes": rec["mem_bytes"],
+                "clients": rec["clients"],
+            }
+        self._prev_gpu_fdinfo = totals
+        return rates
+
+    def _read_card_connectors(self, card_id):
+        connected = []
+        total = 0
+        for cp in sorted(glob.glob(f"/sys/class/drm/{card_id}-*")):
+            st = _read_text(os.path.join(cp, "status")).lower()
+            if not st:
+                continue
+            total += 1
+            cname = os.path.basename(cp)[len(card_id) + 1:]
+            if st == "connected":
+                connected.append(cname)
+        return connected, total
+
+    def _read_igpu_soc_temp(self):
+        for h in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+            if _read_text(os.path.join(h, "name")) == "coretemp":
+                t = _read_int(os.path.join(h, "temp1_input"), -1)
+                if t > 0:
+                    return t / 1000.0
+        return None
 
     def sample_gpus(self):
         if self._has_nvidia_smi:
@@ -762,12 +909,17 @@ class SystemTelemetry:
         with self._nvidia_lock:
             nv_list = list(self._nvidia_cache)
 
+        fdinfo_map = self._sample_drm_fdinfo()
+        now = time.monotonic()
         result = []
         used_nvidia = False
 
         for card in self.drm_cards:
+            card_id = card["id"]
+            card_dir = card["card_dir"]
             dev_dir = card["dev_dir"]
             hwmon = card["hwmon_dir"]
+            pci_slot = card.get("pci_slot", "")
 
             # If this DRM card is an NVIDIA card and nvidia-smi has rich telemetry, prefer it
             if card["driver"] == "nvidia" and nv_list and not used_nvidia:
@@ -775,11 +927,69 @@ class SystemTelemetry:
                 used_nvidia = True
                 continue
 
+            source = "drm-sysfs"
             util_raw = _read_text(os.path.join(dev_dir, "gpu_busy_percent"))
             util_pct = float(util_raw) if util_raw.replace(".", "", 1).isdigit() else None
 
+            # Intel i915 / xe hardware RC6 idle residency -> exact GPU active utilization % (zero root!)
+            rc6_path = ""
+            for cand in (
+                os.path.join(card_dir, "gt", "gt0", "rc6_residency_ms"),
+                os.path.join(card_dir, "power", "rc6_residency_ms"),
+            ):
+                if os.path.isfile(cand):
+                    rc6_path = cand
+                    break
+
+            if util_pct is None and rc6_path:
+                rc6_ms = _read_int(rc6_path, -1)
+                if rc6_ms >= 0:
+                    prev = self._prev_gpu_rc6.get(card_id)
+                    self._prev_gpu_rc6[card_id] = (now, rc6_ms)
+                    if prev is not None:
+                        dt_ms = (now - prev[0]) * 1000.0
+                        if dt_ms >= 50.0:
+                            d_rc6 = max(0.0, float(rc6_ms - prev[1]))
+                            util_pct = max(0.0, min(100.0, 100.0 * (1.0 - d_rc6 / dt_ms)))
+                            source = "DRM RC6 + fdinfo"
+                    else:
+                        util_pct = 0.0
+                        source = "DRM RC6 + fdinfo"
+
+            # Per-engine DRM fdinfo (3D/Render, Video Decode/VA-API, Copy/Blitter, Resident GPU Memory)
+            fdi = fdinfo_map.get(pci_slot, {})
+            render_pct = fdi.get("render_pct", 0.0)
+            video_pct = fdi.get("video_pct", 0.0)
+            copy_pct = fdi.get("copy_pct", 0.0)
+            fd_mem = fdi.get("mem_bytes", 0)
+            drm_clients = fdi.get("clients", 0)
+            if util_pct is None and fdi:
+                util_pct = max(render_pct, video_pct, copy_pct)
+                source = "DRM fdinfo"
+
+            # GPU Clock Frequency (MHz)
+            freq_cur = None
+            freq_max = None
+            for cur_p, max_p in (
+                (os.path.join(card_dir, "gt", "gt0", "rps_act_freq_mhz"), os.path.join(card_dir, "gt", "gt0", "rps_max_freq_mhz")),
+                (os.path.join(card_dir, "gt_act_freq_mhz"), os.path.join(card_dir, "gt_max_freq_mhz")),
+            ):
+                if os.path.isfile(cur_p):
+                    fc = _read_int(cur_p, -1)
+                    fm = _read_int(max_p, -1)
+                    if fc >= 0:
+                        freq_cur = fc
+                    if fm > 0:
+                        freq_max = fm
+                    break
+
             vram_used = _read_int(os.path.join(dev_dir, "mem_info_vram_used"), 0)
             vram_total = _read_int(os.path.join(dev_dir, "mem_info_vram_total"), 0)
+            shared_mem = False
+            if vram_total == 0:
+                shared_mem = True
+                vram_used = fd_mem
+                vram_total = max(0, self.mem_total // 2)
             vram_pct = (100.0 * vram_used / vram_total) if vram_total > 0 else 0.0
 
             temp_c = None
@@ -793,21 +1003,35 @@ class SystemTelemetry:
                     p_raw = _read_int(os.path.join(hwmon, "power1_input"), -1)
                 if p_raw > 0:
                     power_w = p_raw / 1_000_000.0
+            if temp_c is None and card["driver"] in ("i915", "xe"):
+                temp_c = self._read_igpu_soc_temp()
+
+            connectors, total_conns = self._read_card_connectors(card_id)
 
             result.append(
                 {
-                    "id": card["id"],
+                    "id": card_id,
                     "name": card["name"],
                     "vendor": card["vendor"],
                     "driver": card["driver"],
                     "util_pct": util_pct if util_pct is not None else 0.0,
                     "util_available": util_pct is not None,
+                    "render_pct": render_pct,
+                    "video_pct": video_pct,
+                    "copy_pct": copy_pct,
+                    "freq_cur": freq_cur,
+                    "freq_max": freq_max,
                     "vram_used": vram_used,
                     "vram_total": vram_total,
                     "vram_pct": vram_pct,
+                    "shared_mem": shared_mem,
+                    "drm_clients": drm_clients,
+                    "connectors": connectors,
+                    "total_connectors": total_conns,
+                    "render_node": card.get("render_node", ""),
                     "temp_c": temp_c,
                     "power_w": power_w,
-                    "source": "drm-sysfs",
+                    "source": source,
                 }
             )
 
@@ -2011,13 +2235,22 @@ class TaskManagerWindow(MuaWindow):
         vb.pack_start(self.gpu_graph, False, False, 0)
 
         row1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        c1, self.gpu_vram_lbl = _make_stat_tile("VRAM Used / Total", "—")
-        c2, self.gpu_temp_lbl = _make_stat_tile("Temperature", "—")
-        c3, self.gpu_power_lbl = _make_stat_tile("Power Draw", "—")
-        c4, self.gpu_driver_lbl = _make_stat_tile("Driver / Source", "—")
+        c1, self.gpu_vram_lbl = _make_stat_tile("GPU Memory", "—")
+        c2, self.gpu_clock_lbl = _make_stat_tile("GPU Clock", "—")
+        c3, self.gpu_render_lbl = _make_stat_tile("3D / Render", "0%")
+        c4, self.gpu_video_lbl = _make_stat_tile("Video Decode (VA-API)", "0%")
         for c in (c1, c2, c3, c4):
             row1.pack_start(c, True, True, 0)
         vb.pack_start(row1, False, False, 0)
+
+        row2 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        c5, self.gpu_temp_lbl = _make_stat_tile("Temperature", "—")
+        c6, self.gpu_power_lbl = _make_stat_tile("Power Draw", "—")
+        c7, self.gpu_driver_lbl = _make_stat_tile("Driver / Telemetry", "—")
+        c8, self.gpu_conn_lbl = _make_stat_tile("Connectors / Render Node", "—")
+        for c in (c5, c6, c7, c8):
+            row2.pack_start(c, True, True, 0)
+        vb.pack_start(row2, False, False, 0)
 
         self.gpu_note_lbl = Gtk.Label(label="", xalign=0)
         self.gpu_note_lbl.set_line_wrap(True)
@@ -2416,7 +2649,7 @@ class TaskManagerWindow(MuaWindow):
         g = gpus[min(self._selected_gpu, len(gpus) - 1)]
         self.gpu_name_lbl.set_text(g["name"])
         util = g["util_pct"]
-        v_pct = g["vram_pct"]
+        v_pct = g.get("video_pct", 0.0) if g.get("shared_mem") else g["vram_pct"]
         self.gpu_big_lbl.set_text(f"{util:.0f}%")
         self.gpu_graph.push(util, v_pct)
         self._sb_sparks["gpu"].push(util)
@@ -2424,19 +2657,36 @@ class TaskManagerWindow(MuaWindow):
         self._sb_vals["gpu"].set_text(f"{util:.0f}%  {temp_str}" if g["temp_c"] is not None else f"{util:.0f}%  {g['vendor']}")
 
         if g["vram_total"] > 0:
-            self.gpu_vram_lbl.set_text(f"{_fmt_bytes(g['vram_used'])} / {_fmt_bytes(g['vram_total'])}")
+            tag = " Shared" if g.get("shared_mem") else ""
+            self.gpu_vram_lbl.set_text(f"{_fmt_bytes(g['vram_used'])} / {_fmt_bytes(g['vram_total'])}{tag}")
         else:
             self.gpu_vram_lbl.set_text("Shared / N/A")
+        if g.get("freq_cur") is not None:
+            mx_s = f" / {g['freq_max']} MHz" if g.get("freq_max") else " MHz"
+            self.gpu_clock_lbl.set_text(f"{g['freq_cur']}{mx_s}")
+        else:
+            self.gpu_clock_lbl.set_text("—")
+        self.gpu_render_lbl.set_text(f"{g.get('render_pct', 0.0):.0f}%")
+        self.gpu_video_lbl.set_text(f"{g.get('video_pct', 0.0):.0f}%")
         self.gpu_temp_lbl.set_text(temp_str)
         self.gpu_power_lbl.set_text(f"{g['power_w']:.1f} W" if g["power_w"] is not None else "—")
         self.gpu_driver_lbl.set_text(f"{g['driver']} ({g['source']})")
+        conns = g.get("connectors") or []
+        rnode = g.get("render_node") or ""
+        conn_txt = ", ".join(conns) if conns else "Headless"
+        if rnode:
+            conn_txt += f" • {os.path.basename(rnode)}"
+        self.gpu_conn_lbl.set_text(conn_txt)
 
-        if not g.get("util_available", True) and g["source"] == "drm-sysfs":
+        if g.get("util_available", True):
+            va_drv = os.environ.get("LIBVA_DRIVER_NAME", "auto")
             self.gpu_note_lbl.set_text(
-                "Note: This GPU driver does not expose sysfs gpu_busy_percent; hardware identity and available sensors are displayed."
+                f"Direct Kernel DRM telemetry active ({g['source']} • {g.get('drm_clients', 0)} GPU clients • VA-API: {va_drv})"
             )
         else:
-            self.gpu_note_lbl.set_text("")
+            self.gpu_note_lbl.set_text(
+                "Note: This GPU driver does not expose live utilization counters; hardware identity and available sensors are displayed."
+            )
 
     def _update_disks_ui(self):
         drives = self.telemetry.drives

@@ -1,12 +1,12 @@
 [Desktop Entry]
-Name=Media Player
-GenericName=Media Player
-Comment=Play video, audio, playlists, subtitles, and network streams
+Name=Videos
+GenericName=Video Player
+Comment=Hardware-accelerated video player with playlists, subtitles, and network streams
 Exec=/opt/unity-7.8/bin/unity-media-player %U
 Icon=unity-media-player
 Terminal=false
 Type=Application
-Categories=AudioVideo;Player;Video;Audio;GTK;
-MimeType=video/mp4;video/x-matroska;video/webm;video/x-msvideo;video/quicktime;video/mpeg;audio/mpeg;audio/flac;audio/ogg;audio/x-wav;audio/mp4;audio/aac;audio/x-opus+ogg;
-Keywords=video;audio;movie;music;media;player;vlc;stream;
+Categories=AudioVideo;Player;Video;GTK;
+MimeType=video/mp4;video/x-matroska;video/webm;video/x-msvideo;video/quicktime;video/mpeg;video/ogg;video/mp2t;
+Keywords=video;movie;cinema;media;player;vlc;stream;4k;subtitles;
 StartupNotify=true

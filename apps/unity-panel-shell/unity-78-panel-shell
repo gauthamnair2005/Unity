@@ -1690,6 +1690,7 @@ class ControlCenterPopup(BaseGlassPopup):
             b.connect("clicked", lambda _w, m=method: self._on_mpris_btn(m))
             m_ctrl.pack_start(b, False, False, 0)
         m_top.pack_end(m_ctrl, False, False, 0)
+        m_top.show_all()
         self.media_card.pack_start(m_top, False, False, 0)
 
         self.media_prog = Gtk.ProgressBar()
@@ -1737,6 +1738,8 @@ class ControlCenterPopup(BaseGlassPopup):
         ok_b.get_style_context().add_class("mua-btn-accent")
         ok_b.connect("clicked", lambda *_: self._submit_wifi_pass())
         self.wifi_pass_box.pack_start(ok_b, False, False, 0)
+        self.wifi_pass_entry.show()
+        ok_b.show()
         vb.pack_start(self.wifi_pass_box, False, False, 0)
         self._pending_ssid = None
 
@@ -1884,7 +1887,10 @@ class ControlCenterPopup(BaseGlassPopup):
         else:
             self.bat_lbl.set_markup("<small>AC Power</small>")
 
-        mpris = snap["mpris"]
+        self.apply_media(snap["mpris"])
+
+    def apply_media(self, mpris):
+        """Show/hide + fill the live MPRIS media card (called on every refresh while the popup is open)."""
         if mpris:
             bus_n, status, title, artist, art_url, identity, pos_us, length_us = mpris
             self._mpris_bus = bus_n
@@ -1921,12 +1927,20 @@ class ControlCenterPopup(BaseGlassPopup):
                             return False
                         GLib.idle_add(_set_art)
                     EXECUTOR.submit(_load_art)
-            self.media_card.show_all()
+            was_vis = self.media_card.get_visible()
+            self.media_card.show()
+            if not was_vis:
+                self.resize(1, 1)
+            self.queue_resize()
         else:
+            was_vis = self.media_card.get_visible()
             self._mpris_bus = None
             self._last_art_url = None
             self.media_art.set_pixbuf(None)
             self.media_card.hide()
+            if was_vis:
+                self.resize(1, 1)
+            self.queue_resize()
 
     def refresh_ui(self):
         """Instant non-blocking open from cached snapshot + parallel background refresh."""
@@ -2142,7 +2156,7 @@ class ControlCenterPopup(BaseGlassPopup):
                     self._pinned = True
                     self.wifi_pass_entry.set_text("")
                     self.wifi_pass_entry.set_placeholder_text(f"Password for {ssid}…")
-                    self.wifi_pass_box.show_all()
+                    self.wifi_pass_box.show()
                     self.wifi_pass_entry.grab_focus()
                 else:
                     EXECUTOR.submit(_run, ["nmcli", "dev", "wifi", "connect", ssid], 6.0)
@@ -2948,7 +2962,9 @@ class UnityPanelShell:
         self.snap_drag_monitor = SnapDragMonitor(self.chameleon)
         def _on_chameleon_changed(*_):
             update_mua_accent_css(self.chameleon.accent_hex)
-            self.refresh_async()
+            self.cc_popup.queue_draw()
+            self.notif_popup.queue_draw()
+            self.refresh_async(force_emit=True)
 
         self.chameleon.connect("changed", _on_chameleon_changed)
 
@@ -3014,6 +3030,8 @@ class UnityPanelShell:
             # Panel click just triggered focus-out dismiss — keep closed cleanly!
             return False
         else:
+            update_mua_accent_css(self.chameleon.accent_hex)
+            self.chameleon.refresh(animate=False)
             self.cc_popup.refresh_ui()
             self.cc_popup.show_anchored()
         return False
@@ -3027,6 +3045,8 @@ class UnityPanelShell:
             return False
         else:
             self._unread = 0
+            update_mua_accent_css(self.chameleon.accent_hex)
+            self.chameleon.refresh(animate=False)
             self.notif_popup.refresh_ui()
             self.notif_popup.show_anchored()
             self.refresh_async(force_emit=True)
@@ -3396,6 +3416,14 @@ class UnityPanelShell:
                 self._refresh_inflight = False
                 if snap is not None:
                     self.cached_state = snap
+                    try:
+                        # Keep the open Control Center's media card live even when a refresh was
+                        # already in flight (its on_done callback would have been dropped).
+                        if self.cc_popup.get_visible():
+                            self.cc_popup.apply_media(snap.get("mpris"))
+                    except Exception:
+                        import traceback
+                        traceback.print_exc()
                     if changed and self._bus is not None:
                         self._last_pill_key = pill_key
                         try:

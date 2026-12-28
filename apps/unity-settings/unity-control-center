@@ -76,6 +76,7 @@ GESTURES_PATH = os.path.join(CFG_DIR, "gestures.json")
 WB_CFG_PATH = os.path.join(CFG_DIR, "wellbeing.json")
 PC_CFG_PATH = os.path.join(CFG_DIR, "parental.json")
 WB_STATS_PATH = os.path.join(DATA_DIR, "wellbeing-stats.json")
+USAGE_PATH = os.path.join(DATA_DIR, "settings-usage.json")
 FNLOCK_FILE = os.path.expanduser("~/.config/unity-78/fn-lock")
 CLASSIC_CC = "/opt/unity-7.8/libexec/unity-control-center-classic"
 
@@ -497,6 +498,15 @@ class SettingsWindow(MuaWindow):
         "parental": "parental",
         "parental-controls": "parental",
         "family": "parental",
+        "default-apps": "default-apps",
+        "defaults": "default-apps",
+        "applications": "default-apps",
+        "home": "overview",
+        "cat-personal": "cat-personal",
+        "cat-tweaks": "cat-tweaks",
+        "cat-hardware": "cat-hardware",
+        "cat-apps": "cat-apps",
+        "cat-system": "cat-system",
     }
 
     def __init__(self, app, start_panel=None):
@@ -573,14 +583,25 @@ class SettingsWindow(MuaWindow):
         })
         self._pc_unlocked = not bool(self.pc_cfg.get("pin_hash"))
 
-        self._page_titles = {"overview": "All Settings"}
+        self._page_titles = {"overview": "Home"}
         self._grids = []
+        self._scope_ids = {"overview", "cat-personal", "cat-tweaks", "cat-hardware", "cat-apps", "cat-system"}
+        self._last_scope = "overview"
+        self._usage = _load_json(USAGE_PATH, {
+            "appearance": 5,
+            "tweaks-theme": 4,
+            "network": 3,
+            "default-apps": 3,
+            "sound": 2,
+            "power": 2,
+        })
         self._bl_dev, self._bl_pct, self._bl_max = _read_backlight()
 
         self.add_menu("_Settings", [
-            ("_All Settings", lambda: self.open_panel("overview"), "<Alt>Home"),
+            ("_Home", lambda: self.open_panel("overview"), "<Alt>Home"),
             None,
             ("A_ppearance", lambda: self.open_panel("appearance")),
+            ("_Default Apps", lambda: self.open_panel("default-apps")),
             ("_Online Accounts (OAuth / 2FA)", lambda: self.open_panel("online-accounts")),
             ("_Power & Battery", lambda: self.open_panel("power")),
             ("Digital _Wellbeing & Screen Time", lambda: self.open_panel("wellbeing")),
@@ -606,9 +627,9 @@ class SettingsWindow(MuaWindow):
             ("_About System Settings", lambda: self.open_panel("info")),
         ])
 
-        self.btn_all = Gtk.Button(label="← All Settings")
+        self.btn_all = Gtk.Button(label="← Back")
         self.btn_all.get_style_context().add_class("mua-btn")
-        self.btn_all.connect("clicked", lambda *_: self.open_panel("overview"))
+        self.btn_all.connect("clicked", lambda *_: self.open_panel(self._last_scope or "overview"))
         self.btn_all.set_no_show_all(True)
         self.header_right.pack_start(self.btn_all, False, False, 0)
 
@@ -617,7 +638,18 @@ class SettingsWindow(MuaWindow):
         self.stack.set_transition_duration(150)
         self.content_area.pack_start(self.stack, True, True, 0)
 
+        self._catalog = self._define_catalog()
+        self._catalog_by_id = {
+            item[3]: item
+            for _cid, _cname, _cic, _cdesc, items in self._catalog
+            for item in items
+        }
+
         self.stack.add_named(self._build_overview(), "overview")
+        for cid, cname, cic, cdesc, items in self._catalog:
+            self._page_titles[cid] = cname
+            self.stack.add_named(self._build_category_scope(cid, cname, cic, cdesc, items), cid)
+
         # Personal
         self._add_panel("appearance", "Appearance", self._build_appearance())
         self._add_panel("brightness", "Brightness & Lock", self._build_brightness())
@@ -638,7 +670,8 @@ class SettingsWindow(MuaWindow):
         self._add_panel("mouse", "Mouse & Touchpad", self._build_mouse())
         self._add_panel("network", "Network", self._build_network())
         self._add_panel("sound", "Sound", self._build_sound())
-        # Wellbeing & Parental
+        # Apps, Wellbeing & Parental
+        self._add_panel("default-apps", "Default Apps", self._build_default_apps())
         self._add_panel("wellbeing", "Digital Wellbeing & Screen Time", self._build_wellbeing())
         self._add_panel("parental", "Parental Controls", self._build_parental())
         # System
@@ -648,18 +681,78 @@ class SettingsWindow(MuaWindow):
         self._add_panel("info", "Details", self._build_details())
 
         self.lens_bar = MuaLensBar([
-            ("overview", "All", "view-grid-symbolic"),
-            ("tweaks-launcher", "Tweaks", "preferences-desktop-symbolic"),
-            ("online-accounts", "Accounts", "unity-online-accounts-symbolic"),
-            ("power", "Power", "preferences-system-power-management-symbolic"),
-            ("wellbeing", "Wellbeing", "unity-wellbeing-symbolic"),
-            ("parental", "Parental", "unity-parental-controls-symbolic"),
-            ("info", "Details", "help-about-symbolic"),
+            ("overview", "Home", "user-home-symbolic"),
+            ("cat-personal", "Personal", "avatar-default-symbolic"),
+            ("cat-tweaks", "Tweaks", "preferences-desktop-symbolic"),
+            ("cat-hardware", "Hardware", "computer-symbolic"),
+            ("cat-apps", "Apps & Safety", "org.gnome.Software-symbolic"),
+            ("cat-system", "System", "emblem-system-symbolic"),
         ], on_select=self.open_panel, show_labels=True)
         self.set_lens_bar(self.lens_bar)
 
         target = self.PANEL_ALIASES.get((start_panel or "").lower(), "overview")
         self.open_panel(target)
+
+    def _define_catalog(self):
+        return [
+            ("cat-personal", "Personal", "avatar-default-symbolic", "Wallpaper, screen lock, online accounts, and language", [
+                ("Appearance", "Wallpaper & palette", "preferences-desktop-wallpaper", "appearance", "background wallpaper theme"),
+                ("Brightness & Lock", "Screen & Night Light", "display-brightness-symbolic", "brightness", "dim lock timeout"),
+                ("Online Accounts", "Google OAuth & MS 2FA", "unity-online-accounts", "online-accounts", "google microsoft oauth 2fa nextcloud webdav sftp github"),
+                ("Text Entry", "Language & layout", "preferences-desktop-locale", "region", "locale input keyboard"),
+            ]),
+            ("cat-tweaks", "Tweaks & Desktop", "preferences-desktop-symbolic", "Chameleon accents, Launcher, Panel, icons, fonts, and touchpad gestures", [
+                ("Launcher & Panel", "Size, hide, opacity", "unity-tweak-launcher", "tweaks-launcher", "dock sidebar autohide topbar clock"),
+                ("Themes & Cursors", "Chameleon, icons, tone", "unity-tweak-theme", "tweaks-theme", "chameleon mono accent logo cursor dmz"),
+                ("Fonts", "System & monospace", "unity-tweak-fonts", "tweaks-fonts", "typeface scaling dpi"),
+                ("Workspaces & FX", "Grid & animations", "unity-tweak-workspaces", "tweaks-workspaces", "expo glide fade shadows snapping"),
+                ("Gestures", "3 & 4 finger swipes", "unity-tweak-gestures", "tweaks-gestures", "touchpad pinch swipe"),
+                ("Desktop & Scroll", "Icons & scroll dir", "unity-tweak-desktop", "tweaks-desktop", "natural reverse scrolling"),
+            ]),
+            ("cat-hardware", "Hardware & Devices", "computer-symbolic", "Displays, sound, battery power, Wi-Fi, Bluetooth, and input devices", [
+                ("Power", "Battery, AC & profiles", "preferences-system-power-management", "power", "battery health wattage suspend lid performance"),
+                ("Network", "Wi-Fi & Wired", "preferences-system-network", "network", "internet ip wifi ethernet vpn"),
+                ("Bluetooth", "Paired devices", "bluetooth", "bluetooth", "audio headphones pair"),
+                ("Displays", "Resolution & scale", "preferences-desktop-display-randr", "display", "monitor screen hidpi"),
+                ("Sound", "Volume & outputs", "unity-sound-panel", "sound", "audio speaker mic"),
+                ("Keyboard", "Repeat & Fn-Lock", "preferences-desktop-keyboard", "keyboard", "shortcuts keys"),
+                ("Mouse & Touchpad", "Scroll & tap", "unity-tweak-scrolling", "mouse", "natural reverse scrolling tap"),
+            ]),
+            ("cat-apps", "Apps & Safety", "org.gnome.Software-symbolic", "Default apps, Digital Wellbeing screen time, and Parental Controls", [
+                ("Default Apps", "Browser, Music, Video…", "org.gnome.Software", "default-apps", "default apps browser mail music video photos pdf editor files terminal mime"),
+                ("Digital Wellbeing", "Screen time & focus", "unity-wellbeing", "wellbeing", "screen time apps break eye care winddown night light"),
+                ("Parental Controls", "PIN, limits & DNS", "unity-parental-controls", "parental", "family kids block apps curfew safe dns"),
+            ]),
+            ("cat-system", "System & Accounts", "emblem-system-symbolic", "User profile, accessibility & on-screen keyboard, clock, and hardware details", [
+                ("Users & Profile", "Avatar, password, host", "preferences-system-users", "users", "account password email avatar profile hostname ssh"),
+                ("Universal Access", "OSK & accessibility", "preferences-desktop-accessibility", "universal-access", "contrast text osk on-screen keyboard accessibility"),
+                ("Date & Time", "Clock & timezone", "unity-clock", "datetime", "ntp 24h clock"),
+                ("Details", "OS Logo & Hardware", "help-about-symbolic", "info", "about ubuntu flavor cpu ram gpu"),
+            ]),
+        ]
+
+    def _build_category_scope(self, cid, cname, cic, cdesc, items):
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        vb.set_border_width(16)
+
+        hdr_card = MuaGlassCard(spacing=4)
+        hdr_card.pack_start(MuaSectionHeader(cname, icon=cic), False, False, 0)
+        sub = Gtk.Label(label=cdesc, xalign=0)
+        sub.get_style_context().add_class("mua-dim")
+        hdr_card.pack_start(sub, False, False, 0)
+        vb.pack_start(hdr_card, False, False, 0)
+
+        grid = MuaTileGrid(max_cols=4)
+        for t, sub_t, ic, pid, kw in items:
+            tile = MuaTile(t, sub_t, icon=ic, on_click=lambda p=pid: self.open_panel(p), keywords=kw)
+            tile.set_size_request(156, 98)
+            grid.add_tile(tile)
+        vb.pack_start(grid, False, False, 0)
+
+        sw.add(vb)
+        return sw
 
     def _open_classic(self):
         if os.path.isfile(CLASSIC_CC) and os.access(CLASSIC_CC, os.X_OK):
@@ -680,66 +773,137 @@ class SettingsWindow(MuaWindow):
     def _build_overview(self):
         sw = Gtk.ScrolledWindow()
         sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        vb.set_border_width(14)
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        vb.set_border_width(16)
+
+        # Top welcome & quick status hero card
+        hero = MuaGlassCard(spacing=6)
+        h_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        user_disp = os.environ.get("USER", "User")
+        try:
+            import pwd
+            gecos = pwd.getpwuid(os.getuid()).pw_gecos.split(",")[0].strip()
+            if gecos:
+                user_disp = gecos
+        except Exception:
+            pass
+        h_txt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        hl = Gtk.Label(xalign=0)
+        hl.set_markup(f"<span size='large'><b>{GLib.markup_escape_text(user_disp)}</b></span>  <span alpha='65%'>•  {GLib.markup_escape_text(socket.gethostname())}</span>")
+        hs = Gtk.Label(label="Unity 7.8 Modern Settings — jump to recommended, frequently used, or browse category scopes below", xalign=0)
+        hs.get_style_context().add_class("mua-dim")
+        hs.set_ellipsize(Pango.EllipsizeMode.END)
+        h_txt.pack_start(hl, False, False, 0)
+        h_txt.pack_start(hs, False, False, 0)
+        h_row.pack_start(h_txt, True, True, 0)
+
+        b_prof = Gtk.Button(label="My Profile")
+        b_prof.get_style_context().add_class("mua-btn")
+        b_prof.connect("clicked", lambda *_: self.open_panel("users"))
+        h_row.pack_end(b_prof, False, False, 0)
+        hero.pack_start(h_row, False, False, 0)
+        vb.pack_start(hero, False, False, 0)
 
         self.search = MuaSearchBar(
-            placeholder="Search settings & tweaks (oauth, microsoft, power, screen time, parental, gestures, themes…)",
+            placeholder="Search all settings (default apps, chameleon, wifi, displays, osk, password, gestures…)",
             on_changed=self._filter_overview,
         )
         vb.pack_start(self.search, False, False, 0)
 
-        groups = [
-            ("Personal", "avatar-default-symbolic", [
-                ("Appearance", "Wallpaper & palette", "preferences-desktop-wallpaper", "appearance", "background"),
-                ("Brightness & Lock", "Screen & Night Light", "display-brightness-symbolic", "brightness", "dim lock timeout"),
-                ("Online Accounts", "Google OAuth & MS 2FA", "unity-online-accounts", "online-accounts", "google microsoft oauth 2fa nextcloud webdav sftp github"),
-                ("Text Entry", "Language & layout", "preferences-desktop-locale", "region", "locale input"),
-            ]),
-            ("Tweaks & Desktop", "preferences-desktop", [
-                ("Launcher & Panel", "Size, hide, opacity", "unity-tweak-launcher", "tweaks-launcher", "dock sidebar autohide topbar clock"),
-                ("Themes & Cursors", "GTK, icons, cursors", "unity-tweak-theme", "tweaks-theme", "chameleon mono cursor dmz"),
-                ("Fonts", "System & monospace", "unity-tweak-fonts", "tweaks-fonts", "typeface scaling dpi"),
-                ("Workspaces & FX", "Grid & animations", "unity-tweak-workspaces", "tweaks-workspaces", "expo glide fade shadows snapping"),
-                ("Gestures", "3 & 4 finger swipes", "unity-tweak-gestures", "tweaks-gestures", "touchpad pinch swipe"),
-                ("Desktop & Scroll", "Icons & scroll dir", "unity-tweak-desktop", "tweaks-desktop", "natural reverse scrolling"),
-            ]),
-            ("Wellbeing & Safety", "unity-wellbeing", [
-                ("Digital Wellbeing", "Screen time & focus", "unity-wellbeing", "wellbeing", "screen time apps break eye care winddown night light"),
-                ("Parental Controls", "PIN, limits & DNS", "unity-parental-controls", "parental", "family kids block apps curfew safe dns"),
-            ]),
-            ("Hardware", "computer-symbolic", [
-                ("Power", "Battery, AC & profiles", "preferences-system-power-management", "power", "battery health wattage suspend lid performance"),
-                ("Bluetooth", "Paired devices", "bluetooth", "bluetooth", "audio headphones"),
-                ("Displays", "Resolution & scale", "preferences-desktop-display-randr", "display", "monitor screen hidpi"),
-                ("Keyboard", "Repeat & Fn-Lock", "preferences-desktop-keyboard", "keyboard", "shortcuts keys"),
-                ("Mouse & Touchpad", "Scroll & tap", "unity-tweak-scrolling", "mouse", "natural reverse scrolling tap"),
-                ("Network", "Wi-Fi & Wired", "preferences-system-network", "network", "internet ip wifi"),
-                ("Sound", "Volume & outputs", "unity-sound-panel", "sound", "audio speaker mic"),
-            ]),
-            ("System", "emblem-system-symbolic", [
-                ("Details", "OS Logo & Hardware", "help-about-symbolic", "info", "about ubuntu flavor cpu ram gpu"),
-                ("Date & Time", "Clock & timezone", "unity-clock", "datetime", "ntp 24h"),
-                ("Universal Access", "Accessibility", "preferences-desktop-accessibility", "universal-access", "contrast text"),
-                ("Users & Sharing", "Account & host", "preferences-system-users", "users", "hostname ssh"),
-            ]),
-        ]
-        for gname, gic, items in groups:
-            vb.pack_start(MuaSectionHeader(gname, icon=gic), False, False, 0)
-            grid = MuaTileGrid(max_cols=6)
+        # Search results container (shown only while searching)
+        self._search_results_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self._search_results_box.set_no_show_all(True)
+        sr_hdr = MuaSectionHeader("Search Results", icon="system-search-symbolic")
+        sr_hdr.show_all()
+        self._search_results_box.pack_start(sr_hdr, False, False, 0)
+        self._search_grid = MuaTileGrid(max_cols=5)
+        for _cid, _cname, _cic, _cdesc, items in self._catalog:
             for t, sub, ic, pid, kw in items:
                 tile = MuaTile(t, sub, icon=ic, on_click=lambda p=pid: self.open_panel(p), keywords=kw)
-                tile.set_size_request(118, 90)
-                grid.add_tile(tile)
-            self._grids.append(grid)
-            vb.pack_start(grid, False, False, 0)
+                tile.set_size_request(134, 92)
+                self._search_grid.add_tile(tile)
+        self._search_grid.show_all()
+        self._search_results_box.pack_start(self._search_grid, False, False, 0)
+        self._grids.append(self._search_grid)
+        vb.pack_start(self._search_results_box, False, False, 0)
 
+        # Home curated content (hidden while search query is active)
+        self._home_sections_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+
+        # 1. Recommended Settings
+        self._home_sections_box.pack_start(MuaSectionHeader("Recommended Settings", icon="emblem-default-symbolic"), False, False, 0)
+        rec_grid = MuaTileGrid(max_cols=4)
+        recommended_ids = [
+            "tweaks-theme", "appearance", "default-apps", "network",
+            "display", "power", "users", "universal-access",
+        ]
+        for pid in recommended_ids:
+            item = self._catalog_by_id.get(pid)
+            if item:
+                t, sub, ic, _pid, kw = item
+                tile = MuaTile(t, sub, icon=ic, on_click=lambda p=pid: self.open_panel(p), keywords=kw)
+                tile.set_size_request(156, 94)
+                rec_grid.add_tile(tile)
+        self._home_sections_box.pack_start(rec_grid, False, False, 0)
+
+        # 2. Most Used Settings (dynamically populated from ~/.local/share/unity-7.8/settings-usage.json)
+        self._home_sections_box.pack_start(MuaSectionHeader("Most Used Settings", icon="unity-clock-symbolic"), False, False, 0)
+        self._most_used_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self._home_sections_box.pack_start(self._most_used_box, False, False, 0)
+        self._rebuild_most_used_grid()
+
+        # 3. Quick Category Scopes Jump Row
+        self._home_sections_box.pack_start(MuaSectionHeader("Browse Categories", icon="view-grid-symbolic"), False, False, 0)
+        cat_row = Gtk.FlowBox()
+        cat_row.set_selection_mode(Gtk.SelectionMode.NONE)
+        cat_row.set_homogeneous(True)
+        cat_row.set_max_children_per_line(5)
+        cat_row.set_row_spacing(8)
+        cat_row.set_column_spacing(8)
+        for cid, cname, cic, _cdesc, items in self._catalog:
+            b = Gtk.Button()
+            b.get_style_context().add_class("mua-btn")
+            hb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            hb.set_halign(Gtk.Align.CENTER)
+            im = Gtk.Image.new_from_icon_name(cic, Gtk.IconSize.MENU)
+            im.set_pixel_size(16)
+            hb.pack_start(im, False, False, 0)
+            hb.pack_start(Gtk.Label(label=f"{cname} ({len(items)})"), False, False, 0)
+            b.add(hb)
+            b.connect("clicked", lambda _w, c=cid: self.open_panel(c))
+            cat_row.add(b)
+        self._home_sections_box.pack_start(cat_row, False, False, 0)
+
+        vb.pack_start(self._home_sections_box, False, False, 0)
         sw.add(vb)
         return sw
 
+    def _rebuild_most_used_grid(self):
+        for ch in self._most_used_box.get_children():
+            self._most_used_box.remove(ch)
+        ranked = sorted(
+            [(pid, int(cnt)) for pid, cnt in self._usage.items() if pid in self._catalog_by_id and int(cnt) > 0],
+            key=lambda kv: (-kv[1], kv[0]),
+        )[:6]
+        grid = MuaTileGrid(max_cols=6)
+        for pid, cnt in ranked:
+            t, sub, ic, _pid, kw = self._catalog_by_id[pid]
+            badge = f"{cnt} visit{'s' if cnt != 1 else ''}" if cnt >= 1 else sub
+            tile = MuaTile(t, badge, icon=ic, on_click=lambda p=pid: self.open_panel(p), keywords=kw)
+            tile.set_size_request(122, 90)
+            grid.add_tile(tile)
+        self._most_used_box.pack_start(grid, False, False, 0)
+        self._most_used_box.show_all()
+
     def _filter_overview(self, q):
-        for g in self._grids:
-            g.filter_text(q)
+        q = (q or "").strip()
+        if q:
+            self._home_sections_box.hide()
+            self._search_grid.filter_text(q)
+            self._search_results_box.show()
+        else:
+            self._search_results_box.hide()
+            self._home_sections_box.show()
 
     # ---------- PERSONAL PANELS ----------
     def _build_appearance(self):
@@ -3220,6 +3384,200 @@ class SettingsWindow(MuaWindow):
         vb.pack_start(users_card, False, False, 0)
         return vb
 
+    def _build_default_apps(self):
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+
+        card = MuaGlassCard(spacing=10)
+        card.pack_start(MuaSectionHeader("Default Applications", "org.gnome.Software-symbolic"), False, False, 0)
+        sub = Gtk.Label(
+            label="Choose which application Unity 7.8 opens automatically for web links, media, photos, documents, files, and terminal.",
+            xalign=0,
+        )
+        sub.set_line_wrap(True)
+        sub.get_style_context().add_class("mua-dim")
+        card.pack_start(sub, False, False, 0)
+
+        self._default_app_defs = [
+            ("Web Browser", "web-browser-symbolic", ["x-scheme-handler/http", "x-scheme-handler/https", "text/html"], None),
+            ("Mail Client", "thunderbird-symbolic", ["x-scheme-handler/mailto", "message/rfc822"], None),
+            ("Calendar", "unity-clock-symbolic", ["text/calendar"], None),
+            ("Music Player", "unity-music-symbolic", ["audio/mpeg", "audio/flac", "audio/ogg", "audio/x-wav", "audio/mp4", "audio/aac", "audio/x-opus+ogg", "audio/x-m4a"], "unity-music.desktop"),
+            ("Video Player", "unity-media-player-symbolic", ["video/mp4", "video/x-matroska", "video/webm", "video/x-msvideo", "video/quicktime", "video/mpeg", "video/ogg"], "unity-media-player.desktop"),
+            ("Photos & Images", "unity-photos-symbolic", ["image/jpeg", "image/png", "image/webp", "image/gif", "image/bmp", "image/svg+xml"], "unity-photos.desktop"),
+            ("Document / PDF Viewer", "atril-symbolic", ["application/pdf"], "unity-document-viewer.desktop"),
+            ("Text Editor", "accessories-text-editor-symbolic", ["text/plain", "text/markdown", "application/json", "text/x-python"], "unity-notes.desktop"),
+            ("File Manager", "system-file-manager-symbolic", ["inode/directory"], "unity-files.desktop"),
+            ("Archive Manager", "unity-archiver-symbolic", ["application/zip", "application/x-tar", "application/gzip", "application/x-7z-compressed", "application/vnd.rar"], "unity-archiver.desktop"),
+            ("Terminal Emulator", "utilities-terminal-symbolic", ["__terminal__"], "unity-terminal.desktop"),
+        ]
+        self._default_app_rows_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        card.pack_start(self._default_app_rows_box, False, False, 0)
+
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        b_reset = Gtk.Button(label="Reset to Unity 7.8 MUA Defaults")
+        b_reset.get_style_context().add_class("mua-btn")
+        b_reset.get_style_context().add_class("mua-btn-accent")
+        b_reset.connect("clicked", lambda *_: self._reset_default_apps())
+        btn_row.pack_start(b_reset, False, False, 0)
+        b_ref = Gtk.Button(label="Refresh List")
+        b_ref.get_style_context().add_class("mua-btn")
+        b_ref.connect("clicked", lambda *_: self._refresh_default_apps())
+        btn_row.pack_end(b_ref, False, False, 0)
+        card.pack_start(btn_row, False, False, 4)
+
+        vb.pack_start(card, False, False, 0)
+        self._refresh_default_apps()
+        return vb
+
+    def _list_terminal_apps(self):
+        apps = []
+        seen = set()
+        for app in Gio.AppInfo.get_all():
+            aid = app.get_id() or ""
+            if not aid or aid in seen or not app.should_show():
+                continue
+            cats = ""
+            if isinstance(app, Gio.DesktopAppInfo):
+                cats = app.get_categories() or ""
+            if "TerminalEmulator" in cats or aid in ("unity-terminal.desktop", "org.gnome.Terminal.desktop", "mate-terminal.desktop", "xterm.desktop", "kitty.desktop", "alacritty.desktop"):
+                seen.add(aid)
+                apps.append(app)
+        return sorted(apps, key=lambda a: (a.get_name() or "").lower())
+
+    def _refresh_default_apps(self):
+        for ch in self._default_app_rows_box.get_children():
+            self._default_app_rows_box.remove(ch)
+
+        term_s = _safe_settings("org.gnome.desktop.default-applications.terminal")
+        cur_term_list = os.path.expanduser("~/.config/xdg-terminals.list")
+        cur_term_id = ""
+        if os.path.isfile(cur_term_list):
+            try:
+                for ln in open(cur_term_list, encoding="utf-8"):
+                    ln = ln.strip()
+                    if ln and not ln.startswith("#"):
+                        cur_term_id = ln
+                        break
+            except Exception:
+                pass
+
+        for label, icon_name, mimes, _mua_def in self._default_app_defs:
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            im = Gtk.Image.new_from_icon_name(icon_name, Gtk.IconSize.MENU)
+            im.set_pixel_size(18)
+            row.pack_start(im, False, False, 0)
+            lbl = Gtk.Label(label=label, xalign=0)
+            lbl.set_width_chars(22)
+            row.pack_start(lbl, False, False, 0)
+
+            cb = Gtk.ComboBoxText()
+            cb.set_hexpand(True)
+
+            if mimes == ["__terminal__"]:
+                candidates = self._list_terminal_apps()
+                cur_id = cur_term_id or "unity-terminal.desktop"
+                for a in candidates:
+                    cb.append(a.get_id(), a.get_name() or a.get_id())
+                if not cb.set_active_id(cur_id) and candidates:
+                    cb.set_active(0)
+
+                def _on_term_change(w, cands=candidates):
+                    aid = w.get_active_id()
+                    if not aid:
+                        return
+                    try:
+                        os.makedirs(os.path.expanduser("~/.config"), exist_ok=True)
+                        with open(cur_term_list, "w", encoding="utf-8") as f:
+                            f.write(aid + "\n")
+                        chosen = next((a for a in cands if a.get_id() == aid), None)
+                        if chosen and term_s:
+                            exe = chosen.get_executable() or "/opt/unity-7.8/bin/unity-terminal"
+                            term_s.set_string("exec", exe)
+                        self.show_toast(f"Default Terminal → {chosen.get_name() if chosen else aid}", 1800)
+                    except Exception as e:
+                        self.show_toast(f"Could not set terminal: {e}", 2400)
+
+                cb.connect("changed", _on_term_change)
+            else:
+                primary = mimes[0]
+                cur_app = Gio.AppInfo.get_default_for_type(primary, False)
+                cur_id = cur_app.get_id() if cur_app else ""
+                seen = {}
+                for mt in mimes:
+                    for a in Gio.AppInfo.get_all_for_type(mt):
+                        aid = a.get_id()
+                        if aid and aid not in seen:
+                            seen[aid] = a
+                if cur_app and cur_id and cur_id not in seen:
+                    seen[cur_id] = cur_app
+                candidates = sorted(seen.values(), key=lambda a: (a.get_name() or "").lower())
+                for a in candidates:
+                    cb.append(a.get_id(), a.get_name() or a.get_id())
+                if cur_id:
+                    cb.set_active_id(cur_id)
+                elif candidates:
+                    cb.set_active(0)
+                else:
+                    cb.append("", "No compatible app installed")
+                    cb.set_active(0)
+                    cb.set_sensitive(False)
+
+                def _on_mime_change(w, cat_lbl=label, mime_list=mimes, app_map=seen):
+                    aid = w.get_active_id()
+                    app_obj = app_map.get(aid)
+                    if not aid or not app_obj:
+                        return
+                    try:
+                        for mt in mime_list:
+                            app_obj.set_as_default_for_type(mt)
+                        subprocess.Popen(
+                            ["xdg-mime", "default", aid] + list(mime_list),
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        self.show_toast(f"Default {cat_lbl} → {app_obj.get_name()}", 1800)
+                    except Exception as e:
+                        self.show_toast(f"Failed to update {cat_lbl}: {e}", 2500)
+
+                cb.connect("changed", _on_mime_change)
+
+            row.pack_end(cb, True, True, 0)
+            self._default_app_rows_box.pack_start(row, False, False, 0)
+
+        self._default_app_rows_box.show_all()
+
+    def _reset_default_apps(self):
+        for _label, _ic, mimes, mua_def in self._default_app_defs:
+            if not mua_def:
+                continue
+            if mimes == ["__terminal__"]:
+                try:
+                    os.makedirs(os.path.expanduser("~/.config"), exist_ok=True)
+                    with open(os.path.expanduser("~/.config/xdg-terminals.list"), "w", encoding="utf-8") as f:
+                        f.write(mua_def + "\n")
+                    term_s = _safe_settings("org.gnome.desktop.default-applications.terminal")
+                    if term_s:
+                        term_s.set_string("exec", "/opt/unity-7.8/bin/unity-terminal")
+                except Exception:
+                    pass
+            else:
+                try:
+                    app = Gio.DesktopAppInfo.new(mua_def)
+                    if app:
+                        for mt in mimes:
+                            app.set_as_default_for_type(mt)
+                    subprocess.run(
+                        ["xdg-mime", "default", mua_def] + list(mimes),
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=3,
+                        check=False,
+                    )
+                except Exception:
+                    pass
+        self._refresh_default_apps()
+        self.show_toast("Restored Unity 7.8 MUA default applications", 2200)
+
     def _build_details(self):
         info = _read_hw_info()
         c = MuaGlassCard(spacing=10)
@@ -3272,10 +3630,27 @@ class SettingsWindow(MuaWindow):
         pid = self.PANEL_ALIASES.get(pid, pid)
         if pid not in self._page_titles:
             pid = "overview"
+        is_scope = pid in self._scope_ids
+        if is_scope:
+            self._last_scope = pid
+            if hasattr(self, "lens_bar"):
+                self.lens_bar.set_active(pid)
+            if pid == "overview" and hasattr(self, "_most_used_box"):
+                self._rebuild_most_used_grid()
+        else:
+            # Record panel visit for Home screen's "Most Used Settings"
+            if pid in self._catalog_by_id:
+                self._usage[pid] = int(self._usage.get(pid, 0)) + 1
+                try:
+                    _save_json(USAGE_PATH, self._usage)
+                except Exception:
+                    pass
         self.stack.set_visible_child_name(pid)
-        is_ov = pid == "overview"
-        self.btn_all.set_visible(not is_ov)
-        ttl = "System Settings" if is_ov else f"{self._page_titles[pid]} — System Settings"
+        self.btn_all.set_visible(not is_scope)
+        if not is_scope:
+            scope_title = self._page_titles.get(self._last_scope, "Home")
+            self.btn_all.set_label(f"← {scope_title}")
+        ttl = "System Settings" if pid == "overview" else f"{self._page_titles[pid]} — System Settings"
         self.set_title(ttl)
         if getattr(self, "title_label", None):
             self.title_label.set_text(ttl)
@@ -3295,6 +3670,8 @@ class SettingsWindow(MuaWindow):
             self._refresh_parental_ui()
         elif pid == "online-accounts":
             self._refresh_online_accounts()
+        elif pid == "default-apps":
+            self._refresh_default_apps()
 
 
 class SettingsApp(MuaApplication):

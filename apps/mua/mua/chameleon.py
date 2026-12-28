@@ -240,6 +240,11 @@ class ChameleonEngine(GObject.Object):
             self._bg = Gio.Settings.new("org.gnome.desktop.background")
             self._bg.connect("changed::picture-uri", lambda *_: GLib.timeout_add(250, self._delayed_refresh))
             self._bg.connect("changed::primary-color", lambda *_: GLib.timeout_add(250, self._delayed_refresh))
+            for _key in ("picture-uri-dark", "picture-options", "secondary-color"):
+                try:
+                    self._bg.connect(f"changed::{_key}", lambda *_: GLib.timeout_add(250, self._delayed_refresh))
+                except Exception:
+                    pass
         except Exception:
             self._bg = None
 
@@ -252,19 +257,31 @@ class ChameleonEngine(GObject.Object):
             self._tweak_monitor = None
 
         self.refresh(animate=False)
+        # Wallpapers set through Compiz/root-pixmap paths don't always touch GSettings:
+        # lightly re-sample while the accent follows the wallpaper so it applies live.
+        GLib.timeout_add_seconds(4, self._poll_wallpaper_accent)
 
-    def _on_tweak_file_changed(self, _mon, gfile, _other, _ev):
-        if gfile and gfile.get_path() == TWEAK_JSON_PATH:
+    def _poll_wallpaper_accent(self):
+        if self._accent_mode == "chameleon" and self._preset == "Live Wallpaper (Auto)":
+            self.refresh(animate=True)
+        return True
+
+    def _on_tweak_file_changed(self, _mon, gfile, other_file, _ev):
+        paths = [f.get_path() for f in (gfile, other_file) if f is not None]
+        if TWEAK_JSON_PATH in paths:
             GLib.idle_add(self.reload_accent)
 
     def reload_accent(self):
         mode, color = load_accent_settings()
         glass_en = load_mua_glass_enabled()
-        if mode != self._accent_mode or color != self._custom_accent_hex or glass_en != self._glass_enabled:
+        mode_changed = mode != self._accent_mode
+        if mode_changed or color != self._custom_accent_hex or glass_en != self._glass_enabled:
             self._accent_mode = mode
             self._custom_accent_hex = color
             self._glass_enabled = glass_en
             self.emit("changed")
+            if mode == "chameleon" and self._preset == "Live Wallpaper (Auto)":
+                self.refresh(animate=True)
         return False
 
     @property
@@ -407,9 +424,16 @@ class ChameleonEngine(GObject.Object):
                 tuned = DEFAULT_CHAMELEON_RGB
 
             def _apply():
+                raw_changed = False
                 if raw is not None:
+                    old = self._raw_rgb
+                    raw_changed = max(abs(old[i] - raw[i]) for i in range(3)) > 0.004
                     self._raw_rgb = raw
                 self._set_target(tuned, animate=animate)
+                # The Chameleon *accent* derives from the raw wallpaper colour; make sure listeners
+                # (Control/Notification Center, apps) re-apply it even when the tuned tint is unchanged.
+                if raw_changed and self._anim_id == 0 and self._accent_mode == "chameleon":
+                    self.emit("changed")
                 return False
 
             GLib.idle_add(_apply)
