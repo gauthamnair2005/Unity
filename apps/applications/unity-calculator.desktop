@@ -2,14 +2,14 @@
 Type=Application
 Name=Calculator
 GenericName=Calculator
-Comment=Basic, scientific, and programmer calculator
+Comment=Basic, scientific, programmer, and unit converter calculator (MUA)
 Exec=/opt/unity-7.8/bin/unity-calculator
 Icon=accessories-calculator
 Terminal=false
 Categories=Utility;Calculator;GTK;
 StartupNotify=true
 StartupWMClass=unity-calculator
-Actions=Basic;Scientific;Programmer;
+Actions=Basic;Scientific;Programmer;Converter;
 
 [Desktop Action Basic]
 Name=Basic Mode
@@ -22,3 +22,7 @@ Exec=/opt/unity-7.8/bin/unity-calculator --mode scientific
 [Desktop Action Programmer]
 Name=Programmer Mode
 Exec=/opt/unity-7.8/bin/unity-calculator --mode programmer
+
+[Desktop Action Converter]
+Name=Unit Converter
+Exec=/opt/unity-7.8/bin/unity-calculator --mode converter

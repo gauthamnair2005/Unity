@@ -2085,33 +2085,173 @@ button.cam-thumb-btn:hover {
 
 
 /* ==========================================================================
- *  19. VALA NATIVE APPS — CALCULATOR & DESKTOP (.calc-*, .unity-desktop-*)
+ *  19. NATIVE MUA CALCULATOR & VALA DESKTOP (.calc-*, .unity-desktop-*)
  * ========================================================================== */
 
-.calc-entry {
+.calc-display-card {
+    background-color: rgba(0, 0, 0, 0.28);
+    border: 1px solid @mua_border;
+    border-radius: 8px;
+    padding: 8px 12px;
+}
+window.mua-window entry.calc-entry {
+    background-color: rgba(0, 0, 0, 0.26);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 6px;
     font-size: 24px;
-    font-family: monospace;
+    font-weight: 400;
+    font-family: "Ubuntu Mono", monospace;
     padding: 8px 10px;
 }
 .calc-result {
     font-size: 16px;
-    font-family: monospace;
-    opacity: 0.78;
+    font-family: "Ubuntu Mono", monospace;
+    color: @mua_fg_dim;
 }
-.calc-btn {
+.calc-conv-out {
+    font-size: 26px;
+    font-weight: 500;
+    font-family: "Ubuntu Mono", monospace;
+    color: @mua_fg;
+    padding: 6px 4px;
+}
+button.calc-btn {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 7px;
+    color: @mua_fg;
     font-size: 15px;
     font-weight: 500;
     min-height: 40px;
+    box-shadow: none;
+    transition: all 100ms ease-out;
 }
-.calc-eq {
-    background-color: @mua_accent_hover;
+button.calc-btn:hover {
+    background-color: rgba(255, 255, 255, 0.18);
+    border-color: rgba(255, 255, 255, 0.36);
+}
+button.calc-btn:active {
+    background-color: alpha(@mua_accent, 0.42);
+}
+button.calc-btn.calc-op {
+    background-color: alpha(@mua_accent, 0.22);
+    border-color: alpha(@mua_accent_border, 0.38);
+    font-size: 17px;
+    font-weight: 600;
+}
+button.calc-btn.calc-op:hover {
+    background-color: alpha(@mua_accent, 0.42);
+    border-color: alpha(@mua_accent_border, 0.65);
+}
+button.calc-btn.calc-fn {
+    background-color: rgba(0, 0, 0, 0.24);
+    border-color: rgba(255, 255, 255, 0.14);
+    font-size: 13px;
+}
+button.calc-btn.calc-fn:hover {
+    background-color: rgba(255, 255, 255, 0.14);
+}
+button.calc-btn.calc-clr {
+    background-color: alpha(@mua_danger, 0.24);
+    border-color: alpha(@mua_danger, 0.48);
+    font-weight: 600;
+}
+button.calc-btn.calc-clr:hover {
+    background-color: alpha(@mua_danger, 0.45);
+}
+button.calc-btn.calc-eq {
+    background-color: alpha(@mua_accent_hover, 0.92);
+    border-color: alpha(@mua_accent_border, 0.72);
     background-image: none;
     color: #FFFFFF;
+    font-size: 18px;
     font-weight: 700;
 }
+button.calc-btn.calc-eq:hover {
+    background-color: @mua_accent_hover;
+    border-color: alpha(@mua_accent_border, 0.92);
+}
+button.calc-mini-btn {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 5px;
+    padding: 3px 8px;
+    font-size: 11px;
+    font-weight: 600;
+    color: @mua_fg_dim;
+    box-shadow: none;
+}
+button.calc-mini-btn:hover {
+    background-color: rgba(255, 255, 255, 0.16);
+    color: @mua_fg;
+}
+button.calc-mode-pill {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.10);
+    border: 1px solid rgba(255, 255, 255, 0.24);
+    border-radius: 10px;
+    padding: 1px 9px;
+    min-height: 20px;
+    font-size: 11px;
+    font-weight: 700;
+    color: @mua_fg;
+    box-shadow: none;
+}
+button.calc-mode-pill:checked {
+    background-color: alpha(@mua_accent, 0.78);
+    border-color: alpha(@mua_accent_border, 0.65);
+    color: #FFFFFF;
+}
+.calc-mem-badge {
+    background-color: alpha(@mua_accent, 0.85);
+    border-radius: 999px;
+    padding: 1px 7px;
+    font-size: 10px;
+    font-weight: 700;
+    color: #FFFFFF;
+}
+button.calc-hist-btn {
+    background-image: none;
+    background-color: transparent;
+    border: none;
+    border-radius: 4px;
+    padding: 2px 6px;
+    font-family: "Ubuntu Mono", monospace;
+    font-size: 12px;
+    color: @mua_fg_dim;
+    box-shadow: none;
+}
+button.calc-hist-btn:hover {
+    background-color: rgba(255, 255, 255, 0.10);
+    color: @mua_fg;
+}
+button.calc-prog-row {
+    background-image: none;
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    padding: 2px 6px;
+    box-shadow: none;
+}
+button.calc-prog-row:hover {
+    background-color: rgba(255, 255, 255, 0.10);
+    border-color: rgba(255, 255, 255, 0.20);
+}
 .prog-readout {
-    font-family: monospace;
-    font-size: 13px;
+    font-family: "Ubuntu Mono", monospace;
+    font-size: 12.5px;
+    color: @mua_fg;
+}
+window.mua-window.mua-light button.calc-btn {
+    background-color: rgba(0, 0, 0, 0.06);
+    border-color: rgba(0, 0, 0, 0.16);
+    color: @mua_light_fg;
+}
+window.mua-window.mua-light button.calc-btn.calc-eq,
+window.mua-window.mua-light button.calc-btn.calc-eq label {
+    color: #FFFFFF;
 }
 
 window.unity-desktop-root,

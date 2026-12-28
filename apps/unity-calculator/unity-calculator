@@ -1,0 +1,1007 @@
+#!/usr/bin/env python3
+"""
+Calculator — Modern Unity App (MUA)
+GPU Chameleon Blurred Glass Basic, Scientific, Programmer & Unit Converter Calculator:
+  - Recursive-descent expression parser (trig, logs, powers, factorials, implicit multiply,
+    hex/bin/oct literals, bitwise ops, and `ans` last-result variable)
+  - Live preview evaluation + clickable persistent history tape + memory registers (MC/MR/M+/M-)
+  - Dash-style bottom MuaLensBar switching Basic, Scientific, Programmer & Converter modes
+  - Full Unity Global Menu, Alt HUD, and live `--mode` deep-link routing
+  - Styled purely via the single canonical `/opt/unity-7.8/share/mua/mua.css` runtime stylesheet
+"""
+
+import json
+import math
+import os
+import sys
+
+for _p in ("/opt/unity-7.8/lib/mua", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mua")):
+    if os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango
+
+from mua import MuaDialog, MuaGlassCard, MuaLensBar, MuaWindow
+
+CFG_DIR = os.path.join(GLib.get_user_config_dir(), "unity-7.8")
+HISTORY_PATH = os.path.join(CFG_DIR, "calculator-history.json")
+MAX_HISTORY = 40
+
+
+class CalcError(Exception):
+    pass
+
+
+class ExprParser:
+    """Recursive-descent math & programmer expression evaluator."""
+
+    def __init__(self, text: str, deg_mode: bool = True, last_ans: float = 0.0):
+        self.src = (
+            text.replace("×", "*")
+            .replace("÷", "/")
+            .replace("−", "-")
+            .replace("π", "pi")
+            .replace("√", "sqrt")
+        )
+        self.n = len(self.src)
+        self.pos = 0
+        self.deg_mode = deg_mode
+        self.last_ans = last_ans
+
+    def evaluate(self) -> float:
+        val = self._parse_bit_or()
+        self._skip_ws()
+        if self.pos < self.n:
+            raise CalcError(f"Unexpected '{self.src[self.pos]}'")
+        if math.isnan(val) or math.isinf(val):
+            raise CalcError("Math error")
+        return val
+
+    def _skip_ws(self):
+        while self.pos < self.n and self.src[self.pos].isspace():
+            self.pos += 1
+
+    def _peek(self, s: str) -> bool:
+        return self.src.startswith(s, self.pos)
+
+    def _parse_bit_or(self) -> float:
+        left = self._parse_bit_and()
+        while True:
+            self._skip_ws()
+            if self.pos < self.n and self.src[self.pos] == "|":
+                self.pos += 1
+                right = self._parse_bit_and()
+                left = float(int(round(left)) | int(round(right)))
+            else:
+                break
+        return left
+
+    def _parse_bit_and(self) -> float:
+        left = self._parse_shift()
+        while True:
+            self._skip_ws()
+            if self.pos < self.n and self.src[self.pos] == "&":
+                self.pos += 1
+                right = self._parse_shift()
+                left = float(int(round(left)) & int(round(right)))
+            else:
+                break
+        return left
+
+    def _parse_shift(self) -> float:
+        left = self._parse_expr()
+        while True:
+            self._skip_ws()
+            if self._peek("<<"):
+                self.pos += 2
+                right = self._parse_expr()
+                sh = int(round(right))
+                if sh < 0 or sh > 63:
+                    raise CalcError("Shift out of range")
+                left = float(int(round(left)) << sh)
+            elif self._peek(">>"):
+                self.pos += 2
+                right = self._parse_expr()
+                sh = int(round(right))
+                if sh < 0 or sh > 63:
+                    raise CalcError("Shift out of range")
+                left = float(int(round(left)) >> sh)
+            else:
+                break
+        return left
+
+    def _parse_expr(self) -> float:
+        left = self._parse_term()
+        while True:
+            self._skip_ws()
+            if self.pos >= self.n:
+                break
+            c = self.src[self.pos]
+            if c == "+":
+                self.pos += 1
+                left += self._parse_term()
+            elif c == "-":
+                self.pos += 1
+                left -= self._parse_term()
+            else:
+                break
+        return left
+
+    def _parse_term(self) -> float:
+        left = self._parse_power()
+        while True:
+            self._skip_ws()
+            if self.pos >= self.n:
+                break
+            c = self.src[self.pos]
+            if c == "*":
+                self.pos += 1
+                left *= self._parse_power()
+            elif c == "/":
+                self.pos += 1
+                r = self._parse_power()
+                if r == 0.0:
+                    raise CalcError("Division by zero")
+                left /= r
+            elif c == "%":
+                self.pos += 1
+                r = self._parse_power()
+                if r == 0.0:
+                    raise CalcError("Modulo by zero")
+                left = math.fmod(left, r)
+            elif c == "(" or c.isalpha():
+                # Implicit multiplication: 2pi, 3(4+5), 2sin(30)
+                left *= self._parse_power()
+            else:
+                break
+        return left
+
+    def _parse_power(self) -> float:
+        base_val = self._parse_unary()
+        self._skip_ws()
+        if self.pos < self.n and self.src[self.pos] == "^":
+            self.pos += 1
+            exp = self._parse_power()
+            try:
+                return math.pow(base_val, exp)
+            except (ValueError, OverflowError):
+                raise CalcError("Domain/overflow error")
+        return base_val
+
+    def _parse_unary(self) -> float:
+        self._skip_ws()
+        if self.pos < self.n:
+            c = self.src[self.pos]
+            if c == "+":
+                self.pos += 1
+                return self._parse_unary()
+            if c == "-":
+                self.pos += 1
+                return -self._parse_unary()
+            if c == "~":
+                self.pos += 1
+                return float(~int(round(self._parse_unary())))
+        return self._parse_postfix()
+
+    def _parse_postfix(self) -> float:
+        v = self._parse_primary()
+        while True:
+            self._skip_ws()
+            if self.pos < self.n and self.src[self.pos] == "!":
+                self.pos += 1
+                if v < 0 or v > 170 or math.floor(v) != v:
+                    raise CalcError("Invalid factorial")
+                v = float(math.factorial(int(v)))
+            else:
+                break
+        return v
+
+    def _parse_primary(self) -> float:
+        self._skip_ws()
+        if self.pos >= self.n:
+            raise CalcError("Unexpected end")
+
+        c = self.src[self.pos]
+        if c == "(":
+            self.pos += 1
+            v = self._parse_bit_or()
+            self._skip_ws()
+            if self.pos >= self.n or self.src[self.pos] != ")":
+                raise CalcError("Missing ')'")
+            self.pos += 1
+            return v
+
+        # Base-prefixed integer literals: 0x..., 0b..., 0o...
+        if self.pos + 2 <= self.n and self.src[self.pos] == "0" and self.pos + 1 < self.n:
+            nxt = self.src[self.pos + 1].lower()
+            if nxt in ("x", "b", "o"):
+                base_map = {"x": (16, "0123456789abcdefABCDEF"), "b": (2, "01"), "o": (8, "01234567")}
+                base, digits = base_map[nxt]
+                start = self.pos
+                self.pos += 2
+                while self.pos < self.n and (self.src[self.pos] in digits or self.src[self.pos] == "_"):
+                    self.pos += 1
+                tok = self.src[start:self.pos].replace("_", "")
+                if len(tok) <= 2:
+                    raise CalcError("Invalid literal")
+                return float(int(tok, base))
+
+        # Decimal / scientific number
+        if c.isdigit() or c == ".":
+            start = self.pos
+            while self.pos < self.n and (self.src[self.pos].isdigit() or self.src[self.pos] == "."):
+                self.pos += 1
+            if self.pos < self.n and self.src[self.pos] in ("e", "E"):
+                save = self.pos
+                self.pos += 1
+                if self.pos < self.n and self.src[self.pos] in ("+", "-"):
+                    self.pos += 1
+                exp_start = self.pos
+                while self.pos < self.n and self.src[self.pos].isdigit():
+                    self.pos += 1
+                if self.pos == exp_start:
+                    self.pos = save
+            try:
+                return float(self.src[start:self.pos])
+            except ValueError:
+                raise CalcError("Invalid number")
+
+        # Identifiers: constants or functions
+        if c.isalpha() or c == "_":
+            start = self.pos
+            while self.pos < self.n and (self.src[self.pos].isalnum() or self.src[self.pos] == "_"):
+                self.pos += 1
+            ident = self.src[start:self.pos].lower()
+            if ident == "pi":
+                return math.pi
+            if ident == "e":
+                return math.e
+            if ident == "ans":
+                return self.last_ans
+
+            self._skip_ws()
+            if self.pos < self.n and self.src[self.pos] == "(":
+                self.pos += 1
+                arg = self._parse_bit_or()
+                self._skip_ws()
+                if self.pos >= self.n or self.src[self.pos] != ")":
+                    raise CalcError("Missing ')'")
+                self.pos += 1
+            else:
+                arg = self._parse_unary()
+
+            rad = math.radians(arg) if self.deg_mode else arg
+            try:
+                if ident == "sin":
+                    return math.sin(rad)
+                if ident == "cos":
+                    return math.cos(rad)
+                if ident == "tan":
+                    return math.tan(rad)
+                if ident == "asin":
+                    r = math.asin(arg)
+                    return math.degrees(r) if self.deg_mode else r
+                if ident == "acos":
+                    r = math.acos(arg)
+                    return math.degrees(r) if self.deg_mode else r
+                if ident == "atan":
+                    r = math.atan(arg)
+                    return math.degrees(r) if self.deg_mode else r
+                if ident == "sinh":
+                    return math.sinh(arg)
+                if ident == "cosh":
+                    return math.cosh(arg)
+                if ident == "tanh":
+                    return math.tanh(arg)
+                if ident == "sqrt":
+                    if arg < 0:
+                        raise CalcError("Negative sqrt")
+                    return math.sqrt(arg)
+                if ident == "cbrt":
+                    return math.copysign(abs(arg) ** (1.0 / 3.0), arg)
+                if ident == "ln":
+                    if arg <= 0:
+                        raise CalcError("Domain error")
+                    return math.log(arg)
+                if ident == "log":
+                    if arg <= 0:
+                        raise CalcError("Domain error")
+                    return math.log10(arg)
+                if ident == "log2":
+                    if arg <= 0:
+                        raise CalcError("Domain error")
+                    return math.log2(arg)
+                if ident == "exp":
+                    return math.exp(arg)
+                if ident == "abs":
+                    return abs(arg)
+                if ident == "floor":
+                    return float(math.floor(arg))
+                if ident == "ceil":
+                    return float(math.ceil(arg))
+            except (ValueError, OverflowError):
+                raise CalcError("Domain error")
+            raise CalcError(f"Unknown '{ident}'")
+
+        raise CalcError(f"Invalid character '{c}'")
+
+
+def format_number(val: float) -> str:
+    if abs(val) < 1e-12:
+        val = 0.0
+    if abs(val - round(val)) < 1e-11 and abs(val) < 1e15:
+        return f"{int(round(val))}"
+    return f"{val:.10g}"
+
+
+# Offline Unit Converter definitions: category -> {unit_name: factor_to_base}
+CONVERTER_UNITS = {
+    "Length": {
+        "Meters (m)": 1.0,
+        "Kilometers (km)": 1000.0,
+        "Centimeters (cm)": 0.01,
+        "Millimeters (mm)": 0.001,
+        "Miles (mi)": 1609.344,
+        "Yards (yd)": 0.9144,
+        "Feet (ft)": 0.3048,
+        "Inches (in)": 0.0254,
+    },
+    "Mass": {
+        "Kilograms (kg)": 1.0,
+        "Grams (g)": 0.001,
+        "Milligrams (mg)": 1e-6,
+        "Metric Tons (t)": 1000.0,
+        "Pounds (lb)": 0.45359237,
+        "Ounces (oz)": 0.028349523125,
+    },
+    "Data": {
+        "Bytes (B)": 1.0,
+        "Kilobytes (KB)": 1024.0,
+        "Megabytes (MB)": 1024.0 ** 2,
+        "Gigabytes (GB)": 1024.0 ** 3,
+        "Terabytes (TB)": 1024.0 ** 4,
+        "Bits (b)": 0.125,
+    },
+    "Speed": {
+        "Meters/sec (m/s)": 1.0,
+        "Kilometers/hr (km/h)": 1.0 / 3.6,
+        "Miles/hr (mph)": 0.44704,
+        "Knots (kn)": 0.514444444,
+    },
+    "Area": {
+        "Square Meters (m²)": 1.0,
+        "Square Kilometers (km²)": 1e6,
+        "Hectares (ha)": 1e4,
+        "Acres (ac)": 4046.8564224,
+        "Square Feet (ft²)": 0.09290304,
+    },
+    "Temperature": {
+        "Celsius (°C)": None,
+        "Fahrenheit (°F)": None,
+        "Kelvin (K)": None,
+    },
+}
+
+
+def convert_unit(category: str, val: float, from_u: str, to_u: str) -> float:
+    if category == "Temperature":
+        if from_u.startswith("Celsius"):
+            c = val
+        elif from_u.startswith("Fahrenheit"):
+            c = (val - 32.0) * 5.0 / 9.0
+        else:
+            c = val - 273.15
+        if to_u.startswith("Celsius"):
+            return c
+        if to_u.startswith("Fahrenheit"):
+            return c * 9.0 / 5.0 + 32.0
+        return c + 273.15
+    units = CONVERTER_UNITS[category]
+    return val * units[from_u] / units[to_u]
+
+
+class MuaCalculatorWindow(MuaWindow):
+    def __init__(self, app, start_mode=None):
+        super().__init__(app, title="Calculator", width=440, height=640, frameless=True, radius=10.0)
+        self.set_icon_name("accessories-calculator")
+        self.set_size_request(380, 560)
+
+        self.deg_mode = True
+        self.memory_val = 0.0
+        self.last_ans = 0.0
+        self.history = self._load_history()
+        self._current_mode = "basic"
+
+        self._build_menus()
+        self._build_header_controls()
+        self._build_ui()
+
+        self.connect("key-press-event", self._on_window_key)
+        self._render_history()
+        self.show_all()
+        self._update_mem_badge()
+        self.set_mode(start_mode or "basic")
+
+    # ── Menus & Header ──────────────────────────────────────────────────────
+
+    def _build_menus(self):
+        self.add_menu(
+            "_Calculator",
+            [
+                ("_Copy Result", self._copy_current_result, "<Ctrl><Shift>C"),
+                ("Clear _History", self.clear_history, "<Ctrl><Shift>Delete"),
+                None,
+                ("_Quit", lambda: self.close(), "<Ctrl>Q"),
+            ],
+        )
+        self.add_menu(
+            "_Mode",
+            [
+                ("_Basic", lambda: self.set_mode("basic"), "<Alt>1"),
+                ("_Scientific", lambda: self.set_mode("scientific"), "<Alt>2"),
+                ("_Programmer", lambda: self.set_mode("programmer"), "<Alt>3"),
+                ("Unit _Converter", lambda: self.set_mode("converter"), "<Alt>4"),
+                None,
+                ("Toggle _DEG / RAD", self._toggle_deg_rad, "<Ctrl>D"),
+            ],
+        )
+        self.add_menu(
+            "_Help",
+            [
+                ("_About Calculator", self._show_about, None),
+            ],
+        )
+
+    def _build_header_controls(self):
+        self.mem_badge = Gtk.Label(label="M")
+        self.mem_badge.get_style_context().add_class("calc-mem-badge")
+        self.mem_badge.set_tooltip_text("Memory register active")
+        self.header_bar.pack_end(self.mem_badge, False, False, 2)
+
+        self.deg_btn = Gtk.ToggleButton(label="DEG")
+        self.deg_btn.set_active(True)
+        self.deg_btn.set_tooltip_text("Toggle Degrees / Radians")
+        self.deg_btn.get_style_context().add_class("calc-mode-pill")
+        self.deg_btn.connect("toggled", self._on_deg_toggled)
+        self.header_bar.pack_end(self.deg_btn, False, False, 4)
+
+    # ── UI Construction ─────────────────────────────────────────────────────
+
+    def _build_ui(self):
+        self.mode_stack = Gtk.Stack()
+        self.mode_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.mode_stack.set_transition_duration(130)
+
+        # Shared Calculator Workspace (Basic / Scientific / Programmer)
+        calc_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        calc_page.set_margin_start(12)
+        calc_page.set_margin_end(12)
+        calc_page.set_margin_top(8)
+        calc_page.set_margin_bottom(8)
+
+        # Frosted Display + History Card
+        disp_card = MuaGlassCard(spacing=6)
+        disp_card.get_style_context().add_class("calc-display-card")
+
+        # History tape header + scrollable list
+        hist_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        h_lbl = Gtk.Label(label="History", xalign=0)
+        h_lbl.get_style_context().add_class("mua-dim")
+        hist_hdr.pack_start(h_lbl, True, True, 0)
+
+        btn_clr_hist = Gtk.Button(label="Clear")
+        btn_clr_hist.get_style_context().add_class("calc-mini-btn")
+        btn_clr_hist.set_tooltip_text("Clear calculation history")
+        btn_clr_hist.connect("clicked", lambda *_: self.clear_history())
+        hist_hdr.pack_end(btn_clr_hist, False, False, 0)
+        disp_card.pack_start(hist_hdr, False, False, 0)
+
+        self.history_list = Gtk.ListBox()
+        self.history_list.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.history_list.get_style_context().add_class("calc-history-list")
+        h_scroll = Gtk.ScrolledWindow()
+        h_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        h_scroll.set_size_request(-1, 86)
+        h_scroll.add(self.history_list)
+        disp_card.pack_start(h_scroll, True, True, 0)
+
+        sep = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+        sep.get_style_context().add_class("mua-sep")
+        disp_card.pack_start(sep, False, False, 2)
+
+        # Expression entry row
+        self.expr_entry = Gtk.Entry()
+        self.expr_entry.set_alignment(1.0)
+        self.expr_entry.set_placeholder_text("0")
+        self.expr_entry.get_style_context().add_class("calc-entry")
+        self.expr_entry.connect("activate", lambda *_: self.evaluate_now())
+        self.expr_entry.connect("changed", lambda *_: self.preview_result())
+        disp_card.pack_start(self.expr_entry, False, False, 0)
+
+        # Live preview + copy button row
+        res_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        btn_copy = Gtk.Button()
+        btn_copy.set_image(Gtk.Image.new_from_icon_name("edit-copy-symbolic", Gtk.IconSize.MENU))
+        btn_copy.set_tooltip_text("Copy result to clipboard")
+        btn_copy.get_style_context().add_class("mua-icon-btn")
+        btn_copy.connect("clicked", lambda *_: self._copy_current_result())
+        res_row.pack_start(btn_copy, False, False, 0)
+
+        self.result_label = Gtk.Label(label="", xalign=1.0)
+        self.result_label.set_ellipsize(Pango.EllipsizeMode.START)
+        self.result_label.get_style_context().add_class("calc-result")
+        res_row.pack_end(self.result_label, True, True, 0)
+        disp_card.pack_start(res_row, False, False, 0)
+
+        calc_page.pack_start(disp_card, False, False, 0)
+
+        # Memory strip (MC, MR, M+, M-, Ans)
+        mem_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+        for lbl, action, tip in (
+            ("MC", "MC", "Memory Clear"),
+            ("MR", "MR", "Memory Recall"),
+            ("M+", "M+", "Add to Memory"),
+            ("M−", "M-", "Subtract from Memory"),
+            ("Ans", "ANS", "Insert last answer"),
+        ):
+            mb = Gtk.Button(label=lbl)
+            mb.set_tooltip_text(tip)
+            mb.get_style_context().add_class("calc-mini-btn")
+            mb.connect("clicked", lambda _w, a=action: self._handle_memory(a))
+            mem_row.pack_start(mb, True, True, 0)
+        calc_page.pack_start(mem_row, False, False, 0)
+
+        # Keypad Stack (Basic / Scientific / Programmer)
+        self.keypad_stack = Gtk.Stack()
+        self.keypad_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.keypad_stack.set_transition_duration(120)
+        self.keypad_stack.add_named(self._build_basic_pad(), "basic")
+        self.keypad_stack.add_named(self._build_sci_pad(), "scientific")
+        self.keypad_stack.add_named(self._build_prog_pad(), "programmer")
+        calc_page.pack_start(self.keypad_stack, True, True, 0)
+
+        self.mode_stack.add_named(calc_page, "calc")
+        self.mode_stack.add_named(self._build_converter_page(), "converter")
+        self.content_area.pack_start(self.mode_stack, True, True, 0)
+
+        # Authentic Unity 7 Dash Bottom Lens Bar
+        self.lens_bar = MuaLensBar(
+            [
+                ("basic", "Basic", "accessories-calculator-symbolic"),
+                ("scientific", "Scientific", "applications-science-symbolic"),
+                ("programmer", "Programmer", "utilities-terminal-symbolic"),
+                ("converter", "Converter", "view-refresh-symbolic"),
+            ],
+            on_select=self.set_mode,
+        )
+        self.set_bottom_bar(self.lens_bar)
+
+    def _make_key(self, label: str, token: str, kind: str = "num") -> Gtk.Button:
+        b = Gtk.Button(label=label)
+        sc = b.get_style_context()
+        sc.add_class("calc-btn")
+        if kind == "eq":
+            sc.add_class("calc-eq")
+        elif kind == "op":
+            sc.add_class("calc-op")
+        elif kind == "fn":
+            sc.add_class("calc-fn")
+        elif kind == "clr":
+            sc.add_class("calc-clr")
+        b.connect("clicked", lambda *_: self._on_key_token(token))
+        return b
+
+    def _build_basic_pad(self) -> Gtk.Grid:
+        g = Gtk.Grid(row_spacing=6, column_spacing=6, row_homogeneous=True, column_homogeneous=True)
+        keys = [
+            ("C", "CLEAR", "clr"), ("(", "(", "fn"), (")", ")", "fn"), ("⌫", "BS", "clr"),
+            ("√", "sqrt(", "fn"), ("x²", "^2", "fn"), ("%", "%", "fn"), ("÷", "÷", "op"),
+            ("7", "7", "num"), ("8", "8", "num"), ("9", "9", "num"), ("×", "×", "op"),
+            ("4", "4", "num"), ("5", "5", "num"), ("6", "6", "num"), ("−", "−", "op"),
+            ("1", "1", "num"), ("2", "2", "num"), ("3", "3", "num"), ("+", "+", "op"),
+            ("±", "NEG", "fn"), ("0", "0", "num"), (".", ".", "num"), ("=", "=", "eq"),
+        ]
+        for idx, (lbl, tok, kind) in enumerate(keys):
+            g.attach(self._make_key(lbl, tok, kind), idx % 4, idx // 4, 1, 1)
+        return g
+
+    def _build_sci_pad(self) -> Gtk.Grid:
+        g = Gtk.Grid(row_spacing=5, column_spacing=5, row_homogeneous=True, column_homogeneous=True)
+        keys = [
+            ("sin", "sin(", "fn"), ("cos", "cos(", "fn"), ("tan", "tan(", "fn"), ("π", "π", "fn"), ("C", "CLEAR", "clr"),
+            ("asin", "asin(", "fn"), ("acos", "acos(", "fn"), ("atan", "atan(", "fn"), ("e", "e", "fn"), ("⌫", "BS", "clr"),
+            ("ln", "ln(", "fn"), ("log", "log(", "fn"), ("xʸ", "^", "fn"), ("n!", "!", "fn"), ("÷", "÷", "op"),
+            ("√", "sqrt(", "fn"), ("7", "7", "num"), ("8", "8", "num"), ("9", "9", "num"), ("×", "×", "op"),
+            ("(", "(", "fn"), ("4", "4", "num"), ("5", "5", "num"), ("6", "6", "num"), ("−", "−", "op"),
+            (")", ")", "fn"), ("1", "1", "num"), ("2", "2", "num"), ("3", "3", "num"), ("+", "+", "op"),
+            ("abs", "abs(", "fn"), ("±", "NEG", "fn"), ("0", "0", "num"), (".", ".", "num"), ("=", "=", "eq"),
+        ]
+        for idx, (lbl, tok, kind) in enumerate(keys):
+            g.attach(self._make_key(lbl, tok, kind), idx % 5, idx // 5, 1, 1)
+        return g
+
+    def _build_prog_pad(self) -> Gtk.Box:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+
+        card = MuaGlassCard(spacing=3)
+        self._prog_labels = {}
+        for base_key in ("HEX", "DEC", "OCT", "BIN"):
+            row_btn = Gtk.Button()
+            row_btn.get_style_context().add_class("calc-prog-row")
+            row_btn.set_tooltip_text(f"Click to copy {base_key} value")
+            hb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            tag = Gtk.Label(label=base_key, xalign=0)
+            tag.set_size_request(36, -1)
+            tag.get_style_context().add_class("mua-dim")
+            val_lbl = Gtk.Label(label="0", xalign=0)
+            val_lbl.set_ellipsize(Pango.EllipsizeMode.START)
+            val_lbl.get_style_context().add_class("prog-readout")
+            hb.pack_start(tag, False, False, 0)
+            hb.pack_start(val_lbl, True, True, 0)
+            row_btn.add(hb)
+            row_btn.connect("clicked", lambda _w, k=base_key: self._copy_prog_base(k))
+            self._prog_labels[base_key] = val_lbl
+            card.pack_start(row_btn, False, False, 0)
+        box.pack_start(card, False, False, 0)
+
+        g = Gtk.Grid(row_spacing=5, column_spacing=5, row_homogeneous=True, column_homogeneous=True)
+        keys = [
+            ("A", "A", "fn"), ("B", "B", "fn"), ("C", "C", "fn"), ("D", "D", "fn"), ("E", "E", "fn"), ("F", "F", "fn"),
+            ("0x", "0x", "fn"), ("7", "7", "num"), ("8", "8", "num"), ("9", "9", "num"), ("⌫", "BS", "clr"), ("CLR", "CLEAR", "clr"),
+            ("<<", "<<", "fn"), ("4", "4", "num"), ("5", "5", "num"), ("6", "6", "num"), ("×", "×", "op"), ("÷", "÷", "op"),
+            (">>", ">>", "fn"), ("1", "1", "num"), ("2", "2", "num"), ("3", "3", "num"), ("+", "+", "op"), ("−", "−", "op"),
+            ("&", "&", "fn"), ("|", "|", "fn"), ("0", "0", "num"), ("~", "~", "fn"), ("0b", "0b", "fn"), ("=", "=", "eq"),
+        ]
+        for idx, (lbl, tok, kind) in enumerate(keys):
+            g.attach(self._make_key(lbl, tok, kind), idx % 6, idx // 6, 1, 1)
+        box.pack_start(g, True, True, 0)
+        return box
+
+    def _build_converter_page(self) -> Gtk.Box:
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        page.set_margin_start(14)
+        page.set_margin_end(14)
+        page.set_margin_top(12)
+        page.set_margin_bottom(12)
+
+        hdr = Gtk.Label(label="Unit Converter", xalign=0)
+        hdr.get_style_context().add_class("mua-title")
+        page.pack_start(hdr, False, False, 0)
+
+        card = MuaGlassCard(spacing=10)
+
+        cat_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        cl = Gtk.Label(label="Category", xalign=0)
+        cl.get_style_context().add_class("mua-dim")
+        self.conv_cat = Gtk.ComboBoxText()
+        for cat in CONVERTER_UNITS:
+            self.conv_cat.append_text(cat)
+        self.conv_cat.set_active(0)
+        self.conv_cat.connect("changed", self._on_conv_cat_changed)
+        cat_row.pack_start(cl, False, False, 0)
+        cat_row.pack_end(self.conv_cat, True, True, 0)
+        card.pack_start(cat_row, False, False, 0)
+
+        self.conv_from_entry = Gtk.Entry()
+        self.conv_from_entry.set_text("1")
+        self.conv_from_entry.set_alignment(1.0)
+        self.conv_from_entry.get_style_context().add_class("calc-entry")
+        self.conv_from_entry.connect("changed", lambda *_: self._update_converter())
+        card.pack_start(self.conv_from_entry, False, False, 0)
+
+        self.conv_from_unit = Gtk.ComboBoxText()
+        self.conv_from_unit.connect("changed", lambda *_: self._update_converter())
+        card.pack_start(self.conv_from_unit, False, False, 0)
+
+        swap_btn = Gtk.Button(label="⇅  Swap Units")
+        swap_btn.get_style_context().add_class("mua-btn")
+        swap_btn.connect("clicked", self._swap_conv_units)
+        card.pack_start(swap_btn, False, False, 2)
+
+        self.conv_to_unit = Gtk.ComboBoxText()
+        self.conv_to_unit.connect("changed", lambda *_: self._update_converter())
+        card.pack_start(self.conv_to_unit, False, False, 0)
+
+        self.conv_result_lbl = Gtk.Label(label="0", xalign=1.0)
+        self.conv_result_lbl.set_selectable(True)
+        self.conv_result_lbl.get_style_context().add_class("calc-conv-out")
+        card.pack_start(self.conv_result_lbl, False, False, 4)
+
+        btn_copy_conv = Gtk.Button(label="Copy Converted Value")
+        btn_copy_conv.get_style_context().add_class("mua-btn-accent")
+        btn_copy_conv.connect("clicked", self._copy_conv_result)
+        card.pack_start(btn_copy_conv, False, False, 0)
+
+        page.pack_start(card, False, False, 0)
+        self._populate_conv_units()
+        return page
+
+    # ── Mode & Converter Logic ──────────────────────────────────────────────
+
+    def set_mode(self, mode: str):
+        m = (mode or "basic").strip().lower()
+        if m not in ("basic", "scientific", "programmer", "converter"):
+            m = "basic"
+        self._current_mode = m
+        self.lens_bar.set_active(m)
+        if m == "converter":
+            self.mode_stack.set_visible_child_name("converter")
+            self.deg_btn.set_visible(False)
+            self.conv_from_entry.grab_focus()
+        else:
+            self.mode_stack.set_visible_child_name("calc")
+            self.keypad_stack.set_visible_child_name(m)
+            self.deg_btn.set_visible(m == "scientific")
+            self.expr_entry.grab_focus()
+            self.expr_entry.set_position(-1)
+
+    def _populate_conv_units(self):
+        cat = self.conv_cat.get_active_text() or "Length"
+        units = list(CONVERTER_UNITS[cat].keys())
+        self.conv_from_unit.remove_all()
+        self.conv_to_unit.remove_all()
+        for u in units:
+            self.conv_from_unit.append_text(u)
+            self.conv_to_unit.append_text(u)
+        self.conv_from_unit.set_active(0)
+        self.conv_to_unit.set_active(min(1, len(units) - 1))
+        self._update_converter()
+
+    def _on_conv_cat_changed(self, *_args):
+        self._populate_conv_units()
+
+    def _swap_conv_units(self, *_args):
+        a = self.conv_from_unit.get_active()
+        b = self.conv_to_unit.get_active()
+        self.conv_from_unit.set_active(b)
+        self.conv_to_unit.set_active(a)
+        self._update_converter()
+
+    def _update_converter(self):
+        cat = self.conv_cat.get_active_text()
+        fu = self.conv_from_unit.get_active_text()
+        tu = self.conv_to_unit.get_active_text()
+        raw = self.conv_from_entry.get_text().strip()
+        if not cat or not fu or not tu or not raw:
+            self.conv_result_lbl.set_text("—")
+            return
+        try:
+            v = ExprParser(raw, self.deg_mode, self.last_ans).evaluate()
+            out = convert_unit(cat, v, fu, tu)
+            self.conv_result_lbl.set_text(format_number(out))
+        except CalcError:
+            self.conv_result_lbl.set_text("Invalid input")
+
+    def _copy_conv_result(self, *_args):
+        val = self.conv_result_lbl.get_text()
+        if val and val not in ("—", "Invalid input"):
+            Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(val, -1)
+            self.show_toast(f"Copied {val}")
+
+    # ── Calculator Actions & Evaluation ─────────────────────────────────────
+
+    def _on_deg_toggled(self, btn):
+        self.deg_mode = btn.get_active()
+        btn.set_label("DEG" if self.deg_mode else "RAD")
+        self.preview_result()
+
+    def _toggle_deg_rad(self):
+        self.deg_btn.set_active(not self.deg_btn.get_active())
+
+    def _update_mem_badge(self):
+        self.mem_badge.set_visible(abs(self.memory_val) > 1e-12)
+        self.mem_badge.set_tooltip_text(f"Memory: {format_number(self.memory_val)}")
+
+    def _handle_memory(self, action: str):
+        if action == "MC":
+            self.memory_val = 0.0
+            self.show_toast("Memory cleared")
+        elif action == "MR":
+            self.expr_entry.set_text(self.expr_entry.get_text() + format_number(self.memory_val))
+        elif action == "ANS":
+            self.expr_entry.set_text(self.expr_entry.get_text() + format_number(self.last_ans))
+        elif action in ("M+", "M-"):
+            raw = self.expr_entry.get_text().strip()
+            try:
+                cur = ExprParser(raw, self.deg_mode, self.last_ans).evaluate() if raw else self.last_ans
+                self.memory_val += cur if action == "M+" else -cur
+                self.show_toast(f"Memory = {format_number(self.memory_val)}")
+            except CalcError as e:
+                self.result_label.set_text(str(e))
+        self._update_mem_badge()
+        self.expr_entry.grab_focus()
+        self.expr_entry.set_position(-1)
+
+    def _on_key_token(self, token: str):
+        if token == "=":
+            self.evaluate_now()
+        elif token == "CLEAR":
+            self.expr_entry.set_text("")
+            self.result_label.set_text("")
+            self._update_prog_readouts(0.0)
+        elif token == "BS":
+            t = self.expr_entry.get_text()
+            if t:
+                self.expr_entry.set_text(t[:-1])
+        elif token == "NEG":
+            t = self.expr_entry.get_text()
+            if t.startswith("-"):
+                self.expr_entry.set_text(t[1:])
+            else:
+                self.expr_entry.set_text("-" + t)
+        else:
+            self.expr_entry.set_text(self.expr_entry.get_text() + token)
+        self.expr_entry.grab_focus()
+        self.expr_entry.set_position(-1)
+
+    def _on_window_key(self, _w, ev):
+        if ev.keyval == Gdk.KEY_Escape and self._current_mode != "converter":
+            self.expr_entry.set_text("")
+            self.result_label.set_text("")
+            self._update_prog_readouts(0.0)
+            return True
+        return False
+
+    def _update_prog_readouts(self, val: float):
+        iv = int(round(val))
+        u = iv & 0xFFFFFFFFFFFFFFFF
+        self._prog_labels["HEX"].set_text(f"0x{u:X}")
+        self._prog_labels["DEC"].set_text(str(iv))
+        self._prog_labels["OCT"].set_text(f"0o{u:o}")
+        if u == 0:
+            self._prog_labels["BIN"].set_text("0")
+        else:
+            bits = bin(u)[2:]
+            pad = (4 - len(bits) % 4) % 4
+            bits = ("0" * pad) + bits
+            grouped = " ".join(bits[i : i + 4] for i in range(0, len(bits), 4)).lstrip("0") or "0"
+            self._prog_labels["BIN"].set_text(grouped)
+
+    def _copy_prog_base(self, base_key: str):
+        txt = self._prog_labels[base_key].get_text()
+        Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(txt, -1)
+        self.show_toast(f"Copied {base_key}: {txt}")
+
+    def _copy_current_result(self):
+        txt = self.result_label.get_text().lstrip("= ").strip() or self.expr_entry.get_text().strip()
+        if txt:
+            Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(txt, -1)
+            self.show_toast(f"Copied {txt}")
+
+    def preview_result(self):
+        txt = self.expr_entry.get_text().strip()
+        if not txt:
+            self.result_label.set_text("")
+            return
+        try:
+            val = ExprParser(txt, self.deg_mode, self.last_ans).evaluate()
+            self.result_label.set_text(f"= {format_number(val)}")
+            self._update_prog_readouts(val)
+        except CalcError:
+            self.result_label.set_text("")
+
+    def evaluate_now(self):
+        txt = self.expr_entry.get_text().strip()
+        if not txt:
+            return
+        try:
+            val = ExprParser(txt, self.deg_mode, self.last_ans).evaluate()
+            formatted = format_number(val)
+            self.last_ans = val
+            self._update_prog_readouts(val)
+            self.history.append({"expr": txt, "result": formatted})
+            self.history = self.history[-MAX_HISTORY:]
+            self._save_history()
+            self._render_history()
+            self.expr_entry.set_text(formatted)
+            self.expr_entry.set_position(-1)
+            self.result_label.set_text("")
+        except CalcError as e:
+            self.result_label.set_text(str(e))
+
+    # ── History Persistence ─────────────────────────────────────────────────
+
+    def _load_history(self):
+        try:
+            if os.path.isfile(HISTORY_PATH):
+                data = json.load(open(HISTORY_PATH, "r", encoding="utf-8"))
+                if isinstance(data, list):
+                    return data[-MAX_HISTORY:]
+        except Exception:
+            pass
+        return []
+
+    def _save_history(self):
+        try:
+            os.makedirs(CFG_DIR, exist_ok=True)
+            tmp = HISTORY_PATH + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.history, f, indent=2)
+            os.replace(tmp, HISTORY_PATH)
+        except Exception:
+            pass
+
+    def clear_history(self):
+        self.history = []
+        self._save_history()
+        self._render_history()
+        self.show_toast("History cleared")
+
+    def _render_history(self):
+        for ch in self.history_list.get_children():
+            self.history_list.remove(ch)
+        if not self.history:
+            empty = Gtk.Label(label="No calculations yet", xalign=1.0)
+            empty.get_style_context().add_class("mua-dim")
+            self.history_list.add(empty)
+        else:
+            for item in reversed(self.history):
+                expr = item.get("expr", "")
+                res = item.get("result", "")
+                btn = Gtk.Button(label=f"{expr}  =  {res}")
+                btn.set_halign(Gtk.Align.END)
+                btn.get_style_context().add_class("calc-hist-btn")
+                btn.set_tooltip_text("Click to reuse result")
+                btn.connect("clicked", lambda _w, r=res: self._reuse_history(r))
+                self.history_list.add(btn)
+        self.history_list.show_all()
+
+    def _reuse_history(self, val_str: str):
+        self.expr_entry.set_text(val_str)
+        self.expr_entry.grab_focus()
+        self.expr_entry.set_position(-1)
+
+    def _show_about(self):
+        MuaDialog(
+            self,
+            "Calculator",
+            "Unity 7.8.1 Modern Unity App (MUA) Calculator\n"
+            "Basic, Scientific, Programmer & Unit Converter with GPU Chameleon Glass.",
+            [("Close", "window-close-symbolic", None)],
+        )
+
+
+def _parse_mode_arg(argv):
+    for i, a in enumerate(argv[1:], start=1):
+        if a == "--mode" and i + 1 < len(argv):
+            return argv[i + 1]
+        if a.startswith("--mode="):
+            return a.split("=", 1)[1]
+    return None
+
+
+class MuaCalculatorApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(
+            application_id="org.unity78.Calculator",
+            flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE,
+        )
+        self.win = None
+
+    def do_activate(self):
+        if self.win is None:
+            self.win = MuaCalculatorWindow(self)
+        self.win.present()
+
+    def do_command_line(self, command_line):
+        mode = _parse_mode_arg(command_line.get_arguments())
+        if self.win is None:
+            self.win = MuaCalculatorWindow(self, start_mode=mode)
+        else:
+            if mode:
+                self.win.set_mode(mode)
+            self.win.present()
+        return 0
+
+
+def main():
+    app = MuaCalculatorApp()
+    sys.exit(app.run(sys.argv))
+
+
+if __name__ == "__main__":
+    main()

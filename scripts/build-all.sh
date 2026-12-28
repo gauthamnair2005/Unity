@@ -259,6 +259,7 @@ install -m 755 "$ROOT/apps/unity-camera/unity-camera" "$STAGE/bin/unity-camera"
 install -m 755 "$ROOT/apps/unity-mua-studio/unity-mua-studio" "$STAGE/bin/unity-mua-studio"
 install -m 755 "$ROOT/apps/unity-calendar/unity-calendar" "$STAGE/bin/unity-calendar"
 install -m 755 "$ROOT/apps/unity-mail/unity-mail" "$STAGE/bin/unity-mail"
+install -m 755 "$ROOT/apps/unity-calculator/unity-calculator" "$STAGE/bin/unity-calculator"
 install -m 755 "$ROOT/apps/unity-terminal/unity-terminal" "$STAGE/bin/unity-terminal"
 ln -sf "$PREFIX/bin/unity-terminal" "$STAGE/bin/gnome-terminal"
 install -d "$STAGE/lib/unity-auth"
@@ -275,11 +276,6 @@ ln -sf "$PREFIX/bin/unity-terminal" "$STAGE/bin/x-terminal-emulator"
 valac -X -w --pkg gtk+-3.0 --pkg gio-2.0 --pkg gio-unix-2.0 --pkg gdk-3.0 --pkg cairo --pkg gtk-layer-shell-0 \
   -o "$STAGE/libexec/unity-desktop" \
   "$ROOT/apps/unity-files/unity-desktop.vala"
-
-valac -X -w --pkg gtk+-3.0 --pkg gio-2.0 --pkg gdk-3.0 \
-  -X -lm \
-  -o "$STAGE/bin/unity-calculator" \
-  "$ROOT/apps/unity-calculator/unity-calculator.vala"
 
 # Standalone Session, Settings, Wellbeing, Gestures, Clipboard, Media Keys & Panel Shell
 install -m 755 "$ROOT/apps/unity-gestures/unity-78-gestures" "$STAGE/libexec/unity-78-gestures"
