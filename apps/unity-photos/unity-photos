@@ -1,0 +1,1407 @@
+#!/usr/bin/env python3
+"""
+Photos — Modern Unity App (MUA) Image Viewer & Photo Gallery
+  - GPU Chameleon blurred glass window with Unity Dash SVG controls & Top Panel merge
+  - Full Unity Global Menu & Alt HUD support
+  - Bottom MuaLensBar switching seamlessly between:
+      1. Gallery Lens: async ~/Pictures (or custom folder) scanner, crisp rounded-corner
+         thumbnails in a responsive Gtk.FlowBox, live MuaSearchBar, folder picker,
+         and Newest / Name sorting.
+      2. Viewer Lens: full interactive Cairo image canvas with mouse-drag pan,
+         scroll-wheel zoom, Fit / 1:1 / Zoom +/-, Rotate L/R, Flip H/V, Slideshow,
+         Set as Wallpaper, Move to Trash (Gio.File.trash), Save Rotated/Edited Copy,
+         and toggleable Info / EXIF Drawer.
+  - CLI image launch opens directly in Viewer mode with sibling directory images
+    loaded for Left/Right navigation, plus Drag-and-Drop and full keyboard shortcuts.
+"""
+
+import concurrent.futures
+import datetime
+import math
+import os
+import subprocess
+import sys
+import urllib.parse
+
+for _p in (
+    "/opt/unity-7.8/lib/mua",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mua"),
+):
+    if os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import cairo
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
+
+try:
+    from PIL import ExifTags, Image as PilImage
+except Exception:
+    PilImage = None
+    ExifTags = None
+
+from mua import MuaApplication, MuaDialog, MuaGlassCard, MuaLensBar, MuaSearchBar, MuaWindow
+
+IMAGE_EXTS = {
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".gif",
+    ".svg",
+    ".bmp",
+    ".tiff",
+    ".tif",
+    ".ico",
+    ".avif",
+    ".heic",
+}
+
+PHOTOS_CSS = b"""
+.photos-toolbar {
+    background-color: rgba(8, 6, 12, 0.36);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.14);
+    padding: 6px 10px;
+}
+.photos-drawer {
+    background-color: rgba(8, 6, 12, 0.48);
+    border-left: 1px solid rgba(255, 255, 255, 0.14);
+    padding: 12px 14px;
+}
+.photos-canvas-bg {
+    background-color: rgba(0, 0, 0, 0.24);
+}
+button.photos-thumb-card {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 8px;
+    padding: 6px;
+    color: #FFFFFF;
+    box-shadow: none;
+    transition: all 130ms ease-out;
+}
+button.photos-thumb-card:hover {
+    background-color: rgba(255, 255, 255, 0.15);
+    border-color: rgba(255, 255, 255, 0.42);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.28);
+}
+button.photos-thumb-card:active {
+    background-color: rgba(221, 72, 20, 0.34);
+    border-color: rgba(233, 84, 32, 0.85);
+}
+.photos-info-key {
+    color: rgba(255, 255, 255, 0.62);
+    font-size: 11px;
+}
+.photos-info-val {
+    color: #FFFFFF;
+    font-size: 12px;
+}
+.photos-badge {
+    background-color: rgba(221, 72, 20, 0.82);
+    border-radius: 12px;
+    padding: 2px 10px;
+    font-size: 11px;
+    color: #FFFFFF;
+}
+"""
+
+
+def _install_photos_css():
+    prov = Gtk.CssProvider()
+    prov.load_from_data(PHOTOS_CSS)
+    screen = Gdk.Screen.get_default()
+    if screen is not None:
+        Gtk.StyleContext.add_provider_for_screen(
+            screen, prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 5
+        )
+
+
+def _uri_to_path(raw):
+    if not raw:
+        return ""
+    s = raw.strip()
+    if s.startswith("file://"):
+        parsed = urllib.parse.urlparse(s)
+        return urllib.parse.unquote(parsed.path)
+    return os.path.abspath(os.path.expanduser(s))
+
+
+def _is_image_file(path):
+    if not path or not os.path.isfile(path):
+        return False
+    _, ext = os.path.splitext(path)
+    return ext.lower() in IMAGE_EXTS
+
+
+def _fmt_size(nbytes):
+    try:
+        n = float(nbytes)
+    except Exception:
+        return "0 B"
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024.0 or unit == "GB":
+            return f"{n:.1f} {unit}" if unit != "B" else f"{int(n)} B"
+        n /= 1024.0
+    return f"{n:.1f} GB"
+
+
+def _rounded_rect(cr, x, y, w, h, r):
+    r = min(r, w / 2.0, h / 2.0)
+    cr.new_sub_path()
+    cr.arc(x + w - r, y + r, r, -math.pi / 2.0, 0.0)
+    cr.arc(x + w - r, y + h - r, r, 0.0, math.pi / 2.0)
+    cr.arc(x + r, y + h - r, r, math.pi / 2.0, math.pi)
+    cr.arc(x + r, y + r, r, math.pi, 3.0 * math.pi / 2.0)
+    cr.close_path()
+
+
+def _make_rounded_thumbnail(path, thumb_w=172, thumb_h=128, radius=8.0):
+    """Load an image and crop/scale it into a crisp rounded-corner pixbuf."""
+    try:
+        pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, thumb_w * 2, thumb_h * 2, True)
+        if pb is None:
+            return None
+        try:
+            pb = pb.apply_embedded_orientation()
+        except Exception:
+            pass
+
+        sw, sh = pb.get_width(), pb.get_height()
+        if sw <= 0 or sh <= 0:
+            return None
+
+        # Cover-crop scaling
+        scale = max(thumb_w / float(sw), thumb_h / float(sh))
+        dw = sw * scale
+        dh = sh * scale
+        ox = (thumb_w - dw) / 2.0
+        oy = (thumb_h - dh) / 2.0
+
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, thumb_w, thumb_h)
+        cr = cairo.Context(surf)
+        _rounded_rect(cr, 0, 0, thumb_w, thumb_h, radius)
+        cr.clip()
+
+        cr.translate(ox, oy)
+        cr.scale(scale, scale)
+        Gdk.cairo_set_source_pixbuf(cr, pb, 0, 0)
+        cr.get_source().set_filter(cairo.FILTER_BILINEAR)
+        cr.paint()
+
+        # Subtle inner hairline
+        cr.reset_clip()
+        cr.identity_matrix()
+        _rounded_rect(cr, 0.5, 0.5, thumb_w - 1.0, thumb_h - 1.0, radius)
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.16)
+        cr.set_line_width(1.0)
+        cr.stroke()
+
+        return Gdk.pixbuf_get_from_surface(surf, 0, 0, thumb_w, thumb_h)
+    except Exception:
+        return None
+
+
+def _read_exif_info(path):
+    """Extract common EXIF metadata safely (returns list of (key, value))."""
+    if PilImage is None or ExifTags is None:
+        return []
+    out = []
+    try:
+        with PilImage.open(path) as im:
+            exif = im.getexif()
+            if not exif:
+                return []
+            tag_map = {}
+            for tag_id, val in exif.items():
+                name = ExifTags.TAGS.get(tag_id, str(tag_id))
+                tag_map[name] = val
+
+            make = str(tag_map.get("Make", "")).strip()
+            model = str(tag_map.get("Model", "")).strip()
+            if model:
+                cam = model if make and model.lower().startswith(make.lower()) else f"{make} {model}".strip()
+                out.append(("Camera", cam))
+            if "DateTimeOriginal" in tag_map:
+                out.append(("Captured", str(tag_map["DateTimeOriginal"])))
+            elif "DateTime" in tag_map:
+                out.append(("Date", str(tag_map["DateTime"])))
+            if "ISOSpeedRatings" in tag_map:
+                out.append(("ISO", str(tag_map["ISOSpeedRatings"])))
+            if "FNumber" in tag_map:
+                try:
+                    out.append(("Aperture", f"f/{float(tag_map['FNumber']):.1f}"))
+                except Exception:
+                    out.append(("Aperture", str(tag_map["FNumber"])))
+            if "ExposureTime" in tag_map:
+                et = tag_map["ExposureTime"]
+                try:
+                    val = float(et)
+                    if 0 < val < 1:
+                        out.append(("Shutter", f"1/{int(round(1.0 / val))} s"))
+                    else:
+                        out.append(("Shutter", f"{val:.2f} s"))
+                except Exception:
+                    out.append(("Shutter", str(et)))
+            if "FocalLength" in tag_map:
+                try:
+                    out.append(("Focal Length", f"{float(tag_map['FocalLength']):.0f} mm"))
+                except Exception:
+                    out.append(("Focal Length", str(tag_map["FocalLength"])))
+    except Exception:
+        pass
+    return out
+
+
+class InteractiveImageCanvas(Gtk.DrawingArea):
+    """Smooth Cairo image viewer with mouse-drag pan, scroll-wheel zoom, rotation & flip."""
+
+    def __init__(self, on_state_changed=None):
+        super().__init__()
+        self.set_can_focus(True)
+        self._on_state_changed = on_state_changed
+
+        self._pixbuf = None
+        self._zoom = 1.0
+        self._fit_mode = True
+        self._pan_x = 0.0
+        self._pan_y = 0.0
+        self._rotation = 0  # 0, 90, 180, 270
+        self._flip_h = False
+        self._flip_v = False
+
+        self._dragging = False
+        self._drag_start_x = 0.0
+        self._drag_start_y = 0.0
+        self._pan_start_x = 0.0
+        self._pan_start_y = 0.0
+
+        self.add_events(
+            Gdk.EventMask.BUTTON_PRESS_MASK
+            | Gdk.EventMask.BUTTON_RELEASE_MASK
+            | Gdk.EventMask.POINTER_MOTION_MASK
+            | Gdk.EventMask.SCROLL_MASK
+            | Gdk.EventMask.SMOOTH_SCROLL_MASK
+        )
+        self.connect("draw", self._on_draw)
+        self.connect("button-press-event", self._on_button_press)
+        self.connect("button-release-event", self._on_button_release)
+        self.connect("motion-notify-event", self._on_motion)
+        self.connect("scroll-event", self._on_scroll)
+
+    def set_pixbuf(self, pixbuf):
+        self._pixbuf = pixbuf
+        self._rotation = 0
+        self._flip_h = False
+        self._flip_v = False
+        self._fit_mode = True
+        self._pan_x = 0.0
+        self._pan_y = 0.0
+        self.queue_draw()
+        self._notify()
+
+    @property
+    def pixbuf(self):
+        return self._pixbuf
+
+    @property
+    def rotation(self):
+        return self._rotation
+
+    @property
+    def flip_h(self):
+        return self._flip_h
+
+    @property
+    def flip_v(self):
+        return self._flip_v
+
+    def get_transformed_pixbuf(self):
+        """Return a new GdkPixbuf with current rotation and flips baked in."""
+        pb = self._pixbuf
+        if pb is None:
+            return None
+        if self._rotation == 90:
+            pb = pb.rotate_simple(GdkPixbuf.PixbufRotation.CLOCKWISE)
+        elif self._rotation == 180:
+            pb = pb.rotate_simple(GdkPixbuf.PixbufRotation.UPSIDEDOWN)
+        elif self._rotation == 270:
+            pb = pb.rotate_simple(GdkPixbuf.PixbufRotation.COUNTERCLOCKWISE)
+        if self._flip_h:
+            pb = pb.flip(True)
+        if self._flip_v:
+            pb = pb.flip(False)
+        return pb
+
+    def _effective_dims(self):
+        if self._pixbuf is None:
+            return 1.0, 1.0
+        w = float(self._pixbuf.get_width())
+        h = float(self._pixbuf.get_height())
+        if self._rotation % 180 == 90:
+            return h, w
+        return w, h
+
+    def _compute_fit_zoom(self):
+        alloc = self.get_allocation()
+        vw = max(1.0, alloc.width - 28.0)
+        vh = max(1.0, alloc.height - 28.0)
+        iw, ih = self._effective_dims()
+        return min(vw / max(1.0, iw), vh / max(1.0, ih), 1.0)
+
+    def get_effective_zoom(self):
+        if self._fit_mode:
+            return self._compute_fit_zoom()
+        return self._zoom
+
+    def set_fit(self):
+        self._fit_mode = True
+        self._pan_x = 0.0
+        self._pan_y = 0.0
+        self.queue_draw()
+        self._notify()
+
+    def set_actual_size(self):
+        self._fit_mode = False
+        self._zoom = 1.0
+        self._pan_x = 0.0
+        self._pan_y = 0.0
+        self.queue_draw()
+        self._notify()
+
+    def zoom_by(self, factor, anchor_x=None, anchor_y=None):
+        if self._pixbuf is None:
+            return
+        old_z = self.get_effective_zoom()
+        new_z = max(0.05, min(16.0, old_z * factor))
+        self._fit_mode = False
+        self._zoom = new_z
+
+        if anchor_x is not None and anchor_y is not None and old_z > 0:
+            alloc = self.get_allocation()
+            cx = alloc.width / 2.0
+            cy = alloc.height / 2.0
+            dx = anchor_x - (cx + self._pan_x)
+            dy = anchor_y - (cy + self._pan_y)
+            ratio = new_z / old_z
+            self._pan_x -= dx * (ratio - 1.0)
+            self._pan_y -= dy * (ratio - 1.0)
+
+        self.queue_draw()
+        self._notify()
+
+    def rotate_by(self, delta):
+        if self._pixbuf is None:
+            return
+        self._rotation = (self._rotation + delta) % 360
+        self.queue_draw()
+        self._notify()
+
+    def toggle_flip_h(self):
+        if self._pixbuf is None:
+            return
+        self._flip_h = not self._flip_h
+        self.queue_draw()
+        self._notify()
+
+    def toggle_flip_v(self):
+        if self._pixbuf is None:
+            return
+        self._flip_v = not self._flip_v
+        self.queue_draw()
+        self._notify()
+
+    def _notify(self):
+        if self._on_state_changed:
+            self._on_state_changed()
+
+    def _on_draw(self, widget, cr):
+        alloc = widget.get_allocation()
+        w, h = alloc.width, alloc.height
+        if self._pixbuf is None:
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.55)
+            cr.select_font_face("Ubuntu", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+            cr.set_font_size(15)
+            msg = "Select an image from Gallery or drop a photo here"
+            ext = cr.text_extents(msg)
+            cr.move_to((w - ext.width) / 2.0, (h + ext.height) / 2.0)
+            cr.show_text(msg)
+            return False
+
+        z = self.get_effective_zoom()
+        pw = self._pixbuf.get_width()
+        ph = self._pixbuf.get_height()
+
+        cr.save()
+        cr.translate(w / 2.0 + self._pan_x, h / 2.0 + self._pan_y)
+        cr.scale(z, z)
+        if self._flip_h:
+            cr.scale(-1.0, 1.0)
+        if self._flip_v:
+            cr.scale(1.0, -1.0)
+        if self._rotation:
+            cr.rotate(math.radians(self._rotation))
+
+        # Subtle checkerboard behind transparent images
+        if self._pixbuf.get_has_alpha():
+            cr.save()
+            cr.set_source_rgba(0.14, 0.14, 0.16, 0.80)
+            cr.rectangle(-pw / 2.0, -ph / 2.0, pw, ph)
+            cr.fill()
+            cr.restore()
+
+        Gdk.cairo_set_source_pixbuf(cr, self._pixbuf, -pw / 2.0, -ph / 2.0)
+        cr.get_source().set_filter(cairo.FILTER_BEST if z < 2.5 else cairo.FILTER_NEAREST)
+        cr.paint()
+        cr.restore()
+        return False
+
+    def _on_button_press(self, _widget, ev):
+        self.grab_focus()
+        if ev.button == 1:
+            if ev.type == Gdk.EventType._2BUTTON_PRESS:
+                if self._fit_mode:
+                    self.set_actual_size()
+                else:
+                    self.set_fit()
+                return True
+            self._dragging = True
+            self._drag_start_x = ev.x
+            self._drag_start_y = ev.y
+            self._pan_start_x = self._pan_x
+            self._pan_start_y = self._pan_y
+            win = self.get_window()
+            if win is not None:
+                win.set_cursor(Gdk.Cursor.new_from_name(self.get_display(), "grabbing"))
+            return True
+        return False
+
+    def _on_button_release(self, _widget, ev):
+        if ev.button == 1 and self._dragging:
+            self._dragging = False
+            win = self.get_window()
+            if win is not None:
+                win.set_cursor(None)
+            return True
+        return False
+
+    def _on_motion(self, _widget, ev):
+        if self._dragging and self._pixbuf is not None:
+            self._pan_x = self._pan_start_x + (ev.x - self._drag_start_x)
+            self._pan_y = self._pan_start_y + (ev.y - self._drag_start_y)
+            self.queue_draw()
+            return True
+        return False
+
+    def _on_scroll(self, _widget, ev):
+        if self._pixbuf is None:
+            return False
+        if ev.direction == Gdk.ScrollDirection.UP:
+            self.zoom_by(1.16, ev.x, ev.y)
+            return True
+        if ev.direction == Gdk.ScrollDirection.DOWN:
+            self.zoom_by(1.0 / 1.16, ev.x, ev.y)
+            return True
+        if ev.direction == Gdk.ScrollDirection.SMOOTH:
+            if ev.delta_y < 0:
+                self.zoom_by(1.12, ev.x, ev.y)
+                return True
+            if ev.delta_y > 0:
+                self.zoom_by(1.0 / 1.12, ev.x, ev.y)
+                return True
+        return False
+
+
+class PhotosWindow(MuaWindow):
+    def __init__(self, app, initial_path=None):
+        super().__init__(app, title="Photos", width=1060, height=700, frameless=True, radius=10.0)
+        self.set_icon_name("folder-pictures")
+
+        self.current_folder = os.path.expanduser("~/Pictures")
+        if not os.path.isdir(self.current_folder):
+            self.current_folder = os.path.expanduser("~")
+
+        self.images = []  # list of dict: {path, name, mtime, size}
+        self.current_idx = -1
+        self.active_lens = "gallery"
+        self.sort_mode = "newest"  # "newest" | "name"
+        self.search_query = ""
+        self.info_visible = False
+        self.slideshow_active = False
+        self._slideshow_tid = 0
+        self._scan_gen = 0
+        self._thumb_widgets = {}  # path -> (FlowBoxChild, Gtk.Image)
+        self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="photos-thumb")
+
+        self._build_menus()
+        self._build_ui()
+        self._setup_dnd()
+
+        self.connect("key-press-event", self._on_key_press_photos)
+        self.connect("destroy", self._on_destroy)
+
+        if initial_path and os.path.isfile(initial_path) and _is_image_file(initial_path):
+            self.open_image_file(initial_path)
+        elif initial_path and os.path.isdir(initial_path):
+            self.load_folder(initial_path, switch_to_gallery=True)
+        else:
+            self.lens_bar.select("gallery")
+            self.load_folder(self.current_folder, switch_to_gallery=True)
+
+    def _build_menus(self):
+        self.add_menu("_Photos", [
+            ("_Open Image…", self.action_open_image, "<Control>o"),
+            ("Open _Folder…", self.action_pick_folder, "<Control><Shift>o"),
+            ("_Save Edited Copy…", self.action_save_copy, "<Control>s"),
+            None,
+            ("Set as _Wallpaper", self.action_set_wallpaper),
+            ("Move to _Trash", self.action_trash_current, "Delete"),
+            None,
+            ("_Quit", self.close, "<Control>q"),
+        ])
+        self.add_menu("_View", [
+            ("_Gallery Lens", lambda: self.lens_bar.select("gallery"), "<Control>1"),
+            ("_Viewer Lens", lambda: self.lens_bar.select("viewer"), "<Control>2"),
+            None,
+            ("Zoom _In", lambda: self.canvas.zoom_by(1.2), "<Control>plus"),
+            ("Zoom _Out", lambda: self.canvas.zoom_by(1.0 / 1.2), "<Control>minus"),
+            ("_Fit to Window", lambda: self.canvas.set_fit(), "0"),
+            ("Actual Size (_1:1)", lambda: self.canvas.set_actual_size(), "1"),
+            None,
+            ("Toggle _Slideshow", self.toggle_slideshow, "space"),
+            ("Toggle _Info / EXIF Drawer", self.toggle_info_drawer, "i"),
+        ])
+        self.add_menu("_Edit", [
+            ("Rotate _Left", lambda: self.canvas.rotate_by(-90)),
+            ("Rotate _Right", lambda: self.canvas.rotate_by(90), "r"),
+            None,
+            ("Flip _Horizontal", lambda: self.canvas.toggle_flip_h()),
+            ("Flip _Vertical", lambda: self.canvas.toggle_flip_v()),
+        ])
+
+    def _icon_btn(self, icon_name, tooltip, cb, toggle=False):
+        btn = Gtk.ToggleButton() if toggle else Gtk.Button()
+        btn.get_style_context().add_class("mua-icon-btn")
+        btn.set_tooltip_text(tooltip)
+        btn.add(Gtk.Image.new_from_icon_name(icon_name, Gtk.IconSize.BUTTON))
+        if toggle:
+            btn.connect("toggled", cb)
+        else:
+            btn.connect("clicked", lambda *_: cb())
+        return btn
+
+    def _build_ui(self):
+        self.lens_stack = Gtk.Stack()
+        self.lens_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.lens_stack.set_transition_duration(160)
+        self.content_area.pack_start(self.lens_stack, True, True, 0)
+
+        # ════════════════════════════════════════════════════════════════
+        # LENS 1: GALLERY
+        # ════════════════════════════════════════════════════════════════
+        gallery_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+
+        g_tb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        g_tb.get_style_context().add_class("photos-toolbar")
+
+        btn_folder = Gtk.Button()
+        btn_folder.get_style_context().add_class("mua-btn")
+        fb_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        fb_box.pack_start(Gtk.Image.new_from_icon_name("folder-open-symbolic", Gtk.IconSize.BUTTON), False, False, 0)
+        self.folder_btn_lbl = Gtk.Label(label="Pictures")
+        self.folder_btn_lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+        self.folder_btn_lbl.set_max_width_chars(24)
+        fb_box.pack_start(self.folder_btn_lbl, False, False, 0)
+        btn_folder.add(fb_box)
+        btn_folder.set_tooltip_text("Choose Photo Folder")
+        btn_folder.connect("clicked", lambda *_: self.action_pick_folder())
+        g_tb.pack_start(btn_folder, False, False, 0)
+
+        self.gallery_search = MuaSearchBar(placeholder="Filter photos…", on_changed=self._on_gallery_search)
+        g_tb.pack_start(self.gallery_search, True, True, 4)
+
+        self.sort_combo = Gtk.ComboBoxText()
+        self.sort_combo.append("newest", "Sort: Newest")
+        self.sort_combo.append("name", "Sort: Name")
+        self.sort_combo.set_active_id("newest")
+        self.sort_combo.connect("changed", self._on_sort_changed)
+        g_tb.pack_end(self.sort_combo, False, False, 0)
+
+        self.gallery_count_lbl = Gtk.Label(label="0 photos")
+        self.gallery_count_lbl.get_style_context().add_class("mua-dim")
+        g_tb.pack_end(self.gallery_count_lbl, False, False, 6)
+
+        gallery_page.pack_start(g_tb, False, False, 0)
+
+        self.gallery_stack = Gtk.Stack()
+        self.gallery_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+
+        g_scroll = Gtk.ScrolledWindow()
+        g_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.flowbox = Gtk.FlowBox()
+        self.flowbox.set_valign(Gtk.Align.START)
+        self.flowbox.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.flowbox.set_homogeneous(True)
+        self.flowbox.set_min_children_per_line(2)
+        self.flowbox.set_max_children_per_line(7)
+        self.flowbox.set_column_spacing(12)
+        self.flowbox.set_row_spacing(12)
+        self.flowbox.set_border_width(14)
+        g_scroll.add(self.flowbox)
+        self.gallery_stack.add_named(g_scroll, "grid")
+
+        empty_gal = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        empty_gal.set_halign(Gtk.Align.CENTER)
+        empty_gal.set_valign(Gtk.Align.CENTER)
+        ei = Gtk.Image.new_from_icon_name("folder-pictures", Gtk.IconSize.DIALOG)
+        ei.set_pixel_size(64)
+        empty_gal.pack_start(ei, False, False, 0)
+        self.empty_gal_lbl = Gtk.Label(label="No images found in this folder")
+        self.empty_gal_lbl.get_style_context().add_class("mua-title")
+        empty_gal.pack_start(self.empty_gal_lbl, False, False, 0)
+        ebtn = Gtk.Button(label="Choose Folder…")
+        ebtn.get_style_context().add_class("mua-btn")
+        ebtn.get_style_context().add_class("mua-btn-accent")
+        ebtn.set_halign(Gtk.Align.CENTER)
+        ebtn.connect("clicked", lambda *_: self.action_pick_folder())
+        empty_gal.pack_start(ebtn, False, False, 0)
+        self.gallery_stack.add_named(empty_gal, "empty")
+
+        gallery_page.pack_start(self.gallery_stack, True, True, 0)
+        self.lens_stack.add_named(gallery_page, "gallery")
+
+        # ════════════════════════════════════════════════════════════════
+        # LENS 2: VIEWER
+        # ════════════════════════════════════════════════════════════════
+        viewer_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+
+        v_tb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        v_tb.get_style_context().add_class("photos-toolbar")
+
+        self.btn_prev = self._icon_btn("go-previous-symbolic", "Previous Image (Left)", self.prev_image)
+        self.btn_next = self._icon_btn("go-next-symbolic", "Next Image (Right)", self.next_image)
+        self.viewer_pos_lbl = Gtk.Label(label="0 / 0")
+        self.viewer_pos_lbl.get_style_context().add_class("mua-dim")
+        self.viewer_pos_lbl.set_margin_start(4)
+        self.viewer_pos_lbl.set_margin_end(4)
+
+        v_tb.pack_start(self.btn_prev, False, False, 0)
+        v_tb.pack_start(self.viewer_pos_lbl, False, False, 0)
+        v_tb.pack_start(self.btn_next, False, False, 0)
+
+        v_tb.pack_start(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL), False, False, 4)
+
+        # Zoom controls
+        btn_zout = self._icon_btn("zoom-out-symbolic", "Zoom Out (-)", lambda: self.canvas.zoom_by(1.0 / 1.2))
+        self.zoom_lbl = Gtk.Label(label="100%")
+        self.zoom_lbl.set_width_chars(5)
+        btn_zin = self._icon_btn("zoom-in-symbolic", "Zoom In (+)", lambda: self.canvas.zoom_by(1.2))
+        btn_fit = self._icon_btn("zoom-fit-best-symbolic", "Fit to Window (0)", lambda: self.canvas.set_fit())
+        btn_1to1 = self._icon_btn("zoom-original-symbolic", "Actual Size 1:1 (1)", lambda: self.canvas.set_actual_size())
+
+        v_tb.pack_start(btn_zout, False, False, 0)
+        v_tb.pack_start(self.zoom_lbl, False, False, 0)
+        v_tb.pack_start(btn_zin, False, False, 0)
+        v_tb.pack_start(btn_fit, False, False, 0)
+        v_tb.pack_start(btn_1to1, False, False, 0)
+
+        v_tb.pack_start(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL), False, False, 4)
+
+        # Transform controls
+        btn_rot_l = self._icon_btn("object-rotate-left-symbolic", "Rotate Left", lambda: self.canvas.rotate_by(-90))
+        btn_rot_r = self._icon_btn("object-rotate-right-symbolic", "Rotate Right (R)", lambda: self.canvas.rotate_by(90))
+        btn_flip_h = self._icon_btn("object-flip-horizontal-symbolic", "Flip Horizontal", lambda: self.canvas.toggle_flip_h())
+        btn_flip_v = self._icon_btn("object-flip-vertical-symbolic", "Flip Vertical", lambda: self.canvas.toggle_flip_v())
+
+        v_tb.pack_start(btn_rot_l, False, False, 0)
+        v_tb.pack_start(btn_rot_r, False, False, 0)
+        v_tb.pack_start(btn_flip_h, False, False, 0)
+        v_tb.pack_start(btn_flip_v, False, False, 0)
+
+        v_tb.pack_start(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL), False, False, 4)
+
+        # Slideshow
+        self.btn_slideshow = self._icon_btn(
+            "media-playback-start-symbolic",
+            "Toggle Slideshow (Space)",
+            self._on_slideshow_toggled,
+            toggle=True,
+        )
+        v_tb.pack_start(self.btn_slideshow, False, False, 0)
+
+        self.slideshow_badge = Gtk.Label(label="Slideshow")
+        self.slideshow_badge.get_style_context().add_class("photos-badge")
+        self.slideshow_badge.set_no_show_all(True)
+        v_tb.pack_start(self.slideshow_badge, False, False, 4)
+
+        # Right side actions: Info Drawer, Trash, Wallpaper, Save Edited Copy
+        self.btn_info = self._icon_btn(
+            "dialog-information-symbolic",
+            "Info & EXIF Drawer (I)",
+            self._on_info_toggled,
+            toggle=True,
+        )
+        btn_trash = self._icon_btn("user-trash-symbolic", "Move to Trash (Delete)", self.action_trash_current)
+        btn_wall = self._icon_btn("preferences-desktop-wallpaper-symbolic", "Set as Wallpaper", self.action_set_wallpaper)
+        btn_save = self._icon_btn("document-save-as-symbolic", "Save Rotated/Edited Copy (Ctrl+S)", self.action_save_copy)
+
+        v_tb.pack_end(self.btn_info, False, False, 0)
+        v_tb.pack_end(btn_trash, False, False, 0)
+        v_tb.pack_end(btn_wall, False, False, 0)
+        v_tb.pack_end(btn_save, False, False, 0)
+
+        viewer_page.pack_start(v_tb, False, False, 0)
+
+        # Viewer body: Canvas + Toggleable Info/EXIF Drawer
+        viewer_body = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+
+        canvas_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        canvas_wrap.get_style_context().add_class("photos-canvas-bg")
+        self.canvas = InteractiveImageCanvas(on_state_changed=self._on_canvas_state_changed)
+        canvas_wrap.pack_start(self.canvas, True, True, 0)
+        viewer_body.pack_start(canvas_wrap, True, True, 0)
+
+        # Right Info / EXIF Drawer
+        self.info_revealer = Gtk.Revealer()
+        self.info_revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_LEFT)
+        self.info_revealer.set_transition_duration(180)
+        self.info_revealer.set_reveal_child(False)
+
+        drawer_scroll = Gtk.ScrolledWindow()
+        drawer_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        drawer_scroll.set_size_request(270, -1)
+        drawer_scroll.get_style_context().add_class("photos-drawer")
+
+        self.info_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        drawer_scroll.add(self.info_vbox)
+        self.info_revealer.add(drawer_scroll)
+        viewer_body.pack_end(self.info_revealer, False, False, 0)
+
+        viewer_page.pack_start(viewer_body, True, True, 0)
+        self.lens_stack.add_named(viewer_page, "viewer")
+
+        # ── Bottom MuaLensBar ──
+        self.lens_bar = MuaLensBar(
+            lenses=[
+                ("gallery", "Gallery", "view-grid-symbolic"),
+                ("viewer", "Viewer", "image-x-generic-symbolic"),
+            ],
+            on_select=self._on_lens_selected,
+            show_labels=True,
+        )
+        self.set_lens_bar(self.lens_bar)
+
+    def _setup_dnd(self):
+        self.drag_dest_set(
+            Gtk.DestDefaults.ALL,
+            [Gtk.TargetEntry.new("text/uri-list", 0, 0)],
+            Gdk.DragAction.COPY,
+        )
+        self.connect("drag-data-received", self._on_drag_data_received)
+
+    def _on_drag_data_received(self, _widget, _ctx, _x, _y, data, _info, _time):
+        uris = data.get_uris()
+        if not uris:
+            return
+        path = _uri_to_path(uris[0])
+        if os.path.isdir(path):
+            self.load_folder(path, switch_to_gallery=True)
+        elif _is_image_file(path):
+            self.open_image_file(path)
+
+    def _on_lens_selected(self, lid):
+        self.active_lens = lid
+        self.lens_stack.set_visible_child_name(lid)
+        if lid != "viewer" and self.slideshow_active:
+            self.btn_slideshow.set_active(False)
+        if lid == "viewer" and self.current_idx < 0 and self.images:
+            self.view_index(0)
+
+    def load_folder(self, folder_path, target_file=None, switch_to_gallery=False):
+        folder_path = os.path.abspath(os.path.expanduser(folder_path))
+        if not os.path.isdir(folder_path):
+            self.show_toast("Folder not found")
+            return
+
+        self.current_folder = folder_path
+        self.folder_btn_lbl.set_text(os.path.basename(folder_path) or folder_path)
+        self._scan_gen += 1
+        gen = self._scan_gen
+
+        if switch_to_gallery:
+            self.lens_bar.select("gallery")
+
+        def _scan():
+            found = []
+            try:
+                for entry in os.scandir(folder_path):
+                    if gen != self._scan_gen:
+                        return
+                    if not entry.is_file():
+                        continue
+                    _, ext = os.path.splitext(entry.name)
+                    if ext.lower() not in IMAGE_EXTS:
+                        continue
+                    try:
+                        st = entry.stat()
+                        found.append(
+                            {
+                                "path": entry.path,
+                                "name": entry.name,
+                                "mtime": st.st_mtime,
+                                "size": st.st_size,
+                            }
+                        )
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+            GLib.idle_add(self._on_folder_scanned, gen, found, target_file)
+
+        self._executor.submit(_scan)
+
+    def _sort_images(self):
+        if self.sort_mode == "name":
+            self.images.sort(key=lambda it: it["name"].lower())
+        else:
+            self.images.sort(key=lambda it: (-it["mtime"], it["name"].lower()))
+
+    def _on_folder_scanned(self, gen, items, target_file=None):
+        if gen != self._scan_gen:
+            return False
+
+        self.images = items
+        self._sort_images()
+        self._rebuild_gallery_grid(gen)
+
+        if target_file:
+            target_abs = os.path.abspath(target_file)
+            idx = next((i for i, it in enumerate(self.images) if os.path.abspath(it["path"]) == target_abs), -1)
+            if idx >= 0:
+                self.view_index(idx)
+                self.lens_bar.select("viewer")
+        elif self.active_lens == "viewer" and self.images:
+            self.view_index(min(max(0, self.current_idx), len(self.images) - 1))
+
+        return False
+
+    def _rebuild_gallery_grid(self, gen):
+        for child in self.flowbox.get_children():
+            self.flowbox.remove(child)
+        self._thumb_widgets.clear()
+
+        self.gallery_count_lbl.set_text(f"{len(self.images)} photo{'s' if len(self.images) != 1 else ''}")
+
+        if not self.images:
+            self.gallery_stack.set_visible_child_name("empty")
+            return
+
+        self.gallery_stack.set_visible_child_name("grid")
+        q = self.search_query.strip().lower()
+
+        for idx, item in enumerate(self.images):
+            btn = Gtk.Button()
+            btn.get_style_context().add_class("photos-thumb-card")
+            btn.set_size_request(186, 166)
+
+            vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            vb.set_halign(Gtk.Align.CENTER)
+            vb.set_valign(Gtk.Align.CENTER)
+
+            img = Gtk.Image.new_from_icon_name("image-x-generic-symbolic", Gtk.IconSize.DIALOG)
+            img.set_size_request(172, 128)
+            vb.pack_start(img, False, False, 0)
+
+            lbl = Gtk.Label(label=item["name"])
+            lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            lbl.set_max_width_chars(20)
+            vb.pack_start(lbl, False, False, 0)
+
+            btn.add(vb)
+            btn.connect("clicked", lambda _b, p=item["path"]: self._open_from_gallery(p))
+
+            self.flowbox.add(btn)
+            fb_child = btn.get_parent()
+            fb_child.photo_name_lower = item["name"].lower()
+            if q and q not in fb_child.photo_name_lower:
+                fb_child.set_visible(False)
+
+            self._thumb_widgets[item["path"]] = (fb_child, img)
+
+        self.flowbox.show_all()
+        if q:
+            self._apply_gallery_filter()
+
+        # Async thumbnail generation
+        paths = [it["path"] for it in self.images]
+
+        def _gen_thumbs():
+            for p in paths:
+                if gen != self._scan_gen:
+                    return
+                pb = _make_rounded_thumbnail(p)
+                if gen != self._scan_gen:
+                    return
+                if pb is not None:
+                    GLib.idle_add(self._set_gallery_thumb, gen, p, pb)
+
+        self._executor.submit(_gen_thumbs)
+
+    def _set_gallery_thumb(self, gen, path, pixbuf):
+        if gen != self._scan_gen:
+            return False
+        entry = self._thumb_widgets.get(path)
+        if entry is not None:
+            _child, img = entry
+            img.set_from_pixbuf(pixbuf)
+        return False
+
+    def _on_gallery_search(self, text):
+        self.search_query = text or ""
+        self._apply_gallery_filter()
+
+    def _apply_gallery_filter(self):
+        q = self.search_query.strip().lower()
+        visible_count = 0
+        for child in self.flowbox.get_children():
+            name_low = getattr(child, "photo_name_lower", "")
+            vis = (not q) or (q in name_low)
+            child.set_visible(vis)
+            if vis:
+                visible_count += 1
+        self.gallery_count_lbl.set_text(f"{visible_count} photo{'s' if visible_count != 1 else ''}")
+
+    def _on_sort_changed(self, combo):
+        new_mode = combo.get_active_id() or "newest"
+        if new_mode == self.sort_mode:
+            return
+        self.sort_mode = new_mode
+        cur_path = self.images[self.current_idx]["path"] if 0 <= self.current_idx < len(self.images) else None
+        self._sort_images()
+        if cur_path:
+            self.current_idx = next((i for i, it in enumerate(self.images) if it["path"] == cur_path), -1)
+        self._scan_gen += 1
+        self._rebuild_gallery_grid(self._scan_gen)
+
+    def _open_from_gallery(self, path):
+        idx = next((i for i, it in enumerate(self.images) if it["path"] == path), -1)
+        if idx >= 0:
+            self.view_index(idx)
+            self.lens_bar.select("viewer")
+
+    def open_image_file(self, path):
+        path = _uri_to_path(path)
+        if not path or not os.path.isfile(path):
+            self.show_toast("Image file not found")
+            return
+        folder = os.path.dirname(path)
+        self.lens_bar.select("viewer")
+        # Immediately display image while sibling folder scans in background
+        self._load_pixbuf_into_viewer(path)
+        self.load_folder(folder, target_file=path, switch_to_gallery=False)
+
+    def _load_pixbuf_into_viewer(self, path):
+        try:
+            pb = GdkPixbuf.Pixbuf.new_from_file(path)
+            try:
+                pb = pb.apply_embedded_orientation()
+            except Exception:
+                pass
+            self.canvas.set_pixbuf(pb)
+        except Exception as exc:
+            self.canvas.set_pixbuf(None)
+            self.show_toast(f"Could not load image: {exc}", 3200)
+            return
+
+        base = os.path.basename(path)
+        self.set_title(f"{base} — Photos")
+        if getattr(self, "title_label", None) is not None:
+            self.title_label.set_text(f"{base} — Photos")
+        self._populate_info_drawer(path, pb)
+
+    def view_index(self, idx):
+        if not self.images:
+            self.current_idx = -1
+            self.canvas.set_pixbuf(None)
+            self.viewer_pos_lbl.set_text("0 / 0")
+            self._populate_info_drawer(None, None)
+            return
+
+        idx = idx % len(self.images)
+        self.current_idx = idx
+        item = self.images[idx]
+        self.viewer_pos_lbl.set_text(f"{idx + 1} / {len(self.images)}")
+        self._load_pixbuf_into_viewer(item["path"])
+
+    def prev_image(self):
+        if self.images:
+            self.view_index(self.current_idx - 1)
+
+    def next_image(self):
+        if self.images:
+            self.view_index(self.current_idx + 1)
+
+    def _on_canvas_state_changed(self):
+        pct = int(round(self.canvas.get_effective_zoom() * 100))
+        self.zoom_lbl.set_text(f"{pct}%")
+
+    def toggle_slideshow(self):
+        if self.active_lens != "viewer" or not self.images:
+            return
+        self.btn_slideshow.set_active(not self.btn_slideshow.get_active())
+
+    def _on_slideshow_toggled(self, btn):
+        active = btn.get_active()
+        self.slideshow_active = active
+        if self._slideshow_tid:
+            GLib.source_remove(self._slideshow_tid)
+            self._slideshow_tid = 0
+        if active and self.images:
+            btn.set_image(Gtk.Image.new_from_icon_name("media-playback-pause-symbolic", Gtk.IconSize.BUTTON))
+            self.slideshow_badge.show()
+            self._slideshow_tid = GLib.timeout_add(3500, self._slideshow_tick)
+            self.show_toast("Slideshow started", 1400)
+        else:
+            btn.set_image(Gtk.Image.new_from_icon_name("media-playback-start-symbolic", Gtk.IconSize.BUTTON))
+            self.slideshow_badge.hide()
+
+    def _slideshow_tick(self):
+        if not self.slideshow_active or self.active_lens != "viewer" or not self.images:
+            self._slideshow_tid = 0
+            return False
+        self.next_image()
+        return True
+
+    def toggle_info_drawer(self):
+        self.btn_info.set_active(not self.btn_info.get_active())
+
+    def _on_info_toggled(self, btn):
+        self.info_visible = btn.get_active()
+        self.info_revealer.set_reveal_child(self.info_visible)
+
+    def _populate_info_drawer(self, path, pixbuf):
+        for child in self.info_vbox.get_children():
+            self.info_vbox.remove(child)
+
+        hdr = Gtk.Label(label="Image Details", xalign=0)
+        hdr.get_style_context().add_class("mua-section-title")
+        self.info_vbox.pack_start(hdr, False, False, 0)
+
+        if not path or pixbuf is None:
+            empty = Gtk.Label(label="No image selected", xalign=0)
+            empty.get_style_context().add_class("mua-dim")
+            self.info_vbox.pack_start(empty, False, False, 0)
+            self.info_vbox.show_all()
+            return
+
+        w, h = pixbuf.get_width(), pixbuf.get_height()
+        mp = (w * h) / 1_000_000.0
+        _, ext = os.path.splitext(path)
+        fmt = ext.lstrip(".").upper() or "IMAGE"
+        try:
+            st = os.stat(path)
+            fsize = _fmt_size(st.st_size)
+            mtime = datetime.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M")
+        except OSError:
+            fsize = "Unknown"
+            mtime = "Unknown"
+
+        rows = [
+            ("File Name", os.path.basename(path)),
+            ("Dimensions", f"{w} × {h} px ({mp:.1f} MP)"),
+            ("Format", fmt),
+            ("File Size", fsize),
+            ("Modified", mtime),
+            ("Folder", os.path.dirname(path)),
+        ]
+
+        card = MuaGlassCard(spacing=8)
+        for k, v in rows:
+            blk = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+            kl = Gtk.Label(label=k, xalign=0)
+            kl.get_style_context().add_class("photos-info-key")
+            vl = Gtk.Label(label=v, xalign=0)
+            vl.set_line_wrap(True)
+            vl.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            vl.set_selectable(True)
+            vl.get_style_context().add_class("photos-info-val")
+            blk.pack_start(kl, False, False, 0)
+            blk.pack_start(vl, False, False, 0)
+            card.pack_start(blk, False, False, 0)
+        self.info_vbox.pack_start(card, False, False, 0)
+
+        exif_rows = _read_exif_info(path)
+        if exif_rows:
+            ehdr = Gtk.Label(label="Camera / EXIF", xalign=0)
+            ehdr.get_style_context().add_class("mua-section-title")
+            self.info_vbox.pack_start(ehdr, False, False, 4)
+
+            ecard = MuaGlassCard(spacing=6)
+            for k, v in exif_rows:
+                blk = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+                kl = Gtk.Label(label=k, xalign=0)
+                kl.get_style_context().add_class("photos-info-key")
+                vl = Gtk.Label(label=v, xalign=0)
+                vl.set_line_wrap(True)
+                vl.get_style_context().add_class("photos-info-val")
+                blk.pack_start(kl, False, False, 0)
+                blk.pack_start(vl, False, False, 0)
+                ecard.pack_start(blk, False, False, 0)
+            self.info_vbox.pack_start(ecard, False, False, 0)
+
+        self.info_vbox.show_all()
+
+    def action_open_image(self):
+        dlg = Gtk.FileChooserDialog(
+            title="Open Image",
+            transient_for=self,
+            action=Gtk.FileChooserAction.OPEN,
+        )
+        dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_OPEN, Gtk.ResponseType.OK)
+        flt = Gtk.FileFilter()
+        flt.set_name("Images")
+        flt.add_pixbuf_formats()
+        dlg.add_filter(flt)
+        dlg.set_current_folder(self.current_folder)
+        resp = dlg.run()
+        fname = dlg.get_filename()
+        dlg.destroy()
+        if resp == Gtk.ResponseType.OK and fname:
+            self.open_image_file(fname)
+
+    def action_pick_folder(self):
+        dlg = Gtk.FileChooserDialog(
+            title="Choose Photo Folder",
+            transient_for=self,
+            action=Gtk.FileChooserAction.SELECT_FOLDER,
+        )
+        dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_OPEN, Gtk.ResponseType.OK)
+        dlg.set_current_folder(self.current_folder)
+        resp = dlg.run()
+        folder = dlg.get_filename()
+        dlg.destroy()
+        if resp == Gtk.ResponseType.OK and folder:
+            self.load_folder(folder, switch_to_gallery=True)
+
+    def action_set_wallpaper(self):
+        if not (0 <= self.current_idx < len(self.images)):
+            self.show_toast("No image selected")
+            return
+        path = self.images[self.current_idx]["path"]
+        uri = Gio.File.new_for_path(path).get_uri()
+        ok = False
+        try:
+            gs = Gio.Settings.new("org.gnome.desktop.background")
+            gs.set_string("picture-uri", uri)
+            if "picture-uri-dark" in gs.list_keys():
+                gs.set_string("picture-uri-dark", uri)
+            ok = True
+        except Exception:
+            try:
+                subprocess.run(
+                    ["gsettings", "set", "org.gnome.desktop.background", "picture-uri", uri],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                ok = True
+            except Exception:
+                pass
+        if ok:
+            self.show_toast("Desktop wallpaper updated")
+        else:
+            self.show_toast("Could not update desktop wallpaper")
+
+    def action_trash_current(self):
+        if not (0 <= self.current_idx < len(self.images)):
+            return
+        item = self.images[self.current_idx]
+        path = item["path"]
+        name = item["name"]
+
+        def _do_trash():
+            try:
+                Gio.File.new_for_path(path).trash(None)
+            except Exception as exc:
+                self.show_toast(f"Trash failed: {exc}", 3000)
+                return
+
+            del self.images[self.current_idx]
+            self.show_toast(f"Moved “{name}” to Trash")
+            self._scan_gen += 1
+            self._rebuild_gallery_grid(self._scan_gen)
+            if self.images:
+                self.view_index(min(self.current_idx, len(self.images) - 1))
+            else:
+                self.current_idx = -1
+                self.canvas.set_pixbuf(None)
+                self.viewer_pos_lbl.set_text("0 / 0")
+                self._populate_info_drawer(None, None)
+
+        MuaDialog(
+            self,
+            self.chameleon,
+            "Move to Trash?",
+            f"Move “{name}” to the Trash? You can restore it later from Files.",
+            [
+                ("Cancel", "window-close-symbolic", None),
+                ("Move to Trash", "user-trash-symbolic", _do_trash),
+            ],
+        )
+
+    def action_save_copy(self):
+        pb = self.canvas.get_transformed_pixbuf()
+        if pb is None or not (0 <= self.current_idx < len(self.images)):
+            self.show_toast("No image loaded to save")
+            return
+
+        orig = self.images[self.current_idx]["path"]
+        stem, ext = os.path.splitext(os.path.basename(orig))
+        suggested_ext = ext.lower() if ext.lower() in (".png", ".jpg", ".jpeg", ".bmp") else ".png"
+
+        dlg = Gtk.FileChooserDialog(
+            title="Save Edited Copy",
+            transient_for=self,
+            action=Gtk.FileChooserAction.SAVE,
+        )
+        dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_SAVE, Gtk.ResponseType.OK)
+        dlg.set_do_overwrite_confirmation(True)
+        dlg.set_current_folder(os.path.dirname(orig))
+        dlg.set_current_name(f"{stem}_edited{suggested_ext}")
+        resp = dlg.run()
+        out_path = dlg.get_filename()
+        dlg.destroy()
+
+        if resp != Gtk.ResponseType.OK or not out_path:
+            return
+
+        _, out_ext = os.path.splitext(out_path)
+        out_ext = out_ext.lower()
+        fmt = "jpeg" if out_ext in (".jpg", ".jpeg") else ("bmp" if out_ext == ".bmp" else "png")
+        try:
+            pb.savev(out_path, fmt, [], [])
+            self.show_toast(f"Saved {os.path.basename(out_path)}")
+            if os.path.dirname(os.path.abspath(out_path)) == self.current_folder:
+                self.load_folder(self.current_folder, target_file=out_path, switch_to_gallery=False)
+        except Exception as exc:
+            self.show_toast(f"Save failed: {exc}", 3200)
+
+    def _on_key_press_photos(self, _widget, ev):
+        focus = self.get_focus()
+        in_entry = isinstance(focus, Gtk.Entry)
+        ctrl = bool(ev.state & Gdk.ModifierType.CONTROL_MASK)
+        shift = bool(ev.state & Gdk.ModifierType.SHIFT_MASK)
+
+        if ctrl and ev.keyval in (Gdk.KEY_q, Gdk.KEY_Q):
+            self.close()
+            return True
+        if ctrl and ev.keyval in (Gdk.KEY_o, Gdk.KEY_O):
+            if shift:
+                self.action_pick_folder()
+            else:
+                self.action_open_image()
+            return True
+        if ctrl and ev.keyval in (Gdk.KEY_s, Gdk.KEY_S):
+            self.action_save_copy()
+            return True
+
+        if in_entry:
+            if ev.keyval == Gdk.KEY_Escape:
+                self.gallery_search.entry.set_text("")
+                self.flowbox.grab_focus()
+                return True
+            return False
+
+        if ev.keyval == Gdk.KEY_Left:
+            if self.active_lens == "viewer":
+                self.prev_image()
+                return True
+        if ev.keyval == Gdk.KEY_Right:
+            if self.active_lens == "viewer":
+                self.next_image()
+                return True
+        if ev.keyval in (Gdk.KEY_plus, Gdk.KEY_equal, Gdk.KEY_KP_Add):
+            if self.active_lens == "viewer":
+                self.canvas.zoom_by(1.2)
+                return True
+        if ev.keyval in (Gdk.KEY_minus, Gdk.KEY_KP_Subtract):
+            if self.active_lens == "viewer":
+                self.canvas.zoom_by(1.0 / 1.2)
+                return True
+        if ev.keyval == Gdk.KEY_0:
+            if self.active_lens == "viewer":
+                self.canvas.set_fit()
+                return True
+        if ev.keyval == Gdk.KEY_1 and not ctrl:
+            if self.active_lens == "viewer":
+                self.canvas.set_actual_size()
+                return True
+        if ev.keyval in (Gdk.KEY_r, Gdk.KEY_R):
+            if self.active_lens == "viewer":
+                self.canvas.rotate_by(-90 if shift else 90)
+                return True
+        if ev.keyval in (Gdk.KEY_f, Gdk.KEY_F):
+            self.toggle_maximize()
+            return True
+        if ev.keyval == Gdk.KEY_Delete:
+            if self.active_lens == "viewer":
+                self.action_trash_current()
+                return True
+        if ev.keyval == Gdk.KEY_space:
+            if self.active_lens == "viewer":
+                self.toggle_slideshow()
+                return True
+        if ev.keyval in (Gdk.KEY_i, Gdk.KEY_I):
+            if self.active_lens == "viewer":
+                self.toggle_info_drawer()
+                return True
+        if ev.keyval == Gdk.KEY_Escape and self.slideshow_active:
+            self.btn_slideshow.set_active(False)
+            return True
+        return False
+
+    def _on_destroy(self, _w):
+        self._scan_gen += 1
+        if self._slideshow_tid:
+            GLib.source_remove(self._slideshow_tid)
+            self._slideshow_tid = 0
+        self._executor.shutdown(wait=False, cancel_futures=True)
+
+
+class PhotosApp(MuaApplication):
+    def __init__(self, initial_path=None):
+        super().__init__("org.unity78.Photos")
+        self._initial_path = initial_path
+
+    def do_startup(self):
+        super().do_startup()
+        _install_photos_css()
+
+    def do_activate(self):
+        win = self.get_active_window()
+        if win is None:
+            win = PhotosWindow(self, self._initial_path)
+            win.show_all()
+        else:
+            if self._initial_path:
+                if os.path.isdir(self._initial_path):
+                    win.load_folder(self._initial_path, switch_to_gallery=True)
+                elif _is_image_file(self._initial_path):
+                    win.open_image_file(self._initial_path)
+            win.present()
+
+
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith("-")]
+    initial = _uri_to_path(args[0]) if args else None
+    app = PhotosApp(initial)
+    return app.run([])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1504,7 +1504,7 @@ class SettingsWindow(MuaWindow):
             def _worker():
                 try:
                     subprocess.run(
-                        ["/usr/bin/python3", script, "--accent", accent_hex, user_icons],
+                        ["/usr/bin/python3", script, "--accent", accent_hex, "--tone", str(self.tweak.get("icon_tone", "auto")), user_icons],
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         timeout=8,
@@ -1566,6 +1566,40 @@ class SettingsWindow(MuaWindow):
             _toggle_mua_glass,
         )
         acc_card.pack_start(self._mua_glass_sw, False, False, 0)
+
+        cur_tone = str(self.tweak.get("icon_tone", "auto")).strip().lower()
+
+        def _set_tone(tone):
+            self._save_tweak("icon_tone", tone)
+            _sync_accent_icons_async(self.chameleon.accent_hex)
+            self.show_toast(f"App logo tone → {tone.capitalize()}", 1600)
+
+        def _tone_auto(v):
+            if v:
+                _set_tone("auto")
+            elif str(self.tweak.get("icon_tone", "auto")) == "auto":
+                _set_tone("light")
+            self._tone_dark_sw.set_sensitive(not v)
+
+        def _tone_dark(v):
+            if not self._tone_auto_sw.switch.get_active():
+                _set_tone("dark" if v else "light")
+
+        self._tone_auto_sw = MuaSwitchRow(
+            "Automatic Logo Tone",
+            "Flat monochrome app logos switch between white and black to stay visible on the current theme",
+            cur_tone == "auto",
+            _tone_auto,
+        )
+        self._tone_dark_sw = MuaSwitchRow(
+            "Black App Logos",
+            "Use black logos instead of white (for light themes and bright wallpapers)",
+            cur_tone == "dark",
+            _tone_dark,
+        )
+        self._tone_dark_sw.set_sensitive(cur_tone != "auto")
+        acc_card.pack_start(self._tone_auto_sw, False, False, 0)
+        acc_card.pack_start(self._tone_dark_sw, False, False, 0)
 
         # Curated color swatches + custom color picker
         sw_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -2707,21 +2741,484 @@ class SettingsWindow(MuaWindow):
             c.pack_start(MuaComboRow("Clock Format", [("12-hour", "12-Hour (AM/PM)"), ("24-hour", "24-Hour")], cur_fmt, on_change=lambda v: self.dt_s.set_string("time-format", v)), False, False, 0)
         return c
 
+    def _call_osk_dbus(self, method, variant=None):
+        def _worker():
+            try:
+                bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+                bus.call_sync(
+                    "org.unity78.OSK",
+                    "/org/unity78/OSK",
+                    "org.unity78.OSK",
+                    method,
+                    variant,
+                    None,
+                    Gio.DBusCallFlags.NONE,
+                    1500,
+                    None,
+                )
+            except Exception:
+                try:
+                    subprocess.run(["systemctl", "--user", "start", "unity-78-osk.service"],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, check=False)
+                    time.sleep(0.5)
+                    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+                    bus.call_sync(
+                        "org.unity78.OSK", "/org/unity78/OSK", "org.unity78.OSK",
+                        method, variant, None, Gio.DBusCallFlags.NONE, 1500, None,
+                    )
+                except Exception:
+                    pass
+        threading.Thread(target=_worker, daemon=True).start()
+
     def _build_a11y(self):
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+
         c = MuaGlassCard(spacing=10)
         c.pack_start(MuaSectionHeader("Universal Access", "preferences-desktop-accessibility"), False, False, 0)
         if self.a11y_s:
             c.pack_start(MuaSwitchRow("High Contrast", "Increase UI border and text contrast", self.a11y_s.get_boolean("high-contrast"), lambda v: self.a11y_s.set_boolean("high-contrast", v)), False, False, 0)
         if self.iface_s:
             c.pack_start(MuaSwitchRow("Large Text", "Scale system typography to 1.25×", self.iface_s.get_double("text-scaling-factor") > 1.15, lambda v: self.iface_s.set_double("text-scaling-factor", 1.25 if v else 1.0)), False, False, 0)
-        return c
+        vb.pack_start(c, False, False, 0)
+
+        # MUA On-Screen Keyboard (Unity Desktop Component)
+        osk_card = MuaGlassCard(spacing=10)
+        osk_card.pack_start(MuaSectionHeader("On-Screen Keyboard (MUA Desktop Component)", "preferences-desktop-keyboard"), False, False, 0)
+        osk_enabled = str(self.tweak.get("osk_enabled", "false")).strip().lower() in ("true", "1", "yes", "on")
+        osk_size = str(self.tweak.get("osk_size", "standard")).strip().lower()
+        if osk_size not in ("compact", "standard", "large"):
+            osk_size = "standard"
+
+        def _toggle_osk(val):
+            self._save_tweak("osk_enabled", "true" if val else "false")
+            try:
+                gs = Gio.Settings.new("org.gnome.desktop.a11y.applications")
+                gs.set_boolean("screen-keyboard-enabled", bool(val))
+            except Exception:
+                pass
+            self._call_osk_dbus("SetEnabled", GLib.Variant("(b)", (bool(val),)))
+            self.show_toast("On-Screen Keyboard enabled" if val else "On-Screen Keyboard disabled", 1800)
+
+        def _change_osk_size(sz):
+            self._save_tweak("osk_size", sz)
+            self._call_osk_dbus("SetSize", GLib.Variant("(s)", (sz,)))
+            self.show_toast(f"Keyboard size → {sz.title()}", 1500)
+
+        osk_card.pack_start(MuaSwitchRow(
+            "Enable On-Screen Keyboard",
+            "Docked Unity Chameleon glass keyboard component (resizable via top drag bar; never steals window focus)",
+            osk_enabled,
+            _toggle_osk,
+        ), False, False, 0)
+        osk_card.pack_start(MuaComboRow(
+            "Keyboard Height Preset",
+            [("compact", "Compact (220 px)"), ("standard", "Standard (285 px)"), ("large", "Large (350 px)")],
+            osk_size,
+            subtitle="You can also drag the keyboard's top handle to resize freely",
+            on_change=_change_osk_size,
+        ), False, False, 0)
+
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        b_toggle = Gtk.Button(label="Show / Hide Keyboard Now")
+        b_toggle.get_style_context().add_class("mua-btn")
+        b_toggle.get_style_context().add_class("mua-btn-accent")
+        b_toggle.connect("clicked", lambda *_: self._call_osk_dbus("Toggle"))
+        btn_row.pack_start(b_toggle, False, False, 0)
+        osk_card.pack_start(btn_row, False, False, 2)
+        vb.pack_start(osk_card, False, False, 0)
+        return vb
 
     def _build_users(self):
-        c = MuaGlassCard(spacing=10)
-        c.pack_start(MuaSectionHeader("Users & Device Identity", "preferences-system-users"), False, False, 0)
-        c.pack_start(Gtk.Label(label=f"Current User: {os.environ.get('USER', 'user')}", xalign=0), False, False, 0)
-        c.pack_start(Gtk.Label(label=f"Device Hostname: {socket.gethostname()}", xalign=0), False, False, 0)
-        return c
+        import pwd
+        import grp
+
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        username = os.environ.get("USER") or pwd.getpwuid(os.getuid()).pw_name
+        uid = os.getuid()
+        pw = pwd.getpwuid(uid)
+        real_name = (pw.pw_gecos.split(",")[0] if pw.pw_gecos else "") or username
+        profile_path = os.path.join(os.path.expanduser("~/.config/unity-7.8"), "profile.json")
+        prof_data = {}
+        if os.path.isfile(profile_path):
+            try:
+                prof_data = json.load(open(profile_path, encoding="utf-8"))
+            except Exception:
+                prof_data = {}
+
+        # Read AccountsService D-Bus properties if available
+        acct_path = f"/org/freedesktop/Accounts/User{uid}"
+        acct_email = str(prof_data.get("email", ""))
+        acct_icon = os.path.expanduser("~/.face") if os.path.isfile(os.path.expanduser("~/.face")) else ""
+        acct_autologin = False
+        try:
+            sys_bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+            props = sys_bus.call_sync(
+                "org.freedesktop.Accounts", acct_path,
+                "org.freedesktop.DBus.Properties", "GetAll",
+                GLib.Variant("(s)", ("org.freedesktop.Accounts.User",)),
+                None, Gio.DBusCallFlags.NONE, 1200, None,
+            ).unpack()[0]
+            if props.get("RealName"):
+                real_name = str(props["RealName"])
+            if props.get("Email") and not acct_email:
+                acct_email = str(props["Email"])
+            if props.get("IconFile") and os.path.isfile(str(props["IconFile"])):
+                acct_icon = str(props["IconFile"])
+            acct_autologin = bool(props.get("AutomaticLogin", False))
+        except Exception:
+            pass
+
+        is_admin = False
+        for gname in ("sudo", "wheel", "admin"):
+            try:
+                if username in grp.getgrnam(gname).gr_mem:
+                    is_admin = True
+                    break
+            except KeyError:
+                pass
+
+        def _save_prof_json(k, v):
+            prof_data[k] = v
+            try:
+                os.makedirs(os.path.dirname(profile_path), exist_ok=True)
+                with open(profile_path, "w", encoding="utf-8") as f:
+                    json.dump(prof_data, f, indent=2)
+            except Exception:
+                pass
+
+        def _acct_call(method, variant, on_ok=None, on_err=None):
+            def _w():
+                try:
+                    sb = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+                    sb.call_sync(
+                        "org.freedesktop.Accounts", acct_path,
+                        "org.freedesktop.Accounts.User", method,
+                        variant, None, Gio.DBusCallFlags.ALLOW_INTERACTIVE_AUTHORIZATION, 15000, None,
+                    )
+                    if on_ok:
+                        GLib.idle_add(on_ok)
+                except Exception as exc:
+                    if on_err:
+                        GLib.idle_add(on_err, str(exc))
+            threading.Thread(target=_w, daemon=True).start()
+
+        # --- Card 1: User Profile Identity & Avatar ---
+        card = MuaGlassCard(spacing=12)
+        card.pack_start(MuaSectionHeader("User Profile & Account", "preferences-system-users"), False, False, 0)
+
+        top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+        avatar_img = Gtk.Image()
+
+        def _load_avatar(path):
+            if path and os.path.isfile(path):
+                try:
+                    pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, 72, 72, True)
+                    avatar_img.set_from_pixbuf(pb)
+                    return
+                except Exception:
+                    pass
+            avatar_img.set_from_icon_name("avatar-default-symbolic", Gtk.IconSize.DIALOG)
+            avatar_img.set_pixel_size(64)
+
+        _load_avatar(acct_icon)
+        top_row.pack_start(avatar_img, False, False, 0)
+
+        id_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        id_col.set_valign(Gtk.Align.CENTER)
+        name_hdr = Gtk.Label(xalign=0)
+        name_hdr.set_markup(f"<span size='large'><b>{GLib.markup_escape_text(real_name)}</b></span>")
+        id_col.pack_start(name_hdr, False, False, 0)
+        sub_hdr = Gtk.Label(xalign=0)
+        sub_hdr.get_style_context().add_class("mua-dim")
+        sub_hdr.set_text(f"@{username}  •  {'Administrator' if is_admin else 'Standard User'}  •  {socket.gethostname()}")
+        id_col.pack_start(sub_hdr, False, False, 0)
+
+        av_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        av_btns.set_margin_top(4)
+        btn_pic = Gtk.Button(label="Change Picture…")
+        btn_pic.get_style_context().add_class("mua-btn")
+
+        def _pick_avatar(_b):
+            dlg = Gtk.FileChooserDialog(
+                title="Choose Profile Picture", parent=self, action=Gtk.FileChooserAction.OPEN
+            )
+            dlg.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_Select", Gtk.ResponseType.OK)
+            flt = Gtk.FileFilter()
+            flt.set_name("Images (PNG, JPEG, WebP)")
+            flt.add_mime_type("image/png")
+            flt.add_mime_type("image/jpeg")
+            flt.add_mime_type("image/webp")
+            dlg.add_filter(flt)
+            if dlg.run() == Gtk.ResponseType.OK:
+                src = dlg.get_filename()
+                if src and os.path.isfile(src):
+                    dst = os.path.expanduser("~/.face")
+                    try:
+                        pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(src, 256, 256, True)
+                        pb.savev(dst, "png", [], [])
+                        _load_avatar(dst)
+                        _save_prof_json("avatar", dst)
+                        _acct_call("SetIconFile", GLib.Variant("(s)", (dst,)))
+                        self.show_toast("Profile picture updated", 1800)
+                    except Exception as exc:
+                        self.show_toast(f"Failed to set picture: {exc}", 2400)
+            dlg.destroy()
+
+        btn_pic.connect("clicked", _pick_avatar)
+        av_btns.pack_start(btn_pic, False, False, 0)
+
+        btn_rm_pic = Gtk.Button(label="Remove")
+        btn_rm_pic.get_style_context().add_class("mua-btn")
+
+        def _rm_avatar(_b):
+            try:
+                p = os.path.expanduser("~/.face")
+                if os.path.isfile(p):
+                    os.unlink(p)
+            except Exception:
+                pass
+            _load_avatar("")
+            _save_prof_json("avatar", "")
+            _acct_call("SetIconFile", GLib.Variant("(s)", ("",)))
+            self.show_toast("Profile picture removed", 1600)
+
+        btn_rm_pic.connect("clicked", _rm_avatar)
+        av_btns.pack_start(btn_rm_pic, False, False, 0)
+        id_col.pack_start(av_btns, False, False, 0)
+        top_row.pack_start(id_col, True, True, 0)
+        card.pack_start(top_row, False, False, 4)
+
+        # Full Name row
+        fn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        fn_lbl = Gtk.Label(label="Full Name", xalign=0)
+        fn_lbl.set_width_chars(16)
+        fn_lbl.get_style_context().add_class("mua-dim")
+        fn_entry = Gtk.Entry()
+        fn_entry.set_text(real_name)
+        fn_btn = Gtk.Button(label="Save")
+        fn_btn.get_style_context().add_class("mua-btn")
+
+        def _save_name(*_):
+            nv = fn_entry.get_text().strip()
+            if not nv:
+                return
+            name_hdr.set_markup(f"<span size='large'><b>{GLib.markup_escape_text(nv)}</b></span>")
+            _save_prof_json("real_name", nv)
+            _acct_call(
+                "SetRealName", GLib.Variant("(s)", (nv,)),
+                on_ok=lambda: self.show_toast("Display name saved", 1800),
+                on_err=lambda _e: self.show_toast("Saved locally (AccountsService declined)", 2200),
+            )
+
+        fn_btn.connect("clicked", _save_name)
+        fn_entry.connect("activate", _save_name)
+        fn_row.pack_start(fn_lbl, False, False, 0)
+        fn_row.pack_start(fn_entry, True, True, 0)
+        fn_row.pack_start(fn_btn, False, False, 0)
+        card.pack_start(fn_row, False, False, 0)
+
+        # Email row
+        em_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        em_lbl = Gtk.Label(label="Email Address", xalign=0)
+        em_lbl.set_width_chars(16)
+        em_lbl.get_style_context().add_class("mua-dim")
+        em_entry = Gtk.Entry()
+        em_entry.set_placeholder_text("name@example.com")
+        em_entry.set_text(acct_email)
+        em_btn = Gtk.Button(label="Save")
+        em_btn.get_style_context().add_class("mua-btn")
+
+        def _save_email(*_):
+            ev = em_entry.get_text().strip()
+            _save_prof_json("email", ev)
+            _acct_call(
+                "SetEmail", GLib.Variant("(s)", (ev,)),
+                on_ok=lambda: self.show_toast("Email saved to profile", 1800),
+                on_err=lambda _e: self.show_toast("Email saved to local Unity profile", 1800),
+            )
+
+        em_btn.connect("clicked", _save_email)
+        em_entry.connect("activate", _save_email)
+        em_row.pack_start(em_lbl, False, False, 0)
+        em_row.pack_start(em_entry, True, True, 0)
+        em_row.pack_start(em_btn, False, False, 0)
+        card.pack_start(em_row, False, False, 0)
+
+        # Device Hostname row
+        hn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hn_lbl = Gtk.Label(label="Device Name", xalign=0)
+        hn_lbl.set_width_chars(16)
+        hn_lbl.get_style_context().add_class("mua-dim")
+        hn_entry = Gtk.Entry()
+        hn_entry.set_text(socket.gethostname())
+        hn_btn = Gtk.Button(label="Rename")
+        hn_btn.get_style_context().add_class("mua-btn")
+
+        def _rename_host(*_):
+            nh = hn_entry.get_text().strip()
+            if not nh:
+                return
+            def _w():
+                r = subprocess.run(["pkexec", "hostnamectl", "set-hostname", nh], capture_output=True, text=True, check=False)
+                GLib.idle_add(lambda: self.show_toast(
+                    f"Device renamed to {nh}" if r.returncode == 0 else f"Rename failed: {(r.stderr or 'cancelled').strip()[:60]}",
+                    2200,
+                ))
+            threading.Thread(target=_w, daemon=True).start()
+
+        hn_btn.connect("clicked", _rename_host)
+        hn_row.pack_start(hn_lbl, False, False, 0)
+        hn_row.pack_start(hn_entry, True, True, 0)
+        hn_row.pack_start(hn_btn, False, False, 0)
+        card.pack_start(hn_row, False, False, 0)
+
+        # Automatic Login switch
+        card.pack_start(MuaSwitchRow(
+            "Automatic Login",
+            "Sign in automatically on boot without entering your password",
+            acct_autologin,
+            lambda v: _acct_call(
+                "SetAutomaticLogin", GLib.Variant("(b)", (bool(v),)),
+                on_ok=lambda: self.show_toast("Automatic login updated", 1800),
+                on_err=lambda e: self.show_toast(f"Auth required: {e[:50]}", 2400),
+            ),
+        ), False, False, 0)
+
+        # Password change button
+        sec_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        btn_pw = Gtk.Button(label="Change Password…")
+        btn_pw.get_style_context().add_class("mua-btn")
+        btn_pw.get_style_context().add_class("mua-btn-accent")
+
+        def _open_pw_dialog(_b):
+            dlg = Gtk.Dialog(title="Change Password", transient_for=self, modal=True)
+            dlg.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_Change Password", Gtk.ResponseType.OK)
+            box = dlg.get_content_area()
+            box.set_border_width(14)
+            box.set_spacing(8)
+            box.pack_start(Gtk.Label(label=f"Set a new password for {username}:", xalign=0), False, False, 0)
+            e1 = Gtk.Entry()
+            e1.set_visibility(False)
+            e1.set_placeholder_text("New password")
+            e2 = Gtk.Entry()
+            e2.set_visibility(False)
+            e2.set_placeholder_text("Confirm new password")
+            box.pack_start(e1, False, False, 0)
+            box.pack_start(e2, False, False, 0)
+            dlg.show_all()
+            if dlg.run() == Gtk.ResponseType.OK:
+                p1, p2 = e1.get_text(), e2.get_text()
+                if not p1 or len(p1) < 4:
+                    self.show_toast("Password must be at least 4 characters", 2200)
+                elif p1 != p2:
+                    self.show_toast("Passwords do not match", 2200)
+                else:
+                    def _do_pw():
+                        r = subprocess.run(
+                            ["pkexec", "chpasswd"],
+                            input=f"{username}:{p1}\n",
+                            text=True,
+                            capture_output=True,
+                            check=False,
+                        )
+                        GLib.idle_add(lambda: self.show_toast(
+                            "Password updated successfully" if r.returncode == 0 else "Password change cancelled or failed",
+                            2400,
+                        ))
+                    threading.Thread(target=_do_pw, daemon=True).start()
+            dlg.destroy()
+
+        btn_pw.connect("clicked", _open_pw_dialog)
+        sec_row.pack_start(btn_pw, False, False, 0)
+        card.pack_start(sec_row, False, False, 2)
+        vb.pack_start(card, False, False, 0)
+
+        # --- Card 2: Other System Users & Add User ---
+        users_card = MuaGlassCard(spacing=8)
+        users_card.pack_start(MuaSectionHeader("System Accounts", "avatar-default-symbolic"), False, False, 0)
+        users_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+
+        def _populate_other_users():
+            for ch in users_list_box.get_children():
+                users_list_box.remove(ch)
+            found = 0
+            for entry in pwd.getpwall():
+                if 1000 <= entry.pw_uid < 60000:
+                    found += 1
+                    row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+                    disp = (entry.pw_gecos.split(",")[0] if entry.pw_gecos else "") or entry.pw_name
+                    lbl = Gtk.Label(xalign=0)
+                    tag = " (Current)" if entry.pw_name == username else ""
+                    lbl.set_markup(f"<b>{GLib.markup_escape_text(disp)}</b> <small>@{GLib.markup_escape_text(entry.pw_name)}{tag}</small>")
+                    row.pack_start(lbl, True, True, 0)
+                    if entry.pw_name != username:
+                        rm_b = Gtk.Button(label="Remove")
+                        rm_b.get_style_context().add_class("mua-btn")
+                        def _rm_u(_btn, uname=entry.pw_name):
+                            def _w():
+                                r = subprocess.run(["pkexec", "userdel", "-r", uname], capture_output=True, text=True, check=False)
+                                GLib.idle_add(lambda: (
+                                    self.show_toast(f"Removed user {uname}" if r.returncode == 0 else "Remove user cancelled/failed", 2200),
+                                    _populate_other_users(),
+                                ))
+                            threading.Thread(target=_w, daemon=True).start()
+                        rm_b.connect("clicked", _rm_u)
+                        row.pack_end(rm_b, False, False, 0)
+                    users_list_box.pack_start(row, False, False, 0)
+            if found == 0:
+                users_list_box.pack_start(Gtk.Label(label="No local user accounts found", xalign=0), False, False, 0)
+            users_list_box.show_all()
+
+        _populate_other_users()
+        users_card.pack_start(users_list_box, False, False, 0)
+
+        btn_add_u = Gtk.Button(label="+ Add User Account…")
+        btn_add_u.get_style_context().add_class("mua-btn")
+
+        def _add_user_dlg(_b):
+            dlg = Gtk.Dialog(title="Add User Account", transient_for=self, modal=True)
+            dlg.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_Create User", Gtk.ResponseType.OK)
+            box = dlg.get_content_area()
+            box.set_border_width(14)
+            box.set_spacing(8)
+            e_full = Gtk.Entry()
+            e_full.set_placeholder_text("Full Name (e.g. Alex Rivera)")
+            e_user = Gtk.Entry()
+            e_user.set_placeholder_text("Username (lowercase, e.g. alex)")
+            e_pass = Gtk.Entry()
+            e_pass.set_visibility(False)
+            e_pass.set_placeholder_text("Initial Password")
+            cb_admin = Gtk.CheckButton(label="Administrator (sudo access)")
+            for w in (e_full, e_user, e_pass, cb_admin):
+                box.pack_start(w, False, False, 0)
+            dlg.show_all()
+            if dlg.run() == Gtk.ResponseType.OK:
+                fn = e_full.get_text().strip()
+                un = e_user.get_text().strip().lower()
+                pw_str = e_pass.get_text()
+                adm = cb_admin.get_active()
+                if not un or not re.match(r"^[a-z_][a-z0-9_-]{0,30}$", un):
+                    self.show_toast("Invalid username (use lowercase letters/digits)", 2400)
+                else:
+                    def _create():
+                        cmd = ["pkexec", "useradd", "-m", "-s", "/bin/bash", "-c", fn or un]
+                        if adm:
+                            cmd += ["-G", "sudo"]
+                        cmd.append(un)
+                        r = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                        if r.returncode == 0 and pw_str:
+                            subprocess.run(["pkexec", "chpasswd"], input=f"{un}:{pw_str}\n", text=True, capture_output=True, check=False)
+                        GLib.idle_add(lambda: (
+                            self.show_toast(f"Created user @{un}" if r.returncode == 0 else f"Failed: {(r.stderr or 'cancelled').strip()[:60]}", 2400),
+                            _populate_other_users(),
+                        ))
+                    threading.Thread(target=_create, daemon=True).start()
+            dlg.destroy()
+
+        btn_add_u.connect("clicked", _add_user_dlg)
+        users_card.pack_start(btn_add_u, False, False, 4)
+        vb.pack_start(users_card, False, False, 0)
+        return vb
 
     def _build_details(self):
         info = _read_hw_info()

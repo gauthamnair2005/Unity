@@ -1,0 +1,24 @@
+[Desktop Entry]
+Type=Application
+Name=Network & Bluetooth
+GenericName=Network & Bluetooth Manager
+Comment=Manage Wi-Fi, Hotspot, Wired/VPN interfaces, Bluetooth pairing, and network diagnostics
+Exec=/opt/unity-7.8/bin/unity-connectivity
+Icon=unity-connectivity
+Terminal=false
+Categories=Settings;Network;HardwareSettings;
+StartupNotify=true
+StartupWMClass=unity-connectivity
+Actions=WiFi;Bluetooth;Diagnostics;
+
+[Desktop Action WiFi]
+Name=Wi-Fi & Network
+Exec=/opt/unity-7.8/bin/unity-connectivity --tab wifi
+
+[Desktop Action Bluetooth]
+Name=Bluetooth Devices
+Exec=/opt/unity-7.8/bin/unity-connectivity --tab bluetooth
+
+[Desktop Action Diagnostics]
+Name=Details & Status
+Exec=/opt/unity-7.8/bin/unity-connectivity --tab diagnostics

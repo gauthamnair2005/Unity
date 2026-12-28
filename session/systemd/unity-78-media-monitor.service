@@ -1,0 +1,14 @@
+[Unit]
+Description=Unity 7.8 MUA Removable Media & ISO Autostart Prompt Daemon
+PartOf=graphical-session.target
+After=unity-78-shell.service
+
+[Service]
+Environment=PATH=/opt/unity-7.8/bin:/usr/local/bin:/usr/bin:/bin
+Environment=LD_LIBRARY_PATH=/opt/unity-7.8/lib
+ExecStart=/usr/bin/python3 /opt/unity-7.8/libexec/unity-78-media-monitor
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=unity-78-session.target

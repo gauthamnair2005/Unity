@@ -25,6 +25,8 @@ SVG_FOOTER = '</svg>\n'
 # =============================================================================
 SYMBOLIC_ICONS = {
     # ---------- Core Unity / MUA Apps ----------
+    "unity-photos": '<rect x="3.5" y="4.5" width="17" height="15" rx="2.4" fill="none" stroke="#ffffff" stroke-width="1.9"/><circle cx="9" cy="9.5" r="1.7" fill="#ffffff"/><path d="M4.5 17.5L9.5 12.8L13 16L15.5 13.5L19.5 17.5" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>',
+    "unity-sound-recorder": '<rect x="9" y="3.5" width="6" height="11" rx="3" fill="#ffffff"/><path d="M5.8 11.5C5.8 15 8.4 17.5 12 17.5C15.6 17.5 18.2 15 18.2 11.5" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round"/><line x1="12" y1="17.5" x2="12" y2="20.5" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round"/><line x1="8.5" y1="20.5" x2="15.5" y2="20.5" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round"/>',
     "system-file-manager": '<path d="M3 5.5C3 4.4 3.9 3.5 5 3.5H9.6L11.4 5.5H19C20.1 5.5 21 6.4 21 7.5V18.5C21 19.6 20.1 20.5 19 20.5H5C3.9 20.5 3 19.6 3 18.5V5.5Z" fill="#ffffff"/><rect x="6.5" y="10" width="11" height="1.8" rx="0.9" fill="#000000" fill-opacity="0.32"/><rect x="6.5" y="14" width="7.5" height="1.8" rx="0.9" fill="#000000" fill-opacity="0.32"/>',
     "utilities-terminal": '<rect x="2.5" y="4" width="19" height="16" rx="2.5" fill="none" stroke="#ffffff" stroke-width="2"/><path d="M6.8 9.2L10.5 12L6.8 14.8" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><line x1="12.2" y1="14.8" x2="17" y2="14.8" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/>',
     "accessories-text-editor": '<path d="M15.5 4.2H5.5A1.5 1.5 0 0 0 4 5.7V18.3A1.5 1.5 0 0 0 5.5 19.8H17A1.5 1.5 0 0 0 18.5 18.3V14.2" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/><line x1="7.2" y1="8.8" x2="12.5" y2="8.8" stroke="#ffffff" stroke-width="1.75" stroke-linecap="round"/><line x1="7.2" y1="12.5" x2="10.5" y2="12.5" stroke="#ffffff" stroke-width="1.75" stroke-linecap="round"/><path d="M12.2 15.6L18.9 8.9L21.1 11.1L14.4 17.8L11.2 18.8Z" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linejoin="round"/>',
@@ -707,6 +709,12 @@ ALIASES = {
     "application-exit": "system-log-out",
     "dialog-error": "dialog-warning",
     "dialog-question": "org.gnome.Yelp",
+    # New MUA suite
+    "unity-task-manager": "org.gnome.SystemMonitor",
+    "unity-disks": "org.gnome.DiskUtility",
+    "unity-document-viewer": "atril",
+    "unity-camera": "org.gnome.Screenshot",
+    "unity-connectivity": "preferences-system-network",
 }
 
 INDEX_THEME = """[Icon Theme]
@@ -1141,7 +1149,77 @@ def symbolic_stroke_to_fill(inner_svg: str) -> str:
     return "".join(out)
 
 
-def generate(out_root: str, hicolor_apps_dir: str | None = None, accent: str = DEFAULT_ACCENT) -> int:
+TONE_LIGHT = "#F8FAFC"
+TONE_DARK = "#14171C"
+
+
+def resolve_tone(tone: str | None) -> str:
+    """Resolve 'white'/'light', 'black'/'dark' or 'auto' into a flat monochrome hex.
+
+    auto: honour ~/.config/unity-7.8/tweak.json `icon_tone`, else go dark-on-light only when a
+    light GTK theme is active (Chameleon glass is dark by default -> white logos).
+    """
+    t = (tone or "auto").strip().lower()
+    if t in ("white", "light"):
+        return TONE_LIGHT
+    if t in ("black", "dark"):
+        return TONE_DARK
+    try:
+        import json
+        p = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "unity-7.8", "tweak.json")
+        with open(p, encoding="utf-8") as f:
+            pref = str(json.load(f).get("icon_tone", "auto")).strip().lower()
+        if pref in ("white", "light"):
+            return TONE_LIGHT
+        if pref in ("black", "dark"):
+            return TONE_DARK
+    except Exception:
+        pass
+    try:
+        import subprocess
+        out = subprocess.run(["gsettings", "get", "org.gnome.desktop.interface", "gtk-theme"],
+                             capture_output=True, text=True, timeout=2).stdout.lower()
+        if "light" in out and "dark" not in out:
+            return TONE_DARK
+    except Exception:
+        pass
+    return TONE_LIGHT
+
+
+def flat_glyph_for_tile(inner_svg: str) -> str:
+    """Bolden outline glyphs and give closed outlines a soft tonal body so logos read as flat solids."""
+    def _bold(m):
+        return f'stroke-width="{float(m.group(1)) * 1.28:.2f}"'
+    s = re.sub(r'stroke-width="([0-9.]+)"', _bold, inner_svg)
+
+    def _body(m):
+        el = m.group(0)
+        if 'fill="none"' not in el or 'stroke=' not in el:
+            return el
+        tag = m.group(1)
+        if tag == "path" and not re.search(r'd="[^"]*[Zz]\s*"', el):
+            return el
+        if tag in ("line",):
+            return el
+        return el.replace('fill="none"', 'fill="#ffffff" fill-opacity="0.34"', 1)
+    s = re.sub(r'<(circle|rect|ellipse|polygon|path)\b[^>]*/>', _body, s)
+    return s
+
+
+def flat_tile_icon(name: str, filled_glyph: str, tone: str) -> str:
+    """Modern flat monochrome app logo: a solid rounded tile in `tone` with the glyph knocked out."""
+    mid = "m_" + re.sub(r"\W", "_", name)
+    cut = filled_glyph.replace("#bebebe", "#000000")
+    return (
+        f'<defs><mask id="{mid}" maskUnits="userSpaceOnUse" x="0" y="0" width="24" height="24">'
+        f'<rect width="24" height="24" fill="#ffffff"/>'
+        f'<g transform="translate(3.36,3.36) scale(0.72)">{cut}</g></mask></defs>'
+        f'<rect x="1.2" y="1.2" width="21.6" height="21.6" rx="5.6" fill="{tone}" mask="url(#{mid})"/>'
+    )
+
+
+def generate(out_root: str, hicolor_apps_dir: str | None = None, accent: str = DEFAULT_ACCENT, tone: str = "auto") -> int:
+    tone_hex = resolve_tone(tone)
     for sub in ("scalable/apps", "scalable/actions", "scalable/status", "scalable/places", "scalable/mimetypes", "scalable/categories"):
         os.makedirs(os.path.join(out_root, sub), exist_ok=True)
     with open(os.path.join(out_root, "index.theme"), "w", encoding="utf-8") as f:
@@ -1164,9 +1242,14 @@ def generate(out_root: str, hicolor_apps_dir: str | None = None, accent: str = D
             sub = "scalable/status"
         else:
             sub = "scalable/apps"
-        color_svg = SVG_HEADER + color_map[name] + SVG_FOOTER
+        if sub == "scalable/apps":
+            body = flat_tile_icon(name, symbolic_stroke_to_fill(flat_glyph_for_tile(SYMBOLIC_ICONS[ALIASES.get(name, name)])), tone_hex)
+        else:
+            body = sym_map[name].replace("#bebebe", tone_hex)
+        color_map[name] = body
+        color_svg = SVG_HEADER + body + SVG_FOOTER
         sym_svg = SYM_SVG_HEADER + sym_map[name] + SVG_FOOTER
-        # Freestanding MUA accent-aware icon (zero background tiles)
+        # Flat monochrome logo (white or black tone)
         with open(os.path.join(out_root, sub, f"{name}.svg"), "w", encoding="utf-8") as f:
             f.write(color_svg)
         # Pure-filled GTK3-safe monochrome symbolic icon (zero stroke attributes!)
@@ -1186,10 +1269,17 @@ def generate(out_root: str, hicolor_apps_dir: str | None = None, accent: str = D
 if __name__ == "__main__":
     args = sys.argv[1:]
     accent_hex = DEFAULT_ACCENT
+    tone_arg = "auto"
     pos = []
     i = 0
     while i < len(args):
-        if args[i] == "--accent" and i + 1 < len(args):
+        if args[i] == "--tone" and i + 1 < len(args):
+            tone_arg = args[i + 1].strip()
+            i += 2
+        elif args[i].startswith("--tone="):
+            tone_arg = args[i].split("=", 1)[1].strip()
+            i += 1
+        elif args[i] == "--accent" and i + 1 < len(args):
             accent_hex = args[i + 1].strip()
             i += 2
         elif args[i].startswith("--accent="):
@@ -1200,5 +1290,5 @@ if __name__ == "__main__":
             i += 1
     dest = pos[0] if len(pos) > 0 else os.path.join(os.path.dirname(__file__), "..", "themes", "icons", "Unity-Mono-Flat")
     hicolor_dir = pos[1] if len(pos) > 1 else None
-    n = generate(dest, hicolor_dir, accent=accent_hex)
+    n = generate(dest, hicolor_dir, accent=accent_hex, tone=tone_arg)
     print(f"Generated Unity-Mono-Flat freestanding MUA icon theme (accent={accent_hex}, {n} freestanding icons + {n} symbolic variants) in {dest}")

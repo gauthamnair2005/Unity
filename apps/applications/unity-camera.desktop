@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Camera
+GenericName=Photo & Video Camera
+Comment=Take photos and record videos with live filters, mirror flip, and countdown timer
+Exec=/opt/unity-7.8/bin/unity-camera
+Icon=unity-camera
+Terminal=false
+Categories=AudioVideo;Video;Recorder;
+StartupNotify=true
+StartupWMClass=unity-camera

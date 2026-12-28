@@ -1210,6 +1210,7 @@ class BaseGlassPopup(Gtk.Window):
         self._anim_to_h = 0
         self._current_clip_h = 0
         self._on_dismiss_done = None
+        self._hide_check_id = 0
 
         self.set_decorated(False)
         self.set_resizable(False)
@@ -1282,18 +1283,20 @@ class BaseGlassPopup(Gtk.Window):
         t = min(1.0, max(0.0, elapsed / self._anim_dur))
 
         if self._anim_mode == "in":
-            # Smooth cubic ease-out: glides cleanly downward from Top Panel
+            # Smooth cubic ease-out: glides cleanly downward from Top Panel with subtle alpha ramp
             ease = 1.0 - (1.0 - t) ** 3
             if t >= 1.0:
                 self._stop_anim()
+                self.set_opacity(1.0)
                 self._apply_clip(0)
                 return False
+            self.set_opacity(0.32 + 0.68 * ease)
             cur_h = max(2, int(round(alloc_h * ease)))
             self._apply_clip(cur_h)
             return True
 
         if self._anim_mode == "out":
-            # Smooth quadratic ease-in: glides cleanly upward into Top Panel
+            # Smooth quadratic ease-in: glides cleanly upward into Top Panel with clean fade
             ease = (1.0 - t) ** 2
             if t >= 1.0:
                 cb = self._on_dismiss_done
@@ -1301,10 +1304,12 @@ class BaseGlassPopup(Gtk.Window):
                 self._stop_anim()
                 self._apply_clip(1)
                 self.hide()
+                self.set_opacity(1.0)
                 self._apply_clip(0)
                 if cb:
                     cb()
                 return False
+            self.set_opacity(max(0.05, ease))
             start_h = self._anim_from_h if self._anim_from_h > 1 else alloc_h
             cur_h = max(2, int(round(start_h * ease)))
             self._apply_clip(cur_h)
@@ -1364,12 +1369,18 @@ class BaseGlassPopup(Gtk.Window):
     def _on_focus_out(self, _w, _ev):
         if self._pinned:
             return False
-        if time.monotonic() - self._last_shown_ts < 0.32:
+        if time.monotonic() - self._last_shown_ts < 0.36:
             return False
-        GLib.timeout_add(75, self._check_hide)
+        if self._hide_check_id:
+            try:
+                GLib.source_remove(self._hide_check_id)
+            except Exception:
+                pass
+        self._hide_check_id = GLib.timeout_add(85, self._check_hide)
         return False
 
     def _check_hide(self):
+        self._hide_check_id = 0
         if self.is_open_or_opening() and not self.is_active() and not self._pinned:
             self.dismiss()
         return False

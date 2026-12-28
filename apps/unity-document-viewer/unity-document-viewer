@@ -1,0 +1,1570 @@
+#!/usr/bin/env python3
+"""
+Document Viewer — Modern Unity App (MUA) PDF & Document Viewer
+  - GPU Chameleon blurred glass window with Unity Dash SVG controls & Top Panel merge
+  - Full Unity Global Menu & Alt HUD support
+  - Dual PDF rendering backend: optional Poppler-0.18 GI typelib with native
+    pdftoppm + pdfinfo + pdftotext primary backend and threaded LRU pixbuf cache
+  - Collapsible sidebar with async Page Thumbnails & full-text Search Results
+  - Smooth Cairo page canvas: Zoom In/Out/Fit Width/Fit Page, Rotate L/R,
+    Dark/Invert Reading Mode, Page X/N entry, Document Properties modal,
+    Drag-and-Drop, Recent Documents empty state, and keyboard shortcuts.
+"""
+
+import collections
+import concurrent.futures
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import urllib.parse
+
+for _p in (
+    "/opt/unity-7.8/lib/mua",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mua"),
+):
+    if os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import cairo
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
+
+try:
+    gi.require_version("Poppler", "0.18")
+    from gi.repository import Poppler
+except Exception:
+    Poppler = None
+
+from mua import MuaApplication, MuaGlassCard, MuaSearchBar, MuaWindow
+from mua.theme import paint_mua_glass
+
+RECENT_PATH = os.path.join(
+    os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")),
+    "unity-7.8",
+    "document-viewer-recent.json",
+)
+
+DOC_CSS = b"""
+.doc-toolbar {
+    background-color: rgba(8, 6, 12, 0.36);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.14);
+    padding: 5px 10px;
+}
+.doc-sidebar {
+    background-color: rgba(8, 6, 12, 0.42);
+    border-right: 1px solid rgba(255, 255, 255, 0.14);
+}
+.doc-tab-bar {
+    background-color: rgba(0, 0, 0, 0.22);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+    padding: 6px 8px;
+}
+button.doc-tab-btn {
+    background-image: none;
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    padding: 4px 10px;
+    color: rgba(255, 255, 255, 0.72);
+    box-shadow: none;
+    font-size: 12px;
+}
+button.doc-tab-btn:hover {
+    background-color: rgba(255, 255, 255, 0.12);
+    color: #FFFFFF;
+}
+button.doc-tab-btn.doc-tab-active {
+    background-color: rgba(221, 72, 20, 0.78);
+    border-color: rgba(255, 185, 155, 0.50);
+    color: #FFFFFF;
+}
+.doc-thumb-row {
+    border-radius: 6px;
+    padding: 6px;
+    margin: 3px 6px;
+    background-color: rgba(255, 255, 255, 0.04);
+    border: 1px solid transparent;
+}
+.doc-thumb-row:hover {
+    background-color: rgba(255, 255, 255, 0.12);
+    border-color: rgba(255, 255, 255, 0.24);
+}
+.doc-thumb-row.doc-thumb-active {
+    background-color: rgba(221, 72, 20, 0.34);
+    border-color: rgba(233, 84, 32, 0.85);
+}
+.doc-page-entry {
+    min-width: 44px;
+    padding: 2px 6px;
+    font-size: 13px;
+}
+.doc-canvas-wrap {
+    background-color: rgba(0, 0, 0, 0.22);
+}
+.doc-prop-key {
+    color: rgba(255, 255, 255, 0.65);
+    font-size: 12px;
+}
+.doc-prop-val {
+    color: #FFFFFF;
+    font-size: 13px;
+}
+.doc-recent-row {
+    background-color: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 6px;
+    padding: 8px 12px;
+    transition: all 120ms ease-out;
+}
+.doc-recent-row:hover {
+    background-color: rgba(255, 255, 255, 0.15);
+    border-color: rgba(255, 255, 255, 0.38);
+}
+"""
+
+
+def _install_doc_css():
+    prov = Gtk.CssProvider()
+    prov.load_from_data(DOC_CSS)
+    screen = Gdk.Screen.get_default()
+    if screen is not None:
+        Gtk.StyleContext.add_provider_for_screen(
+            screen, prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 5
+        )
+
+
+def _uri_to_path(raw):
+    if not raw:
+        return ""
+    s = raw.strip()
+    if s.startswith("file://"):
+        parsed = urllib.parse.urlparse(s)
+        return urllib.parse.unquote(parsed.path)
+    return os.path.abspath(os.path.expanduser(s))
+
+
+def _fmt_size(nbytes):
+    try:
+        n = float(nbytes)
+    except Exception:
+        return "0 B"
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024.0 or unit == "GB":
+            return f"{n:.1f} {unit}" if unit != "B" else f"{int(n)} B"
+        n /= 1024.0
+    return f"{n:.1f} GB"
+
+
+def _run_native_dialog(args):
+    picker = "/opt/unity-7.8/bin/unity-file-dialog"
+    if os.path.isfile(picker) and os.access(picker, os.X_OK):
+        try:
+            out = subprocess.check_output([picker] + args, text=True)
+            return [ln.strip() for ln in out.splitlines() if ln.strip()]
+        except subprocess.CalledProcessError:
+            return []
+        except Exception:
+            pass
+    return None
+
+
+def _load_recent():
+    try:
+        if os.path.isfile(RECENT_PATH):
+            with open(RECENT_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, list):
+                return [p for p in data if isinstance(p, str) and os.path.isfile(p)][:10]
+    except Exception:
+        pass
+    return []
+
+
+def _save_recent(path):
+    items = _load_recent()
+    path = os.path.abspath(path)
+    items = [p for p in items if os.path.abspath(p) != path]
+    items.insert(0, path)
+    items = items[:10]
+    try:
+        os.makedirs(os.path.dirname(RECENT_PATH), exist_ok=True)
+        with open(RECENT_PATH, "w", encoding="utf-8") as f:
+            json.dump(items, f, indent=2)
+    except Exception:
+        pass
+
+
+class PdfDocumentBackend:
+    """
+    Unified PDF backend supporting optional Poppler GI typelib with
+    pdftoppm + pdfinfo + pdftotext as the primary native backend.
+    Thread-safe with an in-memory LRU pixbuf cache.
+    """
+
+    def __init__(self, path, max_cache=24):
+        self.path = os.path.abspath(path)
+        self.meta = {}
+        self.num_pages = 0
+        self.page_size_pts = (612.0, 792.0)  # Default US Letter
+        self.backend_name = "pdftoppm"
+        self._poppler_doc = None
+        self._lock = threading.RLock()
+        self._cache = collections.OrderedDict()  # (page_idx, dpi) -> GdkPixbuf.Pixbuf
+        self._max_cache = max_cache
+        self._page_texts = None  # list[str] lazily populated via pdftotext
+
+        self._open()
+
+    def _open(self):
+        if not os.path.isfile(self.path):
+            raise FileNotFoundError(f"File not found: {self.path}")
+
+        # Try Poppler if available
+        if Poppler is not None:
+            try:
+                uri = Gio.File.new_for_path(self.path).get_uri()
+                doc = Poppler.Document.new_from_file(uri, None)
+                if doc is not None and doc.get_n_pages() > 0:
+                    self._poppler_doc = doc
+                    self.backend_name = "Poppler"
+                    self.num_pages = doc.get_n_pages()
+                    p0 = doc.get_page(0)
+                    if p0 is not None:
+                        w, h = p0.get_size()
+                        if w > 0 and h > 0:
+                            self.page_size_pts = (float(w), float(h))
+                    self.meta = {
+                        "Title": doc.get_title() or "",
+                        "Author": doc.get_author() or "",
+                        "Subject": doc.get_subject() or "",
+                        "Creator": doc.get_creator() or "",
+                        "Producer": doc.get_producer() or "",
+                        "PDF version": doc.get_pdf_version_string() or "",
+                        "Pages": str(self.num_pages),
+                        "Page size": f"{self.page_size_pts[0]:.1f} x {self.page_size_pts[1]:.1f} pts",
+                    }
+                    return
+            except Exception:
+                self._poppler_doc = None
+
+        # Primary native backend: pdfinfo + pdftoppm + pdftotext
+        self.backend_name = "pdftoppm"
+        try:
+            out = subprocess.check_output(
+                ["pdfinfo", self.path],
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=10,
+            )
+        except FileNotFoundError:
+            raise RuntimeError("Neither Poppler nor 'pdfinfo'/'pdftoppm' is available on this system.")
+        except subprocess.CalledProcessError as exc:
+            err = (exc.stderr or "").strip() or "Could not read PDF metadata."
+            raise RuntimeError(err)
+
+        meta = {}
+        for line in out.splitlines():
+            if ":" in line:
+                k, v = line.split(":", 1)
+                meta[k.strip()] = v.strip()
+        self.meta = meta
+        try:
+            self.num_pages = max(0, int(meta.get("Pages", "0")))
+        except ValueError:
+            self.num_pages = 0
+
+        if self.num_pages <= 0:
+            raise RuntimeError("Document contains 0 readable pages or is not a valid PDF.")
+
+        ps = meta.get("Page size", "")
+        m = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*x\s*([0-9]+(?:\.[0-9]+)?)", ps)
+        if m:
+            self.page_size_pts = (float(m.group(1)), float(m.group(2)))
+
+    def get_cached(self, page_idx, dpi):
+        key = (page_idx, int(dpi))
+        with self._lock:
+            pb = self._cache.get(key)
+            if pb is not None:
+                self._cache.move_to_end(key)
+            return pb
+
+    def _put_cache(self, page_idx, dpi, pixbuf):
+        key = (page_idx, int(dpi))
+        with self._lock:
+            self._cache[key] = pixbuf
+            self._cache.move_to_end(key)
+            while len(self._cache) > self._max_cache:
+                self._cache.popitem(last=False)
+
+    def render_page(self, page_idx, dpi=110):
+        """Render 0-based page_idx at given DPI into a GdkPixbuf.Pixbuf (thread-safe)."""
+        if page_idx < 0 or page_idx >= self.num_pages:
+            return None
+        dpi = max(24, min(300, int(dpi)))
+        cached = self.get_cached(page_idx, dpi)
+        if cached is not None:
+            return cached
+
+        if self._poppler_doc is not None:
+            pb = self._render_poppler(page_idx, dpi)
+            if pb is not None:
+                self._put_cache(page_idx, dpi, pb)
+                return pb
+
+        pb = self._render_pdftoppm(page_idx, dpi)
+        if pb is not None:
+            self._put_cache(page_idx, dpi, pb)
+        return pb
+
+    def _render_poppler(self, page_idx, dpi):
+        with self._lock:
+            try:
+                page = self._poppler_doc.get_page(page_idx)
+                if page is None:
+                    return None
+                w_pts, h_pts = page.get_size()
+                scale = dpi / 72.0
+                w_px = max(1, int(round(w_pts * scale)))
+                h_px = max(1, int(round(h_pts * scale)))
+                surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, w_px, h_px)
+                cr = cairo.Context(surf)
+                cr.set_source_rgb(1.0, 1.0, 1.0)
+                cr.paint()
+                cr.scale(scale, scale)
+                page.render(cr)
+                return Gdk.pixbuf_get_from_surface(surf, 0, 0, w_px, h_px)
+            except Exception:
+                return None
+
+    def _render_pdftoppm(self, page_idx, dpi):
+        page_num = page_idx + 1
+        try:
+            proc = subprocess.run(
+                [
+                    "pdftoppm",
+                    "-png",
+                    "-r",
+                    str(dpi),
+                    "-f",
+                    str(page_num),
+                    "-l",
+                    str(page_num),
+                    "-singlefile",
+                    self.path,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=30,
+                check=False,
+            )
+            png_bytes = proc.stdout
+            if proc.returncode != 0 or not png_bytes:
+                # Fallback using temp prefix if -singlefile stdout isn't supported
+                with tempfile.TemporaryDirectory(prefix="unity-doc-") as td:
+                    prefix = os.path.join(td, "pg")
+                    p2 = subprocess.run(
+                        [
+                            "pdftoppm",
+                            "-png",
+                            "-r",
+                            str(dpi),
+                            "-f",
+                            str(page_num),
+                            "-l",
+                            str(page_num),
+                            self.path,
+                            prefix,
+                        ],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE,
+                        timeout=30,
+                        check=False,
+                    )
+                    if p2.returncode != 0:
+                        return None
+                    files = sorted(f for f in os.listdir(td) if f.endswith(".png"))
+                    if not files:
+                        return None
+                    return GdkPixbuf.Pixbuf.new_from_file(os.path.join(td, files[0]))
+
+            loader = GdkPixbuf.PixbufLoader.new_with_type("png")
+            loader.write(png_bytes)
+            loader.close()
+            return loader.get_pixbuf()
+        except Exception:
+            return None
+
+    def extract_all_texts(self):
+        """Return list of per-page text strings using pdftotext (cached)."""
+        if self._page_texts is not None:
+            return self._page_texts
+
+        texts = []
+        if self._poppler_doc is not None:
+            with self._lock:
+                for i in range(self.num_pages):
+                    p = self._poppler_doc.get_page(i)
+                    texts.append(p.get_text() if p is not None else "")
+            self._page_texts = texts
+            return texts
+
+        try:
+            proc = subprocess.run(
+                ["pdftotext", self.path, "-"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=25,
+                check=False,
+            )
+            raw = proc.stdout.decode("utf-8", errors="replace")
+            pages = raw.split("\x0c")
+            if len(pages) > self.num_pages and not pages[-1].strip():
+                pages = pages[:-1]
+            while len(pages) < self.num_pages:
+                pages.append("")
+            self._page_texts = pages[: self.num_pages]
+        except Exception:
+            self._page_texts = [""] * self.num_pages
+        return self._page_texts
+
+    def search(self, query):
+        """Search all pages for query (case-insensitive). Returns list of (page_idx, count, snippet)."""
+        q = (query or "").strip()
+        if not q:
+            return []
+        q_low = q.lower()
+        pages = self.extract_all_texts()
+        results = []
+        for idx, text in enumerate(pages):
+            if not text:
+                continue
+            low = text.lower()
+            pos = low.find(q_low)
+            if pos < 0:
+                continue
+            count = low.count(q_low)
+            start = max(0, pos - 36)
+            end = min(len(text), pos + len(q) + 52)
+            snippet = " ".join(text[start:end].split())
+            if start > 0:
+                snippet = "…" + snippet
+            if end < len(text):
+                snippet = snippet + "…"
+            results.append((idx, count, snippet))
+        return results
+
+
+class DocumentPropertiesDialog(Gtk.Window):
+    """Frameless Chameleon glass modal displaying PDF document metadata."""
+
+    def __init__(self, parent, chameleon, backend):
+        super().__init__(type=Gtk.WindowType.TOPLEVEL, title="Document Properties")
+        self.chameleon = chameleon
+        self.set_transient_for(parent)
+        self.set_modal(True)
+        self.set_decorated(False)
+        self.set_position(Gtk.WindowPosition.CENTER_ON_PARENT)
+        self.set_default_size(480, 380)
+        self.get_style_context().add_class("mua-dialog")
+        if chameleon.is_light:
+            self.get_style_context().add_class("mua-light")
+
+        screen = self.get_screen()
+        visual = screen.get_rgba_visual()
+        if visual is not None:
+            self.set_visual(visual)
+        self.set_app_paintable(True)
+        self.connect("draw", self._on_draw)
+        self.connect("key-press-event", self._on_key)
+
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        vb.set_border_width(22)
+        self.add(vb)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        ic = Gtk.Image.new_from_icon_name("document-properties-symbolic", Gtk.IconSize.LARGE_TOOLBAR)
+        hdr.pack_start(ic, False, False, 0)
+        title_lbl = Gtk.Label(label="Document Properties", xalign=0)
+        title_lbl.get_style_context().add_class("mua-title")
+        hdr.pack_start(title_lbl, True, True, 0)
+        vb.pack_start(hdr, False, False, 0)
+
+        card = MuaGlassCard(spacing=6)
+        grid = Gtk.Grid(column_spacing=16, row_spacing=7)
+        card.pack_start(grid, True, True, 0)
+
+        try:
+            fsize = _fmt_size(os.path.getsize(backend.path))
+        except Exception:
+            fsize = "Unknown"
+
+        m = backend.meta
+        rows = [
+            ("File Name", os.path.basename(backend.path)),
+            ("Location", os.path.dirname(backend.path)),
+            ("Title", m.get("Title") or "—"),
+            ("Author", m.get("Author") or "—"),
+            ("Subject", m.get("Subject") or "—"),
+            ("Creator", m.get("Creator") or "—"),
+            ("Producer", m.get("Producer") or "—"),
+            ("Pages", str(backend.num_pages)),
+            ("Page Size", m.get("Page size") or f"{backend.page_size_pts[0]:.0f} × {backend.page_size_pts[1]:.0f} pts"),
+            ("PDF Version", m.get("PDF version") or "—"),
+            ("File Size", fsize),
+            ("Renderer", backend.backend_name),
+        ]
+        for r_idx, (k, v) in enumerate(rows):
+            kl = Gtk.Label(label=k, xalign=1)
+            kl.get_style_context().add_class("doc-prop-key")
+            vl = Gtk.Label(label=v, xalign=0)
+            vl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+            vl.set_max_width_chars(38)
+            vl.set_selectable(True)
+            vl.get_style_context().add_class("doc-prop-val")
+            grid.attach(kl, 0, r_idx, 1, 1)
+            grid.attach(vl, 1, r_idx, 1, 1)
+
+        vb.pack_start(card, True, True, 0)
+
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btn_row.set_halign(Gtk.Align.END)
+        close_btn = Gtk.Button(label="Close")
+        close_btn.get_style_context().add_class("mua-btn")
+        close_btn.get_style_context().add_class("mua-btn-accent")
+        close_btn.connect("clicked", lambda *_: self.destroy())
+        btn_row.pack_end(close_btn, False, False, 0)
+        vb.pack_end(btn_row, False, False, 0)
+
+        self.show_all()
+
+    def _on_draw(self, widget, cr):
+        alloc = widget.get_allocation()
+        paint_mua_glass(cr, alloc.width, alloc.height, self.chameleon, radius=10.0, draw_border=True)
+        return False
+
+    def _on_key(self, _w, ev):
+        if ev.keyval in (Gdk.KEY_Escape, Gdk.KEY_Return):
+            self.destroy()
+            return True
+        return False
+
+
+class DocumentViewerWindow(MuaWindow):
+    def __init__(self, app, initial_path=None):
+        super().__init__(app, title="Documents", width=1020, height=700, frameless=True, radius=10.0)
+        self.set_icon_name("atril")
+
+        self.backend = None
+        self.doc_generation = 0
+        self.current_page = 0
+        self.zoom = 1.0
+        self.fit_mode = "width"  # "width" | "page" | "custom"
+        self.rotation = 0  # 0, 90, 180, 270
+        self.invert_mode = False
+        self.sidebar_visible = True
+        self.sidebar_tab = "thumbs"  # "thumbs" | "search"
+
+        self._current_pixbuf = None
+        self._current_render_dpi = 0
+        self._thumb_widgets = []  # list of (row_btn, Gtk.Image)
+        self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=3, thread_name_prefix="pdf-render")
+        self._thumb_executor = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="pdf-thumb")
+        self._search_timer = 0
+        self._resize_timer = 0
+
+        self._build_menus()
+        self._build_ui()
+        self._setup_dnd()
+
+        self.connect("key-press-event", self._on_key_press_doc)
+        self.connect("destroy", self._on_destroy)
+
+        if initial_path and os.path.isfile(initial_path):
+            GLib.idle_add(self.open_document, initial_path)
+        else:
+            self._populate_recent_screen()
+
+    def _build_menus(self):
+        self.add_menu("_File", [
+            ("_Open Document…", self.action_open_file, "<Control>o"),
+            ("Document _Properties", self.action_show_properties, "<Alt>Return"),
+            None,
+            ("_Quit", self.close, "<Control>q"),
+        ])
+        self.add_menu("_View", [
+            ("Toggle _Sidebar", self.toggle_sidebar, "F9"),
+            ("_Search in Document", self.focus_search, "<Control>f"),
+            None,
+            ("Zoom _In", self.zoom_in, "<Control>plus"),
+            ("Zoom _Out", self.zoom_out, "<Control>minus"),
+            ("Fit _Width", lambda: self.set_fit_mode("width"), "<Control>1"),
+            ("Fit _Page", lambda: self.set_fit_mode("page"), "<Control>2"),
+            None,
+            ("Rotate _Left", lambda: self.rotate_by(-90), "<Control>Left"),
+            ("Rotate _Right", lambda: self.rotate_by(90), "<Control>Right"),
+            None,
+            ("_Dark / Invert Reading Mode", self.toggle_invert_mode, "<Control>i"),
+        ])
+        self.add_menu("_Go", [
+            ("_Previous Page", self.prev_page, "Page_Up"),
+            ("_Next Page", self.next_page, "Page_Down"),
+            None,
+            ("_First Page", lambda: self.go_to_page(0), "Home"),
+            ("_Last Page", lambda: self.go_to_page((self.backend.num_pages - 1) if self.backend else 0), "End"),
+        ])
+
+    def _icon_btn(self, icon_name, tooltip, cb, toggle=False):
+        btn = Gtk.ToggleButton() if toggle else Gtk.Button()
+        btn.get_style_context().add_class("mua-icon-btn")
+        btn.set_tooltip_text(tooltip)
+        img = Gtk.Image.new_from_icon_name(icon_name, Gtk.IconSize.BUTTON)
+        btn.add(img)
+        if toggle:
+            btn.connect("toggled", cb)
+        else:
+            btn.connect("clicked", lambda *_: cb())
+        return btn
+
+    def _build_ui(self):
+        # ── Toolbar ──
+        tb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        tb.get_style_context().add_class("doc-toolbar")
+
+        self.btn_sidebar = self._icon_btn("view-dual-symbolic", "Toggle Sidebar (F9)", self._on_sidebar_toggled, toggle=True)
+        self.btn_sidebar.set_active(True)
+        tb.pack_start(self.btn_sidebar, False, False, 0)
+
+        btn_open = self._icon_btn("document-open-symbolic", "Open Document (Ctrl+O)", self.action_open_file)
+        tb.pack_start(btn_open, False, False, 0)
+
+        tb.pack_start(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL), False, False, 4)
+
+        # Page navigation
+        self.btn_prev = self._icon_btn("go-previous-symbolic", "Previous Page (Left / PgUp)", self.prev_page)
+        self.btn_next = self._icon_btn("go-next-symbolic", "Next Page (Right / PgDn)", self.next_page)
+        self.page_entry = Gtk.Entry()
+        self.page_entry.set_width_chars(4)
+        self.page_entry.set_max_length(6)
+        self.page_entry.set_alignment(0.5)
+        self.page_entry.get_style_context().add_class("doc-page-entry")
+        self.page_entry.set_text("0")
+        self.page_entry.connect("activate", self._on_page_entry_activate)
+        self.page_total_lbl = Gtk.Label(label="/ 0")
+        self.page_total_lbl.get_style_context().add_class("mua-dim")
+
+        tb.pack_start(self.btn_prev, False, False, 0)
+        tb.pack_start(self.page_entry, False, False, 0)
+        tb.pack_start(self.page_total_lbl, False, False, 2)
+        tb.pack_start(self.btn_next, False, False, 0)
+
+        tb.pack_start(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL), False, False, 4)
+
+        # Zoom controls
+        self.btn_zout = self._icon_btn("zoom-out-symbolic", "Zoom Out (-)", self.zoom_out)
+        self.zoom_lbl = Gtk.Label(label="Fit W")
+        self.zoom_lbl.set_width_chars(6)
+        self.btn_zin = self._icon_btn("zoom-in-symbolic", "Zoom In (+)", self.zoom_in)
+        self.btn_fit_w = self._icon_btn("zoom-fit-best-symbolic", "Fit Width", lambda: self.set_fit_mode("width"))
+        self.btn_fit_p = self._icon_btn("zoom-original-symbolic", "Fit Page", lambda: self.set_fit_mode("page"))
+
+        tb.pack_start(self.btn_zout, False, False, 0)
+        tb.pack_start(self.zoom_lbl, False, False, 0)
+        tb.pack_start(self.btn_zin, False, False, 0)
+        tb.pack_start(self.btn_fit_w, False, False, 0)
+        tb.pack_start(self.btn_fit_p, False, False, 0)
+
+        tb.pack_start(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL), False, False, 4)
+
+        # Rotate & Dark Reading Mode
+        self.btn_rot_l = self._icon_btn("object-rotate-left-symbolic", "Rotate Left", lambda: self.rotate_by(-90))
+        self.btn_rot_r = self._icon_btn("object-rotate-right-symbolic", "Rotate Right", lambda: self.rotate_by(90))
+        self.btn_invert = self._icon_btn(
+            "weather-clear-night-symbolic",
+            "Dark / Invert Reading Mode (Ctrl+I)",
+            self._on_invert_toggled,
+            toggle=True,
+        )
+
+        tb.pack_start(self.btn_rot_l, False, False, 0)
+        tb.pack_start(self.btn_rot_r, False, False, 0)
+        tb.pack_start(self.btn_invert, False, False, 0)
+
+        # Right side: Search & Properties
+        btn_props = self._icon_btn("document-properties-symbolic", "Document Properties", self.action_show_properties)
+        btn_search = self._icon_btn("edit-find-symbolic", "Search Document (Ctrl+F)", self.focus_search)
+        tb.pack_end(btn_props, False, False, 0)
+        tb.pack_end(btn_search, False, False, 0)
+
+        self.content_area.pack_start(tb, False, False, 0)
+
+        # ── Main Stack: Welcome Empty State vs Document Viewer ──
+        self.main_stack = Gtk.Stack()
+        self.main_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.main_stack.set_transition_duration(180)
+        self.content_area.pack_start(self.main_stack, True, True, 0)
+
+        # 1. Empty / Welcome Screen
+        welcome_scroll = Gtk.ScrolledWindow()
+        welcome_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        welcome_outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        welcome_outer.set_halign(Gtk.Align.CENTER)
+        welcome_outer.set_valign(Gtk.Align.CENTER)
+        welcome_outer.set_margin_top(36)
+        welcome_outer.set_margin_bottom(36)
+        welcome_outer.set_size_request(520, -1)
+
+        hero_icon = Gtk.Image.new_from_icon_name("atril", Gtk.IconSize.DIALOG)
+        hero_icon.set_pixel_size(72)
+        welcome_outer.pack_start(hero_icon, False, False, 0)
+
+        hero_title = Gtk.Label(label="Document Viewer")
+        hero_title.get_style_context().add_class("mua-title")
+        welcome_outer.pack_start(hero_title, False, False, 0)
+
+        hero_sub = Gtk.Label(label="Open a PDF document or drag and drop a file onto this window")
+        hero_sub.get_style_context().add_class("mua-dim")
+        welcome_outer.pack_start(hero_sub, False, False, 0)
+
+        open_btn = Gtk.Button(label="Open Document…")
+        open_btn.get_style_context().add_class("mua-btn")
+        open_btn.get_style_context().add_class("mua-btn-accent")
+        open_btn.set_halign(Gtk.Align.CENTER)
+        open_btn.connect("clicked", lambda *_: self.action_open_file())
+        welcome_outer.pack_start(open_btn, False, False, 4)
+
+        self.recent_card = MuaGlassCard(spacing=8)
+        rec_hdr = Gtk.Label(label="Recent Documents", xalign=0)
+        rec_hdr.get_style_context().add_class("mua-section-title")
+        self.recent_card.pack_start(rec_hdr, False, False, 0)
+
+        self.recent_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.recent_card.pack_start(self.recent_list_box, False, False, 0)
+        welcome_outer.pack_start(self.recent_card, False, False, 8)
+
+        welcome_scroll.add(welcome_outer)
+        self.main_stack.add_named(welcome_scroll, "welcome")
+
+        # 2. Viewer View (Sidebar + Page Canvas)
+        self.paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+        self.paned.set_position(230)
+
+        # Left Sidebar
+        self.sidebar_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.sidebar_box.get_style_context().add_class("doc-sidebar")
+        self.sidebar_box.set_size_request(210, -1)
+
+        tab_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        tab_bar.get_style_context().add_class("doc-tab-bar")
+        self.tab_thumbs_btn = Gtk.Button(label="Pages")
+        self.tab_thumbs_btn.get_style_context().add_class("doc-tab-btn")
+        self.tab_thumbs_btn.get_style_context().add_class("doc-tab-active")
+        self.tab_thumbs_btn.connect("clicked", lambda *_: self.set_sidebar_tab("thumbs"))
+
+        self.tab_search_btn = Gtk.Button(label="Search")
+        self.tab_search_btn.get_style_context().add_class("doc-tab-btn")
+        self.tab_search_btn.connect("clicked", lambda *_: self.set_sidebar_tab("search"))
+
+        tab_bar.pack_start(self.tab_thumbs_btn, True, True, 0)
+        tab_bar.pack_start(self.tab_search_btn, True, True, 0)
+        self.sidebar_box.pack_start(tab_bar, False, False, 0)
+
+        self.sidebar_stack = Gtk.Stack()
+        self.sidebar_stack.set_transition_type(Gtk.StackTransitionType.SLIDE_LEFT_RIGHT)
+        self.sidebar_stack.set_transition_duration(150)
+
+        # Thumbnails tab
+        self.thumb_scroll = Gtk.ScrolledWindow()
+        self.thumb_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.thumb_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.thumb_vbox.set_margin_top(6)
+        self.thumb_vbox.set_margin_bottom(8)
+        self.thumb_scroll.add(self.thumb_vbox)
+        self.sidebar_stack.add_named(self.thumb_scroll, "thumbs")
+
+        # Search tab
+        search_panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        search_panel.set_border_width(8)
+        self.search_bar = MuaSearchBar(placeholder="Search text…", on_changed=self._on_search_changed)
+        search_panel.pack_start(self.search_bar, False, False, 0)
+
+        self.search_status_lbl = Gtk.Label(label="Type to search across all pages", xalign=0)
+        self.search_status_lbl.get_style_context().add_class("mua-dim")
+        self.search_status_lbl.set_line_wrap(True)
+        search_panel.pack_start(self.search_status_lbl, False, False, 0)
+
+        s_scroll = Gtk.ScrolledWindow()
+        s_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.search_listbox = Gtk.ListBox()
+        self.search_listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.search_listbox.connect("row-activated", self._on_search_row_activated)
+        s_scroll.add(self.search_listbox)
+        search_panel.pack_start(s_scroll, True, True, 0)
+        self.sidebar_stack.add_named(search_panel, "search")
+
+        self.sidebar_box.pack_start(self.sidebar_stack, True, True, 0)
+        self.paned.pack1(self.sidebar_box, False, False)
+
+        # Page Canvas inside ScrolledWindow
+        self.canvas_scroll = Gtk.ScrolledWindow()
+        self.canvas_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        self.canvas_scroll.get_style_context().add_class("doc-canvas-wrap")
+        self.canvas_scroll.connect("size-allocate", self._on_viewport_resized)
+
+        self.canvas = Gtk.DrawingArea()
+        self.canvas.set_can_focus(True)
+        self.canvas.add_events(
+            Gdk.EventMask.SCROLL_MASK
+            | Gdk.EventMask.SMOOTH_SCROLL_MASK
+            | Gdk.EventMask.BUTTON_PRESS_MASK
+        )
+        self.canvas.connect("draw", self._on_canvas_draw)
+        self.canvas.connect("scroll-event", self._on_canvas_scroll)
+        self.canvas.connect("button-press-event", lambda w, _e: (w.grab_focus(), False)[1])
+        self.canvas_scroll.add(self.canvas)
+
+        self.paned.pack2(self.canvas_scroll, True, False)
+        self.main_stack.add_named(self.paned, "viewer")
+
+        # ── Status Bar ──
+        sb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        sb.get_style_context().add_class("mua-statusbar")
+        self.status_left = Gtk.Label(label="No document open", xalign=0)
+        self.status_left.set_ellipsize(Pango.EllipsizeMode.END)
+        self.status_right = Gtk.Label(label="", xalign=1)
+        self.status_right.get_style_context().add_class("mua-dim")
+        sb.pack_start(self.status_left, True, True, 0)
+        sb.pack_end(self.status_right, False, False, 0)
+        self.content_area.pack_end(sb, False, False, 0)
+
+        self._update_controls_sensitivity()
+
+    def _setup_dnd(self):
+        self.drag_dest_set(
+            Gtk.DestDefaults.ALL,
+            [Gtk.TargetEntry.new("text/uri-list", 0, 0)],
+            Gdk.DragAction.COPY,
+        )
+        self.connect("drag-data-received", self._on_drag_data_received)
+
+    def _on_drag_data_received(self, _widget, _ctx, _x, _y, data, _info, _time):
+        uris = data.get_uris()
+        for uri in uris:
+            p = _uri_to_path(uri)
+            if p and os.path.isfile(p) and p.lower().endswith(".pdf"):
+                self.open_document(p)
+                return
+        if uris:
+            p = _uri_to_path(uris[0])
+            if p and os.path.isfile(p):
+                self.open_document(p)
+
+    def _populate_recent_screen(self):
+        for child in self.recent_list_box.get_children():
+            self.recent_list_box.remove(child)
+
+        recent = _load_recent()
+        if not recent:
+            # Suggest PDFs from ~/Documents if no recent history yet
+            docs_dir = os.path.expanduser("~/Documents")
+            if os.path.isdir(docs_dir):
+                try:
+                    found = []
+                    for fn in os.listdir(docs_dir):
+                        if fn.lower().endswith(".pdf"):
+                            fp = os.path.join(docs_dir, fn)
+                            if os.path.isfile(fp):
+                                found.append((os.path.getmtime(fp), fp))
+                    found.sort(reverse=True)
+                    recent = [fp for _, fp in found[:6]]
+                except Exception:
+                    pass
+
+        if not recent:
+            lbl = Gtk.Label(label="No recent PDF documents yet.", xalign=0)
+            lbl.get_style_context().add_class("mua-dim")
+            self.recent_list_box.pack_start(lbl, False, False, 2)
+        else:
+            for path in recent[:7]:
+                btn = Gtk.Button()
+                btn.get_style_context().add_class("doc-recent-row")
+                hb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+                hb.pack_start(
+                    Gtk.Image.new_from_icon_name("application-pdf", Gtk.IconSize.LARGE_TOOLBAR),
+                    False,
+                    False,
+                    0,
+                )
+                vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                nl = Gtk.Label(label=os.path.basename(path), xalign=0)
+                nl.set_ellipsize(Pango.EllipsizeMode.END)
+                pl = Gtk.Label(label=os.path.dirname(path), xalign=0)
+                pl.get_style_context().add_class("mua-dim")
+                pl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+                pl.set_markup(f"<small>{GLib.markup_escape_text(os.path.dirname(path))}</small>")
+                vb.pack_start(nl, False, False, 0)
+                vb.pack_start(pl, False, False, 0)
+                hb.pack_start(vb, True, True, 0)
+                btn.add(hb)
+                btn.connect("clicked", lambda _b, fp=path: self.open_document(fp))
+                self.recent_list_box.pack_start(btn, False, False, 0)
+
+        self.recent_list_box.show_all()
+
+    def _update_controls_sensitivity(self):
+        has_doc = self.backend is not None
+        for w in (
+            self.btn_prev,
+            self.btn_next,
+            self.page_entry,
+            self.btn_zout,
+            self.btn_zin,
+            self.btn_fit_w,
+            self.btn_fit_p,
+            self.btn_rot_l,
+            self.btn_rot_r,
+            self.btn_invert,
+        ):
+            w.set_sensitive(has_doc)
+        if has_doc:
+            self.btn_prev.set_sensitive(self.current_page > 0)
+            self.btn_next.set_sensitive(self.current_page < self.backend.num_pages - 1)
+
+    def action_open_file(self):
+        native = _run_native_dialog(["--open", "--title", "Open Document", "--filter", "PDF Documents|*.pdf"])
+        if native is not None:
+            if native:
+                self.open_document(native[0])
+            return
+
+        dlg = Gtk.FileChooserDialog(
+            title="Open Document",
+            transient_for=self,
+            action=Gtk.FileChooserAction.OPEN,
+        )
+        dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_OPEN, Gtk.ResponseType.OK)
+        flt = Gtk.FileFilter()
+        flt.set_name("PDF Documents (*.pdf)")
+        flt.add_mime_type("application/pdf")
+        flt.add_pattern("*.pdf")
+        flt.add_pattern("*.PDF")
+        dlg.add_filter(flt)
+
+        flt_all = Gtk.FileFilter()
+        flt_all.set_name("All Files")
+        flt_all.add_pattern("*")
+        dlg.add_filter(flt_all)
+
+        docs_dir = os.path.expanduser("~/Documents")
+        if os.path.isdir(docs_dir):
+            dlg.set_current_folder(docs_dir)
+
+        resp = dlg.run()
+        fname = dlg.get_filename()
+        dlg.destroy()
+        if resp == Gtk.ResponseType.OK and fname:
+            self.open_document(fname)
+
+    def open_document(self, path):
+        path = _uri_to_path(path)
+        if not path or not os.path.isfile(path):
+            self.show_toast("File not found")
+            return False
+
+        try:
+            backend = PdfDocumentBackend(path)
+        except Exception as exc:
+            self.show_toast(f"Failed to open PDF: {exc}", 3500)
+            return False
+
+        self.doc_generation += 1
+        gen = self.doc_generation
+        self.backend = backend
+        self.current_page = 0
+        self.rotation = 0
+        self.fit_mode = "width"
+        self._current_pixbuf = None
+        self._current_render_dpi = 0
+
+        _save_recent(path)
+
+        base = os.path.basename(path)
+        self.set_title(f"{base} — Documents")
+        if getattr(self, "title_label", None) is not None:
+            self.title_label.set_text(f"{base} — Documents")
+
+        self.page_total_lbl.set_text(f"/ {backend.num_pages}")
+        self.page_entry.set_text("1")
+        self.search_bar.entry.set_text("")
+        for child in self.search_listbox.get_children():
+            self.search_listbox.remove(child)
+        self.search_status_lbl.set_text("Type to search across all pages")
+
+        self.main_stack.set_visible_child_name("viewer")
+        self._build_thumbnail_placeholders(gen)
+        self._update_controls_sensitivity()
+        self._render_current_page()
+        self._update_status()
+        return False
+
+    def _build_thumbnail_placeholders(self, gen):
+        for child in self.thumb_vbox.get_children():
+            self.thumb_vbox.remove(child)
+        self._thumb_widgets = []
+
+        if self.backend is None:
+            return
+
+        for idx in range(self.backend.num_pages):
+            btn = Gtk.Button()
+            btn.get_style_context().add_class("doc-thumb-row")
+            if idx == self.current_page:
+                btn.get_style_context().add_class("doc-thumb-active")
+
+            vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            vb.set_halign(Gtk.Align.CENTER)
+
+            img = Gtk.Image.new_from_icon_name("x-office-document-symbolic", Gtk.IconSize.DIALOG)
+            img.set_size_request(120, 150)
+            vb.pack_start(img, False, False, 0)
+
+            lbl = Gtk.Label(label=f"Page {idx + 1}")
+            lbl.get_style_context().add_class("mua-dim")
+            vb.pack_start(lbl, False, False, 0)
+
+            btn.add(vb)
+            btn.connect("clicked", lambda _b, p=idx: self.go_to_page(p))
+            self.thumb_vbox.pack_start(btn, False, False, 0)
+            self._thumb_widgets.append((btn, img))
+
+        self.thumb_vbox.show_all()
+
+        # Render thumbnails asynchronously in background thread
+        backend = self.backend
+
+        def _render_thumbs():
+            for idx in range(backend.num_pages):
+                if gen != self.doc_generation:
+                    return
+                pb = backend.render_page(idx, dpi=32)
+                if gen != self.doc_generation:
+                    return
+                if pb is not None:
+                    w, h = pb.get_width(), pb.get_height()
+                    max_w, max_h = 136, 178
+                    scale = min(max_w / max(1, w), max_h / max(1, h), 1.0)
+                    tw = max(1, int(round(w * scale)))
+                    th = max(1, int(round(h * scale)))
+                    scaled = pb.scale_simple(tw, th, GdkPixbuf.InterpType.BILINEAR)
+                    GLib.idle_add(self._apply_thumbnail, gen, idx, scaled)
+
+        self._thumb_executor.submit(_render_thumbs)
+
+    def _apply_thumbnail(self, gen, idx, pixbuf):
+        if gen != self.doc_generation or idx >= len(self._thumb_widgets):
+            return False
+        _btn, img = self._thumb_widgets[idx]
+        img.set_size_request(-1, -1)
+        img.set_from_pixbuf(pixbuf)
+        return False
+
+    def _highlight_active_thumb(self):
+        for idx, (btn, _img) in enumerate(self._thumb_widgets):
+            sc = btn.get_style_context()
+            if idx == self.current_page:
+                sc.add_class("doc-thumb-active")
+            else:
+                sc.remove_class("doc-thumb-active")
+
+    def _compute_target_dpi(self):
+        if self.backend is None:
+            return 110
+        w_pts, h_pts = self.backend.page_size_pts
+        if self.rotation % 180 == 90:
+            w_pts, h_pts = h_pts, w_pts
+
+        alloc = self.canvas_scroll.get_allocation()
+        vw = max(320, alloc.width - 48)
+        vh = max(320, alloc.height - 48)
+
+        if self.fit_mode == "width":
+            scale = vw / max(1.0, w_pts)
+            self.zoom = scale
+        elif self.fit_mode == "page":
+            scale = min(vw / max(1.0, w_pts), vh / max(1.0, h_pts))
+            self.zoom = scale
+        else:
+            scale = self.zoom
+
+        dpi = int(round(max(36.0, min(260.0, scale * 72.0))))
+        # Quantize DPI to steps of 12 for higher cache hit rate
+        dpi = max(36, min(264, int(round(dpi / 12.0)) * 12))
+        return dpi
+
+    def _render_current_page(self):
+        if self.backend is None:
+            return
+        gen = self.doc_generation
+        page_idx = self.current_page
+        dpi = self._compute_target_dpi()
+        backend = self.backend
+
+        # Immediate cache hit -> zero flicker!
+        cached = backend.get_cached(page_idx, dpi)
+        if cached is not None:
+            self._apply_rendered_page(gen, page_idx, dpi, cached)
+            self._prefetch_neighbors(gen, page_idx, dpi)
+            return
+
+        def _worker():
+            pb = backend.render_page(page_idx, dpi=dpi)
+            if gen == self.doc_generation and page_idx == self.current_page and pb is not None:
+                GLib.idle_add(self._apply_rendered_page, gen, page_idx, dpi, pb)
+                self._prefetch_neighbors(gen, page_idx, dpi)
+
+        self._executor.submit(_worker)
+
+    def _prefetch_neighbors(self, gen, page_idx, dpi):
+        backend = self.backend
+        if backend is None:
+            return
+        for neighbor in (page_idx + 1, page_idx - 1):
+            if 0 <= neighbor < backend.num_pages and backend.get_cached(neighbor, dpi) is None:
+                def _pf(n=neighbor):
+                    if gen == self.doc_generation:
+                        backend.render_page(n, dpi=dpi)
+                self._executor.submit(_pf)
+
+    def _apply_rendered_page(self, gen, page_idx, dpi, pixbuf):
+        if gen != self.doc_generation or page_idx != self.current_page:
+            return False
+        self._current_pixbuf = pixbuf
+        self._current_render_dpi = dpi
+        self._update_canvas_size()
+        self.canvas.queue_draw()
+        self._update_status()
+        return False
+
+    def _get_display_pixbuf(self):
+        pb = self._current_pixbuf
+        if pb is None:
+            return None
+        if self.rotation == 90:
+            return pb.rotate_simple(GdkPixbuf.PixbufRotation.CLOCKWISE)
+        if self.rotation == 180:
+            return pb.rotate_simple(GdkPixbuf.PixbufRotation.UPSIDEDOWN)
+        if self.rotation == 270:
+            return pb.rotate_simple(GdkPixbuf.PixbufRotation.COUNTERCLOCKWISE)
+        return pb
+
+    def _compute_draw_size(self):
+        if self.backend is None:
+            return 0, 0
+        w_pts, h_pts = self.backend.page_size_pts
+        if self.rotation % 180 == 90:
+            w_pts, h_pts = h_pts, w_pts
+        self._compute_target_dpi()
+        dw = max(40, int(round(w_pts * self.zoom)))
+        dh = max(40, int(round(h_pts * self.zoom)))
+        return dw, dh
+
+    def _update_canvas_size(self):
+        dw, dh = self._compute_draw_size()
+        if dw > 0 and dh > 0:
+            self.canvas.set_size_request(dw + 48, dh + 48)
+
+    def _on_canvas_draw(self, widget, cr):
+        alloc = widget.get_allocation()
+        pb = self._get_display_pixbuf()
+        if pb is None:
+            if self.backend is not None:
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.72)
+                cr.select_font_face("Ubuntu", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+                cr.set_font_size(14)
+                msg = f"Rendering page {self.current_page + 1}…"
+                ext = cr.text_extents(msg)
+                cr.move_to((alloc.width - ext.width) / 2.0, (alloc.height + ext.height) / 2.0)
+                cr.show_text(msg)
+            return False
+
+        dw, dh = self._compute_draw_size()
+        px = max(24.0, (alloc.width - dw) / 2.0)
+        py = max(24.0, (alloc.height - dh) / 2.0)
+
+        # Soft drop shadow behind page
+        cr.save()
+        for off, alpha in ((6, 0.14), (3, 0.22), (1, 0.30)):
+            cr.set_source_rgba(0.0, 0.0, 0.0, alpha)
+            cr.rectangle(px - off + 2, py - off + 4, dw + off * 2, dh + off * 2)
+            cr.fill()
+        cr.restore()
+
+        # Paint page (with smooth scaling & optional dark/invert mode)
+        cr.save()
+        cr.rectangle(px, py, dw, dh)
+        cr.clip()
+
+        sx = dw / max(1, pb.get_width())
+        sy = dh / max(1, pb.get_height())
+
+        if self.invert_mode:
+            cr.push_group()
+            cr.set_source_rgb(1.0, 1.0, 1.0)
+            cr.rectangle(px, py, dw, dh)
+            cr.fill()
+            cr.save()
+            cr.translate(px, py)
+            cr.scale(sx, sy)
+            Gdk.cairo_set_source_pixbuf(cr, pb, 0, 0)
+            cr.get_source().set_filter(cairo.FILTER_BEST)
+            cr.paint()
+            cr.restore()
+            # Invert via DIFFERENCE with soft off-white for comfortable dark reading
+            cr.set_operator(cairo.OPERATOR_DIFFERENCE)
+            cr.set_source_rgb(0.92, 0.92, 0.92)
+            cr.rectangle(px, py, dw, dh)
+            cr.fill()
+            cr.pop_group_to_source()
+            cr.paint()
+        else:
+            cr.set_source_rgb(1.0, 1.0, 1.0)
+            cr.rectangle(px, py, dw, dh)
+            cr.fill()
+            cr.translate(px, py)
+            cr.scale(sx, sy)
+            Gdk.cairo_set_source_pixbuf(cr, pb, 0, 0)
+            cr.get_source().set_filter(cairo.FILTER_BEST)
+            cr.paint()
+
+        cr.restore()
+
+        # Crisp page border
+        cr.save()
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.18 if self.invert_mode else 0.35)
+        cr.set_line_width(1.0)
+        cr.rectangle(px + 0.5, py + 0.5, dw - 1.0, dh - 1.0)
+        cr.stroke()
+        cr.restore()
+        return False
+
+    def _on_viewport_resized(self, _w, _alloc):
+        if self.backend is None or self.fit_mode == "custom":
+            return
+        if self._resize_timer:
+            GLib.source_remove(self._resize_timer)
+        self._resize_timer = GLib.timeout_add(120, self._handle_resize_debounced)
+
+    def _handle_resize_debounced(self):
+        self._resize_timer = 0
+        if self.backend is not None and self.fit_mode in ("width", "page"):
+            self._render_current_page()
+        return False
+
+    def _on_canvas_scroll(self, _widget, ev):
+        if ev.state & Gdk.ModifierType.CONTROL_MASK:
+            if ev.direction == Gdk.ScrollDirection.UP or (ev.direction == Gdk.ScrollDirection.SMOOTH and ev.delta_y < 0):
+                self.zoom_in()
+                return True
+            if ev.direction == Gdk.ScrollDirection.DOWN or (ev.direction == Gdk.ScrollDirection.SMOOTH and ev.delta_y > 0):
+                self.zoom_out()
+                return True
+        return False
+
+    def go_to_page(self, page_idx):
+        if self.backend is None:
+            return
+        page_idx = max(0, min(self.backend.num_pages - 1, int(page_idx)))
+        if page_idx == self.current_page and self._current_pixbuf is not None:
+            return
+        self.current_page = page_idx
+        self.page_entry.set_text(str(page_idx + 1))
+        self._highlight_active_thumb()
+        self._update_controls_sensitivity()
+        # Reset vertical scroll to top of new page
+        vadj = self.canvas_scroll.get_vadjustment()
+        if vadj is not None:
+            vadj.set_value(0)
+        self._render_current_page()
+
+    def prev_page(self):
+        if self.backend is not None and self.current_page > 0:
+            self.go_to_page(self.current_page - 1)
+
+    def next_page(self):
+        if self.backend is not None and self.current_page < self.backend.num_pages - 1:
+            self.go_to_page(self.current_page + 1)
+
+    def _on_page_entry_activate(self, entry):
+        if self.backend is None:
+            return
+        try:
+            num = int(entry.get_text().strip())
+            self.go_to_page(num - 1)
+            self.canvas.grab_focus()
+        except ValueError:
+            entry.set_text(str(self.current_page + 1))
+
+    def zoom_in(self):
+        if self.backend is None:
+            return
+        self.fit_mode = "custom"
+        self.zoom = min(4.0, self.zoom * 1.18)
+        self._render_current_page()
+
+    def zoom_out(self):
+        if self.backend is None:
+            return
+        self.fit_mode = "custom"
+        self.zoom = max(0.25, self.zoom / 1.18)
+        self._render_current_page()
+
+    def set_fit_mode(self, mode):
+        if self.backend is None:
+            return
+        self.fit_mode = mode
+        self._render_current_page()
+
+    def rotate_by(self, delta):
+        if self.backend is None:
+            return
+        self.rotation = (self.rotation + delta) % 360
+        self._update_canvas_size()
+        self.canvas.queue_draw()
+        self._update_status()
+
+    def toggle_invert_mode(self):
+        self.btn_invert.set_active(not self.btn_invert.get_active())
+
+    def _on_invert_toggled(self, btn):
+        self.invert_mode = btn.get_active()
+        self.canvas.queue_draw()
+        self.show_toast("Dark Reading Mode On" if self.invert_mode else "Dark Reading Mode Off", 1400)
+
+    def toggle_sidebar(self):
+        self.btn_sidebar.set_active(not self.btn_sidebar.get_active())
+
+    def _on_sidebar_toggled(self, btn):
+        self.sidebar_visible = btn.get_active()
+        if getattr(self, "sidebar_box", None) is None:
+            return
+        self.sidebar_box.set_visible(self.sidebar_visible)
+
+    def set_sidebar_tab(self, tab):
+        self.sidebar_tab = tab
+        self.sidebar_stack.set_visible_child_name(tab)
+        for name, b in (("thumbs", self.tab_thumbs_btn), ("search", self.tab_search_btn)):
+            sc = b.get_style_context()
+            if name == tab:
+                sc.add_class("doc-tab-active")
+            else:
+                sc.remove_class("doc-tab-active")
+
+    def focus_search(self):
+        if self.backend is None:
+            return
+        if not self.sidebar_visible:
+            self.btn_sidebar.set_active(True)
+        self.set_sidebar_tab("search")
+        self.search_bar.entry.grab_focus()
+
+    def _on_search_changed(self, text):
+        if self._search_timer:
+            GLib.source_remove(self._search_timer)
+        self._search_timer = GLib.timeout_add(220, self._run_search_async, text)
+
+    def _run_search_async(self, query):
+        self._search_timer = 0
+        if self.backend is None:
+            return False
+        q = (query or "").strip()
+        if not q:
+            for child in self.search_listbox.get_children():
+                self.search_listbox.remove(child)
+            self.search_status_lbl.set_text("Type to search across all pages")
+            return False
+
+        gen = self.doc_generation
+        backend = self.backend
+        self.search_status_lbl.set_text("Searching…")
+
+        def _worker():
+            hits = backend.search(q)
+            GLib.idle_add(self._populate_search_results, gen, q, hits)
+
+        self._executor.submit(_worker)
+        return False
+
+    def _populate_search_results(self, gen, query, hits):
+        if gen != self.doc_generation:
+            return False
+        for child in self.search_listbox.get_children():
+            self.search_listbox.remove(child)
+
+        if not hits:
+            self.search_status_lbl.set_text(f"No matches for “{query}”")
+            return False
+
+        total_hits = sum(c for _, c, _ in hits)
+        self.search_status_lbl.set_text(f"{total_hits} match{'es' if total_hits != 1 else ''} on {len(hits)} page{'s' if len(hits) != 1 else ''}")
+
+        q_esc = re.escape(query)
+        pattern = re.compile(q_esc, re.IGNORECASE)
+
+        for page_idx, count, snippet in hits:
+            row = Gtk.ListBoxRow()
+            row.page_idx = page_idx
+            vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+            hdr = Gtk.Label(xalign=0)
+            hdr.set_markup(
+                f"<b>Page {page_idx + 1}</b>  <span alpha='65%'><small>({count} hit{'s' if count != 1 else ''})</small></span>"
+            )
+            vb.pack_start(hdr, False, False, 0)
+
+            # Highlight query inside snippet
+            parts = []
+            last = 0
+            for m in pattern.finditer(snippet):
+                parts.append(GLib.markup_escape_text(snippet[last : m.start()]))
+                parts.append(f"<span background='#DD4814' foreground='#FFFFFF'><b>{GLib.markup_escape_text(m.group(0))}</b></span>")
+                last = m.end()
+            parts.append(GLib.markup_escape_text(snippet[last:]))
+            sn_lbl = Gtk.Label(xalign=0)
+            sn_lbl.set_line_wrap(True)
+            sn_lbl.set_max_width_chars(24)
+            sn_lbl.set_markup(f"<small>{''.join(parts)}</small>")
+            vb.pack_start(sn_lbl, False, False, 0)
+
+            row.add(vb)
+            self.search_listbox.add(row)
+
+        self.search_listbox.show_all()
+        return False
+
+    def _on_search_row_activated(self, _lb, row):
+        page_idx = getattr(row, "page_idx", None)
+        if page_idx is not None:
+            self.go_to_page(page_idx)
+
+    def action_show_properties(self):
+        if self.backend is None:
+            self.show_toast("Open a document first")
+            return
+        DocumentPropertiesDialog(self, self.chameleon, self.backend)
+
+    def _update_status(self):
+        if self.backend is None:
+            self.status_left.set_text("No document open")
+            self.status_right.set_text("")
+            self.zoom_lbl.set_text("100%")
+            return
+
+        pct = int(round(self.zoom * 100))
+        if self.fit_mode == "width":
+            self.zoom_lbl.set_text(f"{pct}%")
+        elif self.fit_mode == "page":
+            self.zoom_lbl.set_text(f"{pct}%")
+        else:
+            self.zoom_lbl.set_text(f"{pct}%")
+
+        base = os.path.basename(self.backend.path)
+        self.status_left.set_text(f"{base}  •  Page {self.current_page + 1} of {self.backend.num_pages}")
+        rot_txt = f"  •  {self.rotation}°" if self.rotation else ""
+        inv_txt = "  •  Dark Mode" if self.invert_mode else ""
+        self.status_right.set_text(f"{pct}%{rot_txt}{inv_txt}  •  {self.backend.backend_name}")
+
+    def _on_key_press_doc(self, _widget, ev):
+        focus = self.get_focus()
+        in_entry = isinstance(focus, Gtk.Entry)
+        ctrl = bool(ev.state & Gdk.ModifierType.CONTROL_MASK)
+
+        if ctrl and ev.keyval in (Gdk.KEY_o, Gdk.KEY_O):
+            self.action_open_file()
+            return True
+        if ctrl and ev.keyval in (Gdk.KEY_f, Gdk.KEY_F):
+            self.focus_search()
+            return True
+        if ctrl and ev.keyval in (Gdk.KEY_q, Gdk.KEY_Q):
+            self.close()
+            return True
+        if ctrl and ev.keyval in (Gdk.KEY_i, Gdk.KEY_I):
+            self.toggle_invert_mode()
+            return True
+        if ev.keyval == Gdk.KEY_F9:
+            self.toggle_sidebar()
+            return True
+
+        if in_entry:
+            if ev.keyval == Gdk.KEY_Escape:
+                self.canvas.grab_focus()
+                return True
+            return False
+
+        if ev.keyval in (Gdk.KEY_Left, Gdk.KEY_Page_Up):
+            self.prev_page()
+            return True
+        if ev.keyval in (Gdk.KEY_Right, Gdk.KEY_Page_Down):
+            self.next_page()
+            return True
+        if ev.keyval == Gdk.KEY_Home:
+            self.go_to_page(0)
+            return True
+        if ev.keyval == Gdk.KEY_End and self.backend is not None:
+            self.go_to_page(self.backend.num_pages - 1)
+            return True
+        if ev.keyval in (Gdk.KEY_plus, Gdk.KEY_equal, Gdk.KEY_KP_Add):
+            self.zoom_in()
+            return True
+        if ev.keyval in (Gdk.KEY_minus, Gdk.KEY_KP_Subtract):
+            self.zoom_out()
+            return True
+        if ev.keyval == Gdk.KEY_0:
+            self.set_fit_mode("width")
+            return True
+        return False
+
+    def _on_destroy(self, _w):
+        self.doc_generation += 1
+        self._executor.shutdown(wait=False, cancel_futures=True)
+        self._thumb_executor.shutdown(wait=False, cancel_futures=True)
+
+
+class DocumentViewerApp(MuaApplication):
+    def __init__(self, initial_path=None):
+        super().__init__("org.unity78.DocumentViewer")
+        self._initial_path = initial_path
+
+    def do_startup(self):
+        super().do_startup()
+        _install_doc_css()
+
+    def do_activate(self):
+        win = self.get_active_window()
+        if win is None:
+            win = DocumentViewerWindow(self, self._initial_path)
+            win.show_all()
+            if not self._initial_path:
+                win.main_stack.set_visible_child_name("welcome")
+        else:
+            if self._initial_path:
+                win.open_document(self._initial_path)
+            win.present()
+
+
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith("-")]
+    initial = _uri_to_path(args[0]) if args else None
+    app = DocumentViewerApp(initial)
+    return app.run([])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

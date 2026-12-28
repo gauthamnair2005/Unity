@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Task Manager
+GenericName=System Monitor
+Comment=Monitor running processes, CPU, memory, GPU, drives, network, and NPU telemetry
+Exec=/opt/unity-7.8/bin/unity-task-manager
+Icon=unity-task-manager
+Terminal=false
+Categories=System;Monitor;
+Keywords=Task;Manager;System;Monitor;Processes;CPU;Memory;RAM;GPU;Disk;Network;NPU;Performance;
+StartupNotify=true
+StartupWMClass=unity-task-manager

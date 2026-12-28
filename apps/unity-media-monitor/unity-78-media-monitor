@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""
+Unity 7.8 MUA Removable Media & ISO Autostart Menu Daemon (`unity-78-media-monitor`)
+Monitors Gio.VolumeMonitor for newly inserted USB drives, CD/DVD optical discs, and
+mounted ISO disk images, presenting a sleek MUA Chameleon Blurred Glass autostart
+action prompt ("Open in Files", "Play Media", "Manage in Disks", "Terminal", "Eject").
+"""
+
+import os
+import signal
+import subprocess
+import sys
+import time
+
+for p in ("/opt/unity-7.8/lib/mua", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mua")):
+    if os.path.isdir(p) and p not in sys.path:
+        sys.path.insert(0, p)
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, Gio, GLib, Gtk
+
+from mua.chameleon import ChameleonEngine
+from mua.theme import install_mua_css, paint_mua_glass, update_mua_accent_css
+from mua.widgets import MuaActionCircle, _animate_window_fade_in, _set_x11_mua_glass_property
+
+
+def _detect_media_kind(mount_path, label=""):
+    """Classify removable/optical/ISO media to offer smart primary actions."""
+    low_lbl = (label or "").lower()
+    if mount_path and os.path.isdir(mount_path):
+        try:
+            entries = {e.lower() for e in os.listdir(mount_path)}
+            if "video_ts" in entries or "bdmv" in entries:
+                return "video-disc", "Video Disc / ISO"
+            if "dcim" in entries:
+                return "photos", "Camera / Photos Media"
+            if any(e.endswith((".mp3", ".flac", ".ogg", ".wav", ".mp4", ".mkv")) for e in entries):
+                return "media", "Media Storage"
+        except Exception:
+            pass
+    if any(k in low_lbl for k in ("iso", "cd", "dvd", "ubuntu", "linux")):
+        return "iso", "Disk Image / Optical Disc"
+    return "drive", "Removable Drive"
+
+
+class AutostartMediaPrompt(Gtk.Window):
+    """Centered MUA Chameleon Glass Autostart Prompt for newly attached media."""
+
+    def __init__(self, chameleon, title, mount_path, media_kind="drive", mount_obj=None):
+        super().__init__(type=Gtk.WindowType.TOPLEVEL, title=f"{title} — Removable Media")
+        self.chameleon = chameleon
+        self._mount_path = mount_path
+        self._mount_obj = mount_obj
+
+        self.set_decorated(False)
+        self.set_resizable(False)
+        self.set_keep_above(True)
+        self.set_position(Gtk.WindowPosition.CENTER)
+        self.set_default_size(560, 230)
+        self.get_style_context().add_class("mua-dialog")
+
+        screen = self.get_screen()
+        visual = screen.get_rgba_visual()
+        if visual is not None:
+            self.set_visual(visual)
+        self.set_app_paintable(True)
+
+        self.connect("realize", lambda *_: _set_x11_mua_glass_property(self.get_window(), 1 if chameleon.glass_enabled else 0, radius=12))
+        self.connect("map", lambda *_: _animate_window_fade_in(self, duration_ms=160))
+        self.connect("draw", self._on_draw)
+        self.connect("key-press-event", lambda _w, ev: (self.destroy(), True)[1] if ev.keyval == Gdk.KEY_Escape else False)
+
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        vb.set_border_width(22)
+        self.add(vb)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        ic = Gtk.Image.new_from_icon_name(
+            "media-optical-symbolic" if media_kind in ("iso", "video-disc") else "drive-removable-media-symbolic",
+            Gtk.IconSize.DIALOG,
+        )
+        ic.set_pixel_size(34)
+        hdr.pack_start(ic, False, False, 0)
+
+        txt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        t_lbl = Gtk.Label(xalign=0)
+        t_lbl.get_style_context().add_class("mua-title")
+        t_lbl.set_text(title)
+        txt.pack_start(t_lbl, False, False, 0)
+
+        s_lbl = Gtk.Label(xalign=0)
+        s_lbl.get_style_context().add_class("mua-subtitle")
+        s_lbl.set_text(f"Choose what to do with {mount_path or 'this device'}:")
+        txt.pack_start(s_lbl, False, False, 0)
+        hdr.pack_start(txt, True, True, 0)
+        vb.pack_start(hdr, False, False, 0)
+
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=18)
+        row.set_halign(Gtk.Align.CENTER)
+        row.set_margin_top(6)
+
+        actions = [
+            ("Open in Files", "system-file-manager-symbolic", lambda: self._launch(["/opt/unity-7.8/bin/unity-files", mount_path])),
+        ]
+        if media_kind == "photos":
+            actions.append(("View Photos", "folder-pictures-symbolic", lambda: self._launch(["/opt/unity-7.8/bin/unity-photos", mount_path])))
+        elif media_kind in ("video-disc", "media"):
+            actions.append(("Play Media", "unity-media-player-symbolic", lambda: self._launch(["/opt/unity-7.8/bin/unity-media-player", mount_path])))
+        actions.extend([
+            ("Disks", "org.gnome.DiskUtility-symbolic", lambda: self._launch(["/opt/unity-7.8/bin/unity-disks"])),
+            ("Terminal", "utilities-terminal-symbolic", lambda: self._launch(["/opt/unity-7.8/bin/unity-terminal"], cwd=mount_path)),
+            ("Eject", "media-eject-symbolic", self._eject_media),
+            ("Ignore", "window-close-symbolic", lambda: None),
+        ])
+
+        for lbl, icon, cb in actions:
+            def _wrap(fn=cb):
+                self.destroy()
+                if fn:
+                    fn()
+            row.pack_start(MuaActionCircle(lbl, icon, on_click=_wrap), False, False, 0)
+
+        vb.pack_start(row, True, True, 0)
+        self.show_all()
+
+    def _launch(self, cmd, cwd=None):
+        try:
+            subprocess.Popen(
+                cmd,
+                cwd=cwd if (cwd and os.path.isdir(cwd)) else None,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
+
+    def _eject_media(self):
+        if self._mount_obj is not None:
+            try:
+                if self._mount_obj.can_eject():
+                    self._mount_obj.eject_with_operation(Gio.MountUnmountFlags.NONE, None, None, None)
+                    return
+                if self._mount_obj.can_unmount():
+                    self._mount_obj.unmount_with_operation(Gio.MountUnmountFlags.NONE, None, None, None)
+                    return
+            except Exception:
+                pass
+        if self._mount_path:
+            subprocess.Popen(["gio", "mount", "-u", self._mount_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def _on_draw(self, widget, cr):
+        alloc = widget.get_allocation()
+        paint_mua_glass(cr, alloc.width, alloc.height, self.chameleon, radius=12.0, draw_border=True)
+        return False
+
+
+class MediaMonitorDaemon:
+    """Listens for newly mounted USB drives, optical discs, and loop ISO mounts."""
+
+    def __init__(self):
+        self.chameleon = ChameleonEngine()
+        install_mua_css(self.chameleon.accent_hex)
+        self.chameleon.connect("changed", lambda ch: update_mua_accent_css(ch.accent_hex))
+        self._startup_ts = time.monotonic()
+        self._recent_paths = {}
+
+        self._vm = Gio.VolumeMonitor.get()
+        self._vm.connect("mount-added", self._on_mount_added)
+        self._vm.connect("volume-added", self._on_volume_added)
+
+    def _on_volume_added(self, _vm, volume):
+        # Auto-mount removable/optical volumes if they aren't mounted yet
+        if time.monotonic() - self._startup_ts < 3.0:
+            return
+        try:
+            if volume.get_mount() is None and volume.can_mount():
+                volume.mount(Gio.MountMountFlags.NONE, None, None, None)
+        except Exception:
+            pass
+
+    def _on_mount_added(self, _vm, mount):
+        if time.monotonic() - self._startup_ts < 3.0:
+            return
+        try:
+            root = mount.get_root()
+            path = root.get_path() if root else ""
+            if not path or not os.path.isdir(path):
+                return
+            # Ignore internal system mounts; show prompt for /media, /run/media, /mnt, or ejectable/loop mounts
+            is_user_media = (
+                path.startswith(("/media/", "/run/media/", "/mnt/"))
+                or mount.can_eject()
+                or mount.can_unmount()
+            )
+            if not is_user_media:
+                return
+            now = time.monotonic()
+            if now - self._recent_paths.get(path, 0.0) < 4.0:
+                return
+            self._recent_paths[path] = now
+            name = mount.get_name() or os.path.basename(path) or "Removable Media"
+            kind, _desc = _detect_media_kind(path, name)
+            GLib.idle_add(lambda: (AutostartMediaPrompt(self.chameleon, name, path, kind, mount), False)[1])
+        except Exception:
+            pass
+
+
+def main():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    if len(sys.argv) >= 3 and sys.argv[1] == "--test":
+        ch = ChameleonEngine()
+        install_mua_css(ch.accent_hex)
+        path = sys.argv[2]
+        kind, _ = _detect_media_kind(path, os.path.basename(path))
+        w = AutostartMediaPrompt(ch, os.path.basename(path) or "Test Media", path, kind)
+        w.connect("destroy", Gtk.main_quit)
+        Gtk.main()
+        return 0
+    MediaMonitorDaemon()
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

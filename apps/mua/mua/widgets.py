@@ -9,8 +9,10 @@ Components styled to match Unity 7's Dash & Shutdown Prompt Chameleon Glass:
 """
 
 import ctypes
+import json
 import os
 import subprocess
+import time
 import gi
 
 gi.require_version("Gtk", "3.0")
@@ -27,6 +29,69 @@ from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
 from .chameleon import ChameleonEngine
 from .snap_layouts import MuaSnapLayoutsPopup, snap_gtk_window
 from .theme import UNITY_ICON_DIR, install_mua_css, paint_mua_glass, update_mua_accent_css
+
+
+def _mua_animation_settings():
+    """Read animations_enabled and animation_duration_ms from tweak.json safely."""
+    enabled = True
+    dur_ms = 160
+    try:
+        p = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "unity-7.8", "tweak.json")
+        if os.path.isfile(p):
+            with open(p, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                if "animations_enabled" in data:
+                    enabled = str(data.get("animations_enabled", "true")).strip().lower() not in ("false", "0", "no", "off")
+                if "animation_duration_ms" in data:
+                    dur_ms = max(70, min(360, int(float(data.get("animation_duration_ms", 160)))))
+    except Exception:
+        pass
+    return enabled, dur_ms
+
+
+def _animate_window_fade_in(win, duration_ms=None):
+    """Smooth cubic ease-out open animation for MUA windows and dialogs with edge-case guards."""
+    enabled, cfg_dur = _mua_animation_settings()
+    if not enabled:
+        try:
+            win.set_opacity(1.0)
+        except Exception:
+            pass
+        return
+    prev = getattr(win, "_mua_fade_tid", 0)
+    if prev:
+        try:
+            GLib.source_remove(prev)
+        except Exception:
+            pass
+        win._mua_fade_tid = 0
+    dur = max(0.08, (duration_ms if duration_ms is not None else cfg_dur) / 1000.0)
+    start = time.monotonic()
+    try:
+        win.set_opacity(0.08)
+    except Exception:
+        return
+
+    def _step():
+        try:
+            if not win.get_visible():
+                win._mua_fade_tid = 0
+                win.set_opacity(1.0)
+                return False
+            t = min(1.0, max(0.0, (time.monotonic() - start) / dur))
+            ease = 1.0 - (1.0 - t) ** 3
+            win.set_opacity(0.08 + 0.92 * ease)
+            if t >= 1.0:
+                win._mua_fade_tid = 0
+                win.set_opacity(1.0)
+                return False
+            return True
+        except Exception:
+            win._mua_fade_tid = 0
+            return False
+
+    win._mua_fade_tid = GLib.timeout_add(16, _step)
 
 
 def _find_unity_asset(filename):
@@ -272,10 +337,13 @@ class MuaWindow(Gtk.ApplicationWindow):
             self.set_decorated(False)
 
         self.connect("realize", self._on_realize)
+        self.connect("map", self._on_first_map)
         self.connect("draw", self._on_draw)
         self.connect("window-state-event", self._on_window_state)
         self.connect("key-press-event", self._on_key_press)
         self.chameleon.connect("changed", self._on_chameleon_changed)
+        self._did_open_anim = False
+        self._mua_fade_tid = 0
         self._sync_contrast_class()
 
         self._overlay = Gtk.Overlay()
@@ -353,11 +421,18 @@ class MuaWindow(Gtk.ApplicationWindow):
         self._overlay.add_overlay(self._toast_lbl)
 
     def _on_realize(self, _widget):
-        _set_x11_mua_glass_property(
-            self.get_window(),
-            1 if getattr(self.chameleon, "glass_enabled", True) else 0,
-            radius=self._radius,
-        )
+        win = self.get_window()
+        if win is not None:
+            _set_x11_mua_glass_property(
+                win,
+                1 if getattr(self.chameleon, "glass_enabled", True) else 0,
+                radius=self._radius,
+            )
+
+    def _on_first_map(self, _widget):
+        if not self._did_open_anim:
+            self._did_open_anim = True
+            _animate_window_fade_in(self)
 
     def _sync_contrast_class(self):
         sc = self.get_style_context()
@@ -443,6 +518,18 @@ class MuaWindow(Gtk.ApplicationWindow):
 
     def _destroy_snap_popup(self):
         self._hide_snap_popup()
+        if getattr(self, "_toast_timer", 0):
+            try:
+                GLib.source_remove(self._toast_timer)
+            except Exception:
+                pass
+            self._toast_timer = 0
+        if getattr(self, "_mua_fade_tid", 0):
+            try:
+                GLib.source_remove(self._mua_fade_tid)
+            except Exception:
+                pass
+            self._mua_fade_tid = 0
         if self._snap_popup is not None:
             try:
                 self._snap_popup.destroy()
@@ -855,9 +942,23 @@ class MuaDialog(Gtk.Window):
             ),
         )
         self.connect("draw", self._on_draw)
+        self.connect("map", lambda *_: _animate_window_fade_in(self, duration_ms=145))
         self.connect("key-press-event", self._on_key)
         self._cham_hid = self.chameleon.connect("changed", self._on_chameleon_changed)
-        self.connect("destroy", lambda *_: self.chameleon.disconnect(self._cham_hid) if self._cham_hid else None)
+        def _on_destroy(*_):
+            if getattr(self, "_mua_fade_tid", 0):
+                try:
+                    GLib.source_remove(self._mua_fade_tid)
+                except Exception:
+                    pass
+                self._mua_fade_tid = 0
+            if self._cham_hid:
+                try:
+                    self.chameleon.disconnect(self._cham_hid)
+                except Exception:
+                    pass
+                self._cham_hid = 0
+        self.connect("destroy", _on_destroy)
 
         vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
         vb.set_border_width(22)

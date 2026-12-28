@@ -1,0 +1,2648 @@
+#!/usr/bin/env python3
+"""
+Unity 7.8 Task Manager — Modern Unity App (MUA)
+Production-quality real-time process manager & hardware telemetry monitor
+styled in authentic Unity 7 Chameleon Glass.
+"""
+
+import collections
+import fcntl
+import glob
+import math
+import os
+import platform
+import pwd
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+import cairo
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("Pango", "1.0")
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango
+
+for p in ("/opt/unity-7.8/lib/mua", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mua")):
+    if os.path.isdir(p) and p not in sys.path:
+        sys.path.insert(0, p)
+
+from mua.widgets import (
+    MuaApplication,
+    MuaDialog,
+    MuaGlassCard,
+    MuaLensBar,
+    MuaSearchBar,
+    MuaWindow,
+)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# App-Specific MUA Glass CSS
+# ─────────────────────────────────────────────────────────────────────────────
+
+TASK_MANAGER_CSS = b"""
+.tm-metric-big {
+    font-size: 26px;
+    font-weight: 300;
+    color: #FFFFFF;
+}
+.tm-metric-med {
+    font-size: 17px;
+    font-weight: 500;
+    color: #FFFFFF;
+}
+.tm-metric-label {
+    font-size: 11px;
+    color: rgba(255, 255, 255, 0.72);
+    letter-spacing: 0.4px;
+}
+.tm-mono {
+    font-family: "Ubuntu Mono", "DejaVu Sans Mono", monospace;
+}
+.tm-card-title {
+    font-size: 14px;
+    font-weight: 600;
+    color: #FFFFFF;
+}
+.tm-badge {
+    background-color: rgba(255, 255, 255, 0.14);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    border-radius: 10px;
+    padding: 1px 8px;
+    font-size: 11px;
+    font-weight: 500;
+}
+.tm-badge-ok {
+    background-color: rgba(39, 174, 96, 0.30);
+    border-color: rgba(46, 204, 113, 0.55);
+}
+.tm-badge-warn {
+    background-color: rgba(230, 126, 34, 0.30);
+    border-color: rgba(243, 156, 18, 0.55);
+}
+.tm-badge-dim {
+    background-color: rgba(255, 255, 255, 0.08);
+    border-color: rgba(255, 255, 255, 0.16);
+    color: rgba(255, 255, 255, 0.72);
+}
+button.tm-danger-btn {
+    background-image: none;
+    background-color: rgba(192, 57, 43, 0.42);
+    border: 1px solid rgba(231, 76, 60, 0.65);
+    border-radius: 3px;
+    padding: 6px 14px;
+    color: #FFFFFF;
+    box-shadow: none;
+}
+button.tm-danger-btn:hover {
+    background-color: rgba(231, 76, 60, 0.78);
+    border-color: rgba(255, 160, 150, 0.85);
+}
+button.tm-danger-btn:disabled,
+button.mua-btn:disabled {
+    opacity: 0.42;
+}
+.tm-perf-sidebar {
+    background-color: rgba(8, 6, 12, 0.32);
+    border-right: 1px solid rgba(255, 255, 255, 0.12);
+}
+.tm-perf-row {
+    padding: 6px 8px;
+}
+.tm-proc-footer {
+    background-color: rgba(8, 6, 12, 0.42);
+    border-top: 1px solid rgba(255, 255, 255, 0.14);
+    padding: 7px 14px;
+}
+progressbar.tm-bar trough {
+    background-color: rgba(255, 255, 255, 0.14);
+    border-radius: 4px;
+    min-height: 7px;
+    border: none;
+}
+progressbar.tm-bar progress {
+    border-radius: 4px;
+    min-height: 7px;
+}
+button.tm-summary-btn {
+    background-image: none;
+    background-color: rgba(8, 6, 12, 0.38);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 6px;
+    padding: 12px 14px;
+    color: #FFFFFF;
+    box-shadow: none;
+    transition: all 120ms ease-out;
+}
+button.tm-summary-btn:hover {
+    background-color: rgba(255, 255, 255, 0.11);
+    border-color: rgba(255, 255, 255, 0.38);
+}
+window.mua-window.mua-light .tm-metric-big,
+window.mua-window.mua-light .tm-metric-med,
+window.mua-window.mua-light .tm-card-title {
+    color: #141414;
+}
+window.mua-window.mua-light .tm-metric-label {
+    color: rgba(20, 20, 20, 0.70);
+}
+window.mua-window.mua-light button.tm-summary-btn {
+    background-color: rgba(0, 0, 0, 0.06);
+    border-color: rgba(0, 0, 0, 0.16);
+    color: #141414;
+}
+"""
+
+
+def _install_task_manager_css():
+    screen = Gdk.Screen.get_default()
+    if screen is None:
+        return
+    prov = Gtk.CssProvider()
+    prov.load_from_data(TASK_MANAGER_CSS)
+    Gtk.StyleContext.add_provider_for_screen(
+        screen, prov, Gtk.STYLE_PROVIDER_PRIORITY_USER + 5
+    )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Formatting & Low-Level Helpers
+# ─────────────────────────────────────────────────────────────────────────────
+
+PROC_STATES = {
+    "R": "Running",
+    "S": "Sleeping",
+    "D": "Disk Sleep",
+    "Z": "Zombie",
+    "T": "Stopped",
+    "t": "Traced",
+    "I": "Idle",
+    "X": "Dead",
+    "x": "Dead",
+    "W": "Paging",
+}
+
+PCI_VENDOR_NAMES = {
+    "0x10de": "NVIDIA",
+    "0x1002": "AMD",
+    "0x8086": "Intel",
+    "0x1af4": "VirtIO",
+    "0x15ad": "VMware",
+    "0x1234": "QEMU",
+    "0x1414": "Microsoft",
+    "0x5143": "Qualcomm",
+    "0x13b5": "ARM",
+}
+
+
+def _read_text(path, default=""):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
+    except Exception:
+        return default
+
+
+def _read_int(path, default=0):
+    txt = _read_text(path, "")
+    if not txt:
+        return default
+    try:
+        return int(txt.split()[0])
+    except Exception:
+        return default
+
+
+def _fmt_bytes(num_bytes):
+    val = float(max(0, num_bytes))
+    for unit in ("B", "KB", "MB", "GB", "TB", "PB"):
+        if val < 1024.0 or unit == "PB":
+            if unit in ("B", "KB"):
+                return f"{val:.0f} {unit}"
+            return f"{val:.1f} {unit}"
+        val /= 1024.0
+    return f"{val:.1f} PB"
+
+
+def _fmt_rate_bps(bps):
+    val = float(max(0.0, bps))
+    if val < 1024.0:
+        return f"{val:.0f} B/s"
+    if val < 1024.0 * 1024.0:
+        return f"{val / 1024.0:.1f} KB/s"
+    if val < 1024.0 * 1024.0 * 1024.0:
+        return f"{val / (1024.0 * 1024.0):.2f} MB/s"
+    return f"{val / (1024.0 * 1024.0 * 1024.0):.2f} GB/s"
+
+
+def _fmt_uptime(seconds):
+    s = int(max(0, seconds))
+    days, rem = divmod(s, 86400)
+    hrs, rem = divmod(rem, 3600)
+    mins, secs = divmod(rem, 60)
+    if days > 0:
+        return f"{days}d {hrs:02d}h {mins:02d}m {secs:02d}s"
+    return f"{hrs:02d}:{mins:02d}:{secs:02d}"
+
+
+def _get_iface_ipv4(iface):
+    """Pure-stdlib IPv4 lookup via SIOCGIFADDR."""
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            packed = struct.pack("256s", iface[:15].encode("ascii", errors="ignore"))
+            res = fcntl.ioctl(sock.fileno(), 0x8915, packed)  # SIOCGIFADDR
+            return socket.inet_ntoa(res[20:24])
+        finally:
+            sock.close()
+    except Exception:
+        return "—"
+
+
+def _read_os_pretty_name():
+    txt = _read_text("/etc/os-release", "")
+    for line in txt.splitlines():
+        if line.startswith("PRETTY_NAME="):
+            return line.split("=", 1)[1].strip().strip('"')
+    return f"{platform.system()} {platform.release()}"
+
+
+def _lookup_lspci_map():
+    """Optional one-shot PCI slot -> device description map."""
+    mapping = {}
+    if not shutil.which("lspci"):
+        return mapping
+    try:
+        out = subprocess.check_output(
+            ["lspci", "-D"], stderr=subprocess.DEVNULL, text=True, timeout=1.5
+        )
+        for line in out.splitlines():
+            parts = line.split(" ", 1)
+            if len(parts) == 2:
+                slot = parts[0].strip()
+                desc = parts[1].strip()
+                if ": " in desc:
+                    desc = desc.split(": ", 1)[1].strip()
+                mapping[slot] = desc
+    except Exception:
+        pass
+    return mapping
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# System Telemetry Engine (Pure stdlib /proc, /sys + async nvidia-smi fallback)
+# ─────────────────────────────────────────────────────────────────────────────
+
+class SystemTelemetry:
+    """Collects live process, CPU, RAM/Swap, GPU, Disk, Network, and NPU metrics."""
+
+    def __init__(self):
+        self.clk_tck = float(os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100)
+        self.page_size = int(os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096)
+        self.num_cpus = max(1, os.cpu_count() or 1)
+        self.os_name = _read_os_pretty_name()
+        self.hostname = socket.gethostname()
+        self.kernel = platform.release()
+
+        self._uid_cache = {}
+        self._prev_cpu_times = {}
+        self._prev_proc_ticks = {}
+        self._prev_proc_ts = time.monotonic()
+        self._prev_disk_stats = {}
+        self._prev_disk_ts = time.monotonic()
+        self._prev_net_stats = {}
+        self._prev_net_ts = time.monotonic()
+
+        self._lspci = _lookup_lspci_map()
+        self._has_nvidia_smi = bool(shutil.which("nvidia-smi"))
+        self._nvidia_lock = threading.Lock()
+        self._nvidia_cache = []
+        self._nvidia_polling = False
+
+        # Static / semi-static hardware info
+        self.cpu_model = self._detect_cpu_model()
+        self.drm_cards = self._detect_drm_cards()
+        self.npu_info = self._detect_npu()
+
+        # Latest snapshots
+        self.processes = []
+        self.proc_count = 0
+        self.thread_count = 0
+        self.running_count = 0
+
+        self.cpu_total = 0.0
+        self.cpu_per_core = [0.0] * self.num_cpus
+        self.cpu_freq_mhz = 0.0
+        self.load_avg = (0.0, 0.0, 0.0)
+        self.uptime_sec = 0.0
+
+        self.mem_total = 0
+        self.mem_used = 0
+        self.mem_avail = 0
+        self.mem_cached = 0
+        self.mem_pct = 0.0
+        self.swap_total = 0
+        self.swap_used = 0
+        self.swap_pct = 0.0
+
+        self.gpus = []
+        self.drives = []
+        self.total_disk_read_bps = 0.0
+        self.total_disk_write_bps = 0.0
+        self.net_ifaces = []
+
+        # Prime baseline counters
+        self.sample_cpu()
+        self.sample_disks()
+        self.sample_network()
+
+    def _uid_to_name(self, uid):
+        if uid in self._uid_cache:
+            return self._uid_cache[uid]
+        try:
+            name = pwd.getpwuid(uid).pw_name
+        except Exception:
+            name = str(uid)
+        self._uid_cache[uid] = name
+        return name
+
+    def _detect_cpu_model(self):
+        txt = _read_text("/proc/cpuinfo", "")
+        for line in txt.splitlines():
+            if line.lower().startswith("model name") and ":" in line:
+                return line.split(":", 1)[1].strip()
+        for line in txt.splitlines():
+            if line.lower().startswith("hardware") and ":" in line:
+                return line.split(":", 1)[1].strip()
+        return platform.processor() or "Unknown CPU"
+
+    def _detect_drm_cards(self):
+        cards = []
+        for path in sorted(glob.glob("/sys/class/drm/card[0-9]*")):
+            base = os.path.basename(path)
+            if "-" in base:
+                continue
+            dev_dir = os.path.join(path, "device")
+            if not os.path.isdir(dev_dir):
+                continue
+            vendor_id = _read_text(os.path.join(dev_dir, "vendor")).lower()
+            device_id = _read_text(os.path.join(dev_dir, "device")).lower()
+            uevent = _read_text(os.path.join(dev_dir, "uevent"))
+            driver = ""
+            pci_slot = ""
+            for line in uevent.splitlines():
+                if line.startswith("DRIVER="):
+                    driver = line.split("=", 1)[1].strip()
+                elif line.startswith("PCI_SLOT_NAME="):
+                    pci_slot = line.split("=", 1)[1].strip()
+            vendor_name = PCI_VENDOR_NAMES.get(vendor_id, vendor_id or "GPU")
+            prod_name = _read_text(os.path.join(dev_dir, "product_name"))
+            if not prod_name and pci_slot and pci_slot in self._lspci:
+                prod_name = self._lspci[pci_slot]
+            if not prod_name:
+                prod_name = f"{vendor_name} Graphics ({device_id or base})"
+            hwmons = sorted(glob.glob(os.path.join(dev_dir, "hwmon", "hwmon*")))
+            cards.append(
+                {
+                    "id": base,
+                    "name": prod_name,
+                    "vendor": vendor_name,
+                    "driver": driver or "drm",
+                    "pci_slot": pci_slot,
+                    "dev_dir": dev_dir,
+                    "hwmon_dir": hwmons[0] if hwmons else "",
+                }
+            )
+        return cards
+
+    def _detect_npu(self):
+        probed = [
+            "/sys/class/accel/*",
+            "/dev/accel/accel*",
+            "/sys/devices/platform/*npu*",
+            "Intel VPU (intel_vpu) / AMD XDNA (amdxdna) / Rockchip NPU",
+        ]
+        found = []
+
+        # 1. Linux DRM/Accel subsystem (/sys/class/accel/*)
+        for p in sorted(glob.glob("/sys/class/accel/accel*")):
+            name = os.path.basename(p)
+            dev_dir = os.path.join(p, "device")
+            uevent = _read_text(os.path.join(dev_dir, "uevent"))
+            driver = ""
+            pci_slot = ""
+            for line in uevent.splitlines():
+                if line.startswith("DRIVER="):
+                    driver = line.split("=", 1)[1].strip()
+                elif line.startswith("PCI_SLOT_NAME="):
+                    pci_slot = line.split("=", 1)[1].strip()
+            label = self._lspci.get(pci_slot, "") or _read_text(os.path.join(dev_dir, "product_name"))
+            if not label:
+                if "vpu" in driver.lower():
+                    label = "Intel AI Boost / VPU NPU"
+                elif "xdna" in driver.lower():
+                    label = "AMD Ryzen AI (XDNA) NPU"
+                else:
+                    label = f"Neural Accelerator ({name})"
+            found.append(
+                {
+                    "id": name,
+                    "name": label,
+                    "driver": driver or "accel",
+                    "sysfs": dev_dir if os.path.isdir(dev_dir) else p,
+                    "devnode": f"/dev/accel/{name}",
+                }
+            )
+
+        # 2. /dev/accel/accel* without sysfs entry
+        if not found:
+            for dev in sorted(glob.glob("/dev/accel/accel*")):
+                bn = os.path.basename(dev)
+                found.append(
+                    {
+                        "id": bn,
+                        "name": f"Accelerator Device ({bn})",
+                        "driver": "accel",
+                        "sysfs": "",
+                        "devnode": dev,
+                    }
+                )
+
+        # 3. Platform NPU nodes (Rockchip RKNN / SoC NPUs)
+        for p in sorted(glob.glob("/sys/devices/platform/*npu*")):
+            if not os.path.isdir(p):
+                continue
+            bn = os.path.basename(p)
+            driver_link = os.path.join(p, "driver")
+            driver = os.path.basename(os.path.realpath(driver_link)) if os.path.exists(driver_link) else "platform-npu"
+            found.append(
+                {
+                    "id": bn,
+                    "name": f"SoC NPU ({bn})",
+                    "driver": driver,
+                    "sysfs": p,
+                    "devnode": "",
+                }
+            )
+
+        return {
+            "present": bool(found),
+            "devices": found,
+            "probed": probed,
+            "util_pct": 0.0,
+            "freq_mhz": 0.0,
+            "temp_c": None,
+            "power_w": None,
+        }
+
+    # ── Process Sampling ────────────────────────────────────────────────────
+
+    def sample_processes(self):
+        now = time.monotonic()
+        dt = max(0.05, now - self._prev_proc_ts)
+        self._prev_proc_ts = now
+
+        new_ticks = {}
+        procs = []
+        total_threads = 0
+        running = 0
+
+        try:
+            entries = os.listdir("/proc")
+        except Exception:
+            entries = []
+
+        for entry in entries:
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            pdir = f"/proc/{pid}"
+            stat_txt = _read_text(f"{pdir}/stat")
+            if not stat_txt:
+                continue
+            lp = stat_txt.find("(")
+            rp = stat_txt.rfind(")")
+            if lp < 0 or rp <= lp:
+                continue
+            comm = stat_txt[lp + 1 : rp]
+            rest = stat_txt[rp + 2 :].split()
+            if len(rest) < 22:
+                continue
+
+            state_code = rest[0]
+            try:
+                utime = int(rest[11])
+                stime = int(rest[12])
+                num_threads = int(rest[17])
+                rss_pages = int(rest[21])
+            except Exception:
+                continue
+
+            total_threads += max(1, num_threads)
+            if state_code == "R":
+                running += 1
+
+            ticks = utime + stime
+            new_ticks[pid] = ticks
+            prev = self._prev_proc_ticks.get(pid)
+            if prev is not None and ticks >= prev:
+                cpu_pct = 100.0 * (ticks - prev) / (dt * self.clk_tck * self.num_cpus)
+                cpu_pct = max(0.0, min(100.0, cpu_pct))
+            else:
+                cpu_pct = 0.0
+
+            uid = -1
+            mem_kb = (rss_pages * self.page_size) / 1024.0
+            status_txt = _read_text(f"{pdir}/status")
+            if status_txt:
+                for line in status_txt.splitlines():
+                    if line.startswith("Uid:"):
+                        parts = line.split()
+                        if len(parts) >= 2 and parts[1].isdigit():
+                            uid = int(parts[1])
+                    elif line.startswith("VmRSS:"):
+                        parts = line.split()
+                        if len(parts) >= 2 and parts[1].isdigit():
+                            mem_kb = float(parts[1])
+
+            user = self._uid_to_name(uid) if uid >= 0 else "?"
+            mem_mb = mem_kb / 1024.0
+
+            try:
+                with open(f"{pdir}/cmdline", "rb") as f:
+                    raw_cmd = f.read(512)
+                cmdline = raw_cmd.replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
+            except Exception:
+                cmdline = ""
+
+            procs.append(
+                {
+                    "pid": pid,
+                    "name": comm,
+                    "user": user,
+                    "cpu": cpu_pct,
+                    "mem_mb": mem_mb,
+                    "state_code": state_code,
+                    "status": PROC_STATES.get(state_code, state_code),
+                    "threads": num_threads,
+                    "cmdline": cmdline or f"[{comm}]",
+                }
+            )
+
+        self._prev_proc_ticks = new_ticks
+        self.processes = procs
+        self.proc_count = len(procs)
+        self.thread_count = total_threads
+        self.running_count = running
+        return procs
+
+    # ── CPU Sampling ────────────────────────────────────────────────────────
+
+    def sample_cpu(self):
+        stat_txt = _read_text("/proc/stat")
+        per_core = []
+        total_pct = self.cpu_total
+
+        for line in stat_txt.splitlines():
+            if not line.startswith("cpu"):
+                continue
+            parts = line.split()
+            key = parts[0]
+            try:
+                vals = [int(x) for x in parts[1:]]
+            except Exception:
+                continue
+            if len(vals) < 4:
+                continue
+            idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+            total = sum(vals)
+            prev = self._prev_cpu_times.get(key)
+            self._prev_cpu_times[key] = (total, idle)
+            pct = 0.0
+            if prev is not None:
+                dt = total - prev[0]
+                di = idle - prev[1]
+                if dt > 0:
+                    pct = max(0.0, min(100.0, 100.0 * (dt - di) / dt))
+            if key == "cpu":
+                total_pct = pct
+            elif key[3:].isdigit():
+                per_core.append((int(key[3:]), pct))
+
+        self.cpu_total = total_pct
+        if per_core:
+            per_core.sort(key=lambda x: x[0])
+            self.cpu_per_core = [p for _, p in per_core]
+
+        # Current CPU frequency (MHz)
+        freqs = []
+        for fpath in glob.glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq"):
+            khz = _read_int(fpath, 0)
+            if khz > 0:
+                freqs.append(khz / 1000.0)
+        if not freqs:
+            for line in _read_text("/proc/cpuinfo").splitlines():
+                if line.lower().startswith("cpu mhz") and ":" in line:
+                    try:
+                        freqs.append(float(line.split(":", 1)[1].strip()))
+                    except Exception:
+                        pass
+        self.cpu_freq_mhz = (sum(freqs) / len(freqs)) if freqs else 0.0
+
+        # Load average
+        la = _read_text("/proc/loadavg").split()
+        if len(la) >= 3:
+            try:
+                self.load_avg = (float(la[0]), float(la[1]), float(la[2]))
+            except Exception:
+                pass
+
+        # Uptime
+        up = _read_text("/proc/uptime").split()
+        if up:
+            try:
+                self.uptime_sec = float(up[0])
+            except Exception:
+                pass
+
+    # ── Memory & Swap Sampling ──────────────────────────────────────────────
+
+    def sample_memory(self):
+        info = {}
+        for line in _read_text("/proc/meminfo").splitlines():
+            if ":" not in line:
+                continue
+            k, v = line.split(":", 1)
+            parts = v.strip().split()
+            if parts and parts[0].isdigit():
+                info[k] = int(parts[0]) * 1024
+
+        total = info.get("MemTotal", 0)
+        avail = info.get("MemAvailable", info.get("MemFree", 0))
+        used = max(0, total - avail)
+        cached = info.get("Cached", 0) + info.get("Buffers", 0) + info.get("SReclaimable", 0)
+        swap_t = info.get("SwapTotal", 0)
+        swap_f = info.get("SwapFree", 0)
+        swap_u = max(0, swap_t - swap_f)
+
+        self.mem_total = total
+        self.mem_avail = avail
+        self.mem_used = used
+        self.mem_cached = cached
+        self.mem_pct = (100.0 * used / total) if total > 0 else 0.0
+        self.swap_total = swap_t
+        self.swap_used = swap_u
+        self.swap_pct = (100.0 * swap_u / swap_t) if swap_t > 0 else 0.0
+
+    # ── GPU Sampling (DRM sysfs + non-blocking nvidia-smi fallback) ─────────
+
+    def _trigger_nvidia_poll(self):
+        if not self._has_nvidia_smi or self._nvidia_polling:
+            return
+        self._nvidia_polling = True
+
+        def _worker():
+            rows = []
+            try:
+                out = subprocess.check_output(
+                    [
+                        "nvidia-smi",
+                        "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw",
+                        "--format=csv,noheader,nounits",
+                    ],
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=1.5,
+                )
+                for idx, line in enumerate(out.strip().splitlines()):
+                    parts = [p.strip() for p in line.split(",")]
+                    if len(parts) < 5:
+                        continue
+                    def _f(s):
+                        try:
+                            return float(s)
+                        except Exception:
+                            return None
+                    v_used = (_f(parts[2]) or 0.0) * 1024 * 1024
+                    v_tot = (_f(parts[3]) or 0.0) * 1024 * 1024
+                    rows.append(
+                        {
+                            "id": f"nvidia{idx}",
+                            "name": parts[0],
+                            "vendor": "NVIDIA",
+                            "driver": "nvidia",
+                            "util_pct": _f(parts[1]) or 0.0,
+                            "vram_used": int(v_used),
+                            "vram_total": int(v_tot),
+                            "vram_pct": (100.0 * v_used / v_tot) if v_tot > 0 else 0.0,
+                            "temp_c": _f(parts[4]),
+                            "power_w": _f(parts[5]) if len(parts) > 5 else None,
+                            "source": "nvidia-smi",
+                        }
+                    )
+            except Exception:
+                pass
+            with self._nvidia_lock:
+                self._nvidia_cache = rows
+                self._nvidia_polling = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def sample_gpus(self):
+        if self._has_nvidia_smi:
+            self._trigger_nvidia_poll()
+
+        with self._nvidia_lock:
+            nv_list = list(self._nvidia_cache)
+
+        result = []
+        used_nvidia = False
+
+        for card in self.drm_cards:
+            dev_dir = card["dev_dir"]
+            hwmon = card["hwmon_dir"]
+
+            # If this DRM card is an NVIDIA card and nvidia-smi has rich telemetry, prefer it
+            if card["driver"] == "nvidia" and nv_list and not used_nvidia:
+                result.extend(nv_list)
+                used_nvidia = True
+                continue
+
+            util_raw = _read_text(os.path.join(dev_dir, "gpu_busy_percent"))
+            util_pct = float(util_raw) if util_raw.replace(".", "", 1).isdigit() else None
+
+            vram_used = _read_int(os.path.join(dev_dir, "mem_info_vram_used"), 0)
+            vram_total = _read_int(os.path.join(dev_dir, "mem_info_vram_total"), 0)
+            vram_pct = (100.0 * vram_used / vram_total) if vram_total > 0 else 0.0
+
+            temp_c = None
+            power_w = None
+            if hwmon:
+                t_raw = _read_int(os.path.join(hwmon, "temp1_input"), -1)
+                if t_raw > 0:
+                    temp_c = t_raw / 1000.0
+                p_raw = _read_int(os.path.join(hwmon, "power1_average"), -1)
+                if p_raw <= 0:
+                    p_raw = _read_int(os.path.join(hwmon, "power1_input"), -1)
+                if p_raw > 0:
+                    power_w = p_raw / 1_000_000.0
+
+            result.append(
+                {
+                    "id": card["id"],
+                    "name": card["name"],
+                    "vendor": card["vendor"],
+                    "driver": card["driver"],
+                    "util_pct": util_pct if util_pct is not None else 0.0,
+                    "util_available": util_pct is not None,
+                    "vram_used": vram_used,
+                    "vram_total": vram_total,
+                    "vram_pct": vram_pct,
+                    "temp_c": temp_c,
+                    "power_w": power_w,
+                    "source": "drm-sysfs",
+                }
+            )
+
+        if nv_list and not used_nvidia:
+            result.extend(nv_list)
+
+        self.gpus = result
+        return result
+
+    # ── Disk / Drive Sampling (/sys/block + /proc/diskstats) ────────────────
+
+    def sample_disks(self):
+        now = time.monotonic()
+        dt = max(0.05, now - self._prev_disk_ts)
+        self._prev_disk_ts = now
+
+        # Parse /proc/diskstats
+        raw_stats = {}
+        for line in _read_text("/proc/diskstats").splitlines():
+            parts = line.split()
+            if len(parts) < 14:
+                continue
+            name = parts[2]
+            try:
+                sec_read = int(parts[5])
+                sec_written = int(parts[9])
+                raw_stats[name] = (sec_read, sec_written)
+            except Exception:
+                continue
+
+        drives = []
+        tot_r = 0.0
+        tot_w = 0.0
+
+        for path in sorted(glob.glob("/sys/block/*")):
+            dev = os.path.basename(path)
+            if dev.startswith(("loop", "ram", "zram", "sr", "fd", "dm-")):
+                continue
+            size_sectors = _read_int(os.path.join(path, "size"), 0)
+            if size_sectors <= 0:
+                continue
+            size_bytes = size_sectors * 512
+
+            if dev.startswith("nvme"):
+                kind = "NVMe SSD"
+            elif dev.startswith("mmcblk"):
+                kind = "eMMC / SD"
+            else:
+                rot = _read_int(os.path.join(path, "queue", "rotational"), -1)
+                kind = "HDD" if rot == 1 else ("SSD" if rot == 0 else "Disk")
+
+            model = _read_text(os.path.join(path, "device", "model"))
+            if not model:
+                model = f"{kind} ({dev})"
+
+            cur = raw_stats.get(dev, (0, 0))
+            prev = self._prev_disk_stats.get(dev)
+            self._prev_disk_stats[dev] = cur
+            if prev is not None:
+                r_bps = max(0.0, (cur[0] - prev[0]) * 512.0 / dt)
+                w_bps = max(0.0, (cur[1] - prev[1]) * 512.0 / dt)
+            else:
+                r_bps = 0.0
+                w_bps = 0.0
+
+            tot_r += r_bps
+            tot_w += w_bps
+            drives.append(
+                {
+                    "dev": dev,
+                    "model": model,
+                    "kind": kind,
+                    "size_bytes": size_bytes,
+                    "read_bps": r_bps,
+                    "write_bps": w_bps,
+                }
+            )
+
+        self.drives = drives
+        self.total_disk_read_bps = tot_r
+        self.total_disk_write_bps = tot_w
+        return drives
+
+    # ── Network Sampling (/sys/class/net/*) ─────────────────────────────────
+
+    def _classify_net_iface(self, iface, path):
+        if os.path.isdir(os.path.join(path, "wireless")) or iface.startswith(("wl", "wlan", "ath", "wlp")):
+            return "Wi-Fi"
+        uevent = _read_text(os.path.join(path, "uevent"))
+        if "DEVTYPE=wlan" in uevent:
+            return "Wi-Fi"
+        if iface.startswith(("tun", "tap", "wg", "ppp", "tailscale", "nordlynx", "zt", "vpn", "proton")):
+            return "VPN"
+        if iface.startswith(("bnep", "bt")):
+            return "BT Tether"
+        if iface.startswith(("ww", "rmnet", "cdc-wdm", "qmi")):
+            return "Mobile"
+        # Check USB tether
+        dev_real = os.path.realpath(os.path.join(path, "device")) if os.path.exists(os.path.join(path, "device")) else ""
+        drv_path = os.path.join(path, "device", "driver")
+        drv = os.path.basename(os.path.realpath(drv_path)) if os.path.exists(drv_path) else ""
+        if iface.startswith(("usb", "rndis")) or drv in ("rndis_host", "ipheth", "cdc_ether", "cdc_ncm", "cdc_mbim"):
+            return "USB Tether"
+        if "/usb" in dev_real and iface.startswith("enx"):
+            return "USB Tether"
+        return "Ethernet"
+
+    def sample_network(self):
+        now = time.monotonic()
+        dt = max(0.05, now - self._prev_net_ts)
+        self._prev_net_ts = now
+
+        ifaces = []
+        for path in sorted(glob.glob("/sys/class/net/*")):
+            iface = os.path.basename(path)
+            if iface == "lo":
+                continue
+            kind = self._classify_net_iface(iface, path)
+            oper = _read_text(os.path.join(path, "operstate"), "unknown")
+            carrier = _read_int(os.path.join(path, "carrier"), 0)
+            is_up = (oper == "up") or (oper == "unknown" and carrier == 1)
+            mac = _read_text(os.path.join(path, "address"), "—")
+            speed = _read_int(os.path.join(path, "speed"), -1)
+            ip = _get_iface_ipv4(iface) if is_up else "—"
+
+            rx_b = _read_int(os.path.join(path, "statistics", "rx_bytes"), 0)
+            tx_b = _read_int(os.path.join(path, "statistics", "tx_bytes"), 0)
+            prev = self._prev_net_stats.get(iface)
+            self._prev_net_stats[iface] = (rx_b, tx_b)
+            if prev is not None:
+                rx_bps = max(0.0, (rx_b - prev[0]) / dt)
+                tx_bps = max(0.0, (tx_b - prev[1]) / dt)
+            else:
+                rx_bps = 0.0
+                tx_bps = 0.0
+
+            ifaces.append(
+                {
+                    "name": iface,
+                    "kind": kind,
+                    "operstate": oper,
+                    "is_up": is_up,
+                    "ip": ip,
+                    "mac": mac,
+                    "speed_mbps": speed if speed > 0 else None,
+                    "rx_bps": rx_bps,
+                    "tx_bps": tx_bps,
+                    "rx_total": rx_b,
+                    "tx_total": tx_b,
+                }
+            )
+
+        # Put UP interfaces first
+        ifaces.sort(key=lambda d: (0 if d["is_up"] else 1, d["name"]))
+        self.net_ifaces = ifaces
+        return ifaces
+
+    # ── NPU Sampling ────────────────────────────────────────────────────────
+
+    def sample_npu(self):
+        if not self.npu_info["present"]:
+            return self.npu_info
+        dev = self.npu_info["devices"][0]
+        sdir = dev.get("sysfs", "")
+        util = 0.0
+        freq_mhz = 0.0
+        temp_c = None
+        if sdir and os.path.isdir(sdir):
+            for cand in ("npu_busy_percent", "busy_percent", "load", "utilization"):
+                val = _read_text(os.path.join(sdir, cand))
+                if val:
+                    try:
+                        util = max(0.0, min(100.0, float(val.split()[0].rstrip("%"))))
+                        break
+                    except Exception:
+                        pass
+            for fpath in glob.glob(os.path.join(sdir, "devfreq", "*", "cur_freq")):
+                hz = _read_int(fpath, 0)
+                if hz > 0:
+                    freq_mhz = hz / 1_000_000.0
+                    break
+            for hdir in glob.glob(os.path.join(sdir, "hwmon", "hwmon*")):
+                t = _read_int(os.path.join(hdir, "temp1_input"), -1)
+                if t > 0:
+                    temp_c = t / 1000.0
+                    break
+        self.npu_info["util_pct"] = util
+        self.npu_info["freq_mhz"] = freq_mhz
+        self.npu_info["temp_c"] = temp_c
+        return self.npu_info
+
+    def poll_all(self):
+        self.sample_cpu()
+        self.sample_memory()
+        self.sample_gpus()
+        self.sample_disks()
+        self.sample_network()
+        self.sample_npu()
+        self.sample_processes()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Cairo Real-Time Animated Line + Area Graph & Sparkline Widgets
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _cairo_rounded_rect(cr, x, y, w, h, r):
+    r = min(r, w / 2.0, h / 2.0)
+    cr.new_sub_path()
+    cr.arc(x + w - r, y + r, r, -math.pi / 2.0, 0.0)
+    cr.arc(x + w - r, y + h - r, r, 0.0, math.pi / 2.0)
+    cr.arc(x + r, y + h - r, r, math.pi / 2.0, math.pi)
+    cr.arc(x + r, y + r, r, math.pi, 3.0 * math.pi / 2.0)
+    cr.close_path()
+
+
+class CairoSparkline(Gtk.DrawingArea):
+    """Compact 60-sample translucent Cairo sparkline for the Performance sidebar."""
+
+    def __init__(self, chameleon, color_override=None, auto_scale=False, min_max=100.0):
+        super().__init__()
+        self.chameleon = chameleon
+        self._color_override = color_override
+        self._auto_scale = auto_scale
+        self._min_max = float(min_max)
+        self.history = collections.deque([0.0] * 60, maxlen=60)
+        self.set_size_request(62, 26)
+        self.connect("draw", self._on_draw)
+
+    def push(self, val):
+        self.history.append(max(0.0, float(val)))
+        self.queue_draw()
+
+    def _on_draw(self, widget, cr):
+        alloc = widget.get_allocation()
+        w, h = float(alloc.width), float(alloc.height)
+        if w < 4 or h < 4:
+            return False
+
+        is_light = self.chameleon.is_light
+        r, g, b = self._color_override if self._color_override else self.chameleon.accent_rgb
+
+        # Subtle glass background
+        _cairo_rounded_rect(cr, 0.5, 0.5, w - 1.0, h - 1.0, 4.0)
+        if is_light:
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.08)
+        else:
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.30)
+        cr.fill_preserve()
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.14 if not is_light else 0.25)
+        cr.set_line_width(1.0)
+        cr.stroke()
+
+        data = list(self.history)
+        n = len(data)
+        if n < 2:
+            return False
+
+        top_val = max(self._min_max, max(data) * 1.15) if self._auto_scale else self._min_max
+        if top_val <= 0:
+            top_val = 1.0
+
+        pad_x, pad_y = 2.0, 3.0
+        gw = w - 2.0 * pad_x
+        gh = h - 2.0 * pad_y
+
+        pts = []
+        for i, v in enumerate(data):
+            x = pad_x + (i / float(n - 1)) * gw
+            y = pad_y + gh * (1.0 - min(1.0, max(0.0, v / top_val)))
+            pts.append((x, y))
+
+        # Fill
+        cr.save()
+        _cairo_rounded_rect(cr, 1.0, 1.0, w - 2.0, h - 2.0, 3.5)
+        cr.clip()
+
+        cr.move_to(pts[0][0], h - pad_y)
+        for x, y in pts:
+            cr.line_to(x, y)
+        cr.line_to(pts[-1][0], h - pad_y)
+        cr.close_path()
+        grad = cairo.LinearGradient(0, pad_y, 0, h - pad_y)
+        grad.add_color_stop_rgba(0.0, r, g, b, 0.42)
+        grad.add_color_stop_rgba(1.0, r, g, b, 0.03)
+        cr.set_source(grad)
+        cr.fill()
+
+        # Stroke
+        cr.move_to(pts[0][0], pts[0][1])
+        for x, y in pts[1:]:
+            cr.line_to(x, y)
+        cr.set_source_rgba(r, g, b, 0.95)
+        cr.set_line_width(1.4)
+        cr.set_line_join(cairo.LINE_JOIN_ROUND)
+        cr.stroke()
+        cr.restore()
+        return False
+
+
+class CairoTelemetryGraph(Gtk.DrawingArea):
+    """
+    Crisp 60-sample real-time Cairo line+area telemetry graph:
+    - Translucent rounded glass well + crisp gridlines
+    - Primary series in Chameleon accent color (or custom RGB) + translucent vertical gradient fill
+    - Optional secondary series (e.g. Disk Write, Network Upload, VRAM %, Swap %)
+    - Auto-scaling or fixed 0-100% Y-axis with clean labels & top-right legend
+    """
+
+    def __init__(
+        self,
+        chameleon,
+        primary_label="Utilization",
+        secondary_label=None,
+        primary_rgb=None,
+        secondary_rgb=(0.22, 0.74, 0.97),
+        auto_scale=False,
+        fixed_max=100.0,
+        unit_fmt=lambda v: f"{v:.0f}%",
+        height=210,
+    ):
+        super().__init__()
+        self.chameleon = chameleon
+        self.primary_label = primary_label
+        self.secondary_label = secondary_label
+        self.primary_rgb = primary_rgb
+        self.secondary_rgb = secondary_rgb
+        self.auto_scale = auto_scale
+        self.fixed_max = float(fixed_max)
+        self.unit_fmt = unit_fmt
+
+        self.primary = collections.deque([0.0] * 60, maxlen=60)
+        self.secondary = collections.deque([0.0] * 60, maxlen=60) if secondary_label else None
+        self.set_size_request(360, height)
+        self.set_hexpand(True)
+        self.connect("draw", self._on_draw)
+
+    def push(self, val1, val2=None):
+        self.primary.append(max(0.0, float(val1)))
+        if self.secondary is not None:
+            self.secondary.append(max(0.0, float(val2 or 0.0)))
+        self.queue_draw()
+
+    def reset(self):
+        self.primary = collections.deque([0.0] * 60, maxlen=60)
+        if self.secondary is not None:
+            self.secondary = collections.deque([0.0] * 60, maxlen=60)
+        self.queue_draw()
+
+    def _draw_series(self, cr, data, x0, y0, gw, gh, top_val, rgb, dashed=False):
+        n = len(data)
+        if n < 2:
+            return
+        r, g, b = rgb
+        pts = []
+        for i, v in enumerate(data):
+            px = x0 + (i / float(n - 1)) * gw
+            py = y0 + gh * (1.0 - min(1.0, max(0.0, v / top_val)))
+            pts.append((px, py))
+
+        # Translucent gradient area fill
+        cr.save()
+        cr.move_to(pts[0][0], y0 + gh)
+        for px, py in pts:
+            cr.line_to(px, py)
+        cr.line_to(pts[-1][0], y0 + gh)
+        cr.close_path()
+        grad = cairo.LinearGradient(0, y0, 0, y0 + gh)
+        grad.add_color_stop_rgba(0.0, r, g, b, 0.36 if not dashed else 0.22)
+        grad.add_color_stop_rgba(1.0, r, g, b, 0.02)
+        cr.set_source(grad)
+        cr.fill()
+        cr.restore()
+
+        # Crisp line stroke
+        cr.save()
+        if dashed:
+            cr.set_dash([5.0, 3.0])
+        cr.move_to(pts[0][0], pts[0][1])
+        for px, py in pts[1:]:
+            cr.line_to(px, py)
+        cr.set_source_rgba(r, g, b, 0.96)
+        cr.set_line_width(2.0 if not dashed else 1.7)
+        cr.set_line_join(cairo.LINE_JOIN_ROUND)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.stroke()
+        cr.restore()
+
+        # Glowing live tip dot
+        lx, ly = pts[-1]
+        cr.save()
+        cr.set_source_rgba(r, g, b, 0.32)
+        cr.arc(lx, ly, 5.5, 0, 2.0 * math.pi)
+        cr.fill()
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.95)
+        cr.arc(lx, ly, 2.4, 0, 2.0 * math.pi)
+        cr.fill()
+        cr.restore()
+
+    def _on_draw(self, widget, cr):
+        alloc = widget.get_allocation()
+        w, h = float(alloc.width), float(alloc.height)
+        if w < 20 or h < 20:
+            return False
+
+        is_light = self.chameleon.is_light
+        p_rgb = self.primary_rgb if self.primary_rgb else self.chameleon.accent_rgb
+        s_rgb = self.secondary_rgb
+
+        # Rounded translucent dark graph well
+        _cairo_rounded_rect(cr, 0.5, 0.5, w - 1.0, h - 1.0, 6.0)
+        if is_light:
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.07)
+        else:
+            cr.set_source_rgba(6 / 255.0, 5 / 255.0, 10 / 255.0, 0.44)
+        cr.fill_preserve()
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.16 if not is_light else 0.25)
+        cr.set_line_width(1.0)
+        cr.stroke()
+
+        pad_l, pad_r, pad_t, pad_b = 12.0, 12.0, 26.0, 20.0
+        gx, gy = pad_l, pad_t
+        gw = max(10.0, w - pad_l - pad_r)
+        gh = max(10.0, h - pad_t - pad_b)
+
+        # Compute Y-axis max
+        p_list = list(self.primary)
+        s_list = list(self.secondary) if self.secondary is not None else []
+        if self.auto_scale:
+            peak = max(p_list + s_list) if (p_list or s_list) else 0.0
+            top_val = max(self.fixed_max, peak * 1.22)
+        else:
+            top_val = self.fixed_max
+        if top_val <= 0:
+            top_val = 1.0
+
+        # Gridlines (4 horizontal, 6 vertical)
+        grid_rgba = (0.0, 0.0, 0.0, 0.10) if is_light else (1.0, 1.0, 1.0, 0.09)
+        text_rgba = (0.12, 0.12, 0.12, 0.72) if is_light else (1.0, 1.0, 1.0, 0.65)
+
+        cr.set_line_width(1.0)
+        for i in range(5):
+            yy = gy + (i / 4.0) * gh
+            cr.set_source_rgba(*grid_rgba)
+            cr.move_to(gx, yy)
+            cr.line_to(gx + gw, yy)
+            cr.stroke()
+
+        for i in range(1, 6):
+            xx = gx + (i / 6.0) * gw
+            cr.set_source_rgba(*grid_rgba)
+            cr.move_to(xx, gy)
+            cr.line_to(xx, gy + gh)
+            cr.stroke()
+
+        # Clip & paint curves
+        cr.save()
+        cr.rectangle(gx - 2, gy - 6, gw + 10, gh + 10)
+        cr.clip()
+        if self.secondary is not None:
+            self._draw_series(cr, s_list, gx, gy, gw, gh, top_val, s_rgb, dashed=True)
+        self._draw_series(cr, p_list, gx, gy, gw, gh, top_val, p_rgb, dashed=False)
+        cr.restore()
+
+        # Y-axis labels & time axis labels
+        cr.select_font_face("Ubuntu", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+        cr.set_font_size(10.5)
+        cr.set_source_rgba(*text_rgba)
+
+        cr.move_to(gx + 3, gy - 7)
+        cr.show_text(self.unit_fmt(top_val))
+
+        cr.move_to(gx + 3, gy + gh * 0.5 - 3)
+        cr.show_text(self.unit_fmt(top_val * 0.5))
+
+        cr.move_to(gx, h - 5)
+        cr.show_text("60s ago")
+        ext = cr.text_extents("Now")
+        cr.move_to(gx + gw - ext.width, h - 5)
+        cr.show_text("Now")
+
+        # Top-right Legend
+        cur_x = gx + gw
+        legend_items = []
+        if self.secondary_label:
+            legend_items.append((self.secondary_label, s_rgb))
+        if self.primary_label:
+            legend_items.append((self.primary_label, p_rgb))
+
+        for label, rgb in legend_items:
+            ext = cr.text_extents(label)
+            cur_x -= ext.width
+            cr.set_source_rgba(*text_rgba)
+            cr.move_to(cur_x, gy - 7)
+            cr.show_text(label)
+            cur_x -= 14.0
+            cr.set_source_rgba(rgb[0], rgb[1], rgb[2], 0.95)
+            cr.arc(cur_x + 4.0, gy - 10.5, 3.8, 0, 2.0 * math.pi)
+            cr.fill()
+            cur_x -= 12.0
+
+        return False
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Helper UI Builders
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _make_stat_tile(label_text, value_text="—"):
+    card = MuaGlassCard(spacing=3)
+    card.set_hexpand(True)
+    k = Gtk.Label(label=label_text.upper(), xalign=0)
+    k.get_style_context().add_class("tm-metric-label")
+    v = Gtk.Label(label=value_text, xalign=0)
+    v.get_style_context().add_class("tm-metric-med")
+    v.get_style_context().add_class("tm-mono")
+    v.set_ellipsize(Pango.EllipsizeMode.END)
+    card.pack_start(k, False, False, 0)
+    card.pack_start(v, False, False, 0)
+    return card, v
+
+
+def _make_kv_row(key_text, val_text="—"):
+    hb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    k = Gtk.Label(label=key_text, xalign=0)
+    k.get_style_context().add_class("mua-dim")
+    v = Gtk.Label(label=val_text, xalign=1)
+    v.get_style_context().add_class("tm-mono")
+    v.set_ellipsize(Pango.EllipsizeMode.END)
+    hb.pack_start(k, False, False, 0)
+    hb.pack_end(v, True, True, 0)
+    return hb, v
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Main Unity 7.8 Task Manager Window
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TaskManagerWindow(MuaWindow):
+    def __init__(self, app):
+        super().__init__(app, title="Task Manager", width=1020, height=660)
+        self.set_wmclass("unity-task-manager", "UnityTaskManager")
+        self.set_icon_name("org.gnome.SystemMonitor")
+
+        self.telemetry = SystemTelemetry()
+        self._paused = False
+        self._interval_ms = 1000
+        self._timer_id = 0
+        self._proc_query = ""
+        self._selected_pid = None
+        self._active_perf_page = "cpu"
+        self._selected_disk = "all"
+        self._selected_net = None
+        self._selected_gpu = 0
+
+        # Register Unity Global Menu (top panel + Alt HUD)
+        self.add_menu(
+            "_File",
+            [
+                ("_Refresh Now", self.refresh_now, "<Primary>r"),
+                ("_Pause / Resume Updates", self.toggle_pause, "<Primary>p"),
+                None,
+                ("_End Selected Process (SIGTERM)", lambda: self._confirm_signal(signal.SIGTERM), "<Primary>e"),
+                ("_Force Kill Selected Process (SIGKILL)", lambda: self._confirm_signal(signal.SIGKILL), "<Primary><Shift>k"),
+                None,
+                ("_Quit", self.close, "<Primary>q"),
+            ],
+        )
+        self.add_menu(
+            "_View",
+            [
+                ("_Processes", lambda: self.lens_bar.select("processes"), "<Primary>1"),
+                ("_Performance", lambda: self.lens_bar.select("performance"), "<Primary>2"),
+                ("_Resources & Summary", lambda: self.lens_bar.select("startup"), "<Primary>3"),
+                None,
+                ("Update Speed: _Fast (0.5s)", lambda: self.set_interval(500)),
+                ("Update Speed: _Normal (1.0s)", lambda: self.set_interval(1000)),
+                ("Update Speed: _Slow (2.0s)", lambda: self.set_interval(2000)),
+                None,
+                ("Toggle _Maximize", self.toggle_maximize, "F11"),
+            ],
+        )
+
+        # Header right live summary pill
+        self.hdr_pill = Gtk.Label(label="CPU 0%  •  RAM 0%")
+        self.hdr_pill.get_style_context().add_class("tm-badge")
+        self.hdr_pill.get_style_context().add_class("tm-mono")
+        if self.header_right is not None:
+            self.header_right.pack_end(self.hdr_pill, False, False, 4)
+
+        # Main lens stack
+        self.stack = Gtk.Stack()
+        self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.stack.set_transition_duration(150)
+        self.content_area.pack_start(self.stack, True, True, 0)
+
+        self.stack.add_named(self._build_processes_lens(), "processes")
+        self.stack.add_named(self._build_performance_lens(), "performance")
+        self.stack.add_named(self._build_summary_lens(), "startup")
+
+        # Bottom Unity Dash Lens Bar
+        self.lens_bar = MuaLensBar(
+            [
+                ("processes", "Processes", "view-list-symbolic"),
+                ("performance", "Performance", "org.gnome.SystemMonitor-symbolic"),
+                ("startup", "Resources & Summary", "dialog-information-symbolic"),
+            ],
+            on_select=self._on_lens_selected,
+            show_labels=True,
+        )
+        self.set_lens_bar(self.lens_bar)
+        self.lens_bar.select("processes")
+
+        self.connect("destroy", self._on_destroy)
+
+        # Initial sample & live timer
+        self._poll_and_update()
+        self._start_timer()
+
+    def _on_lens_selected(self, lid):
+        self.stack.set_visible_child_name(lid)
+
+    def _on_destroy(self, *_args):
+        if self._timer_id:
+            GLib.source_remove(self._timer_id)
+            self._timer_id = 0
+
+    def _start_timer(self):
+        if self._timer_id:
+            GLib.source_remove(self._timer_id)
+        self._timer_id = GLib.timeout_add(self._interval_ms, self._on_tick)
+
+    def set_interval(self, ms):
+        self._interval_ms = ms
+        self._start_timer()
+        self.show_toast(f"Update interval set to {ms / 1000.0:.1f}s")
+
+    def toggle_pause(self):
+        self._paused = not self._paused
+        self.show_toast("Live updates paused" if self._paused else "Live updates resumed")
+
+    def refresh_now(self):
+        self._poll_and_update()
+        self.show_toast("Telemetry refreshed")
+
+    def _on_tick(self):
+        if not self._paused:
+            self._poll_and_update()
+        return True
+
+    # ═════════════════════════════════════════════════════════════════════════
+    # LENS 1: PROCESSES
+    # ═════════════════════════════════════════════════════════════════════════
+
+    def _build_processes_lens(self):
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+
+        # Top actions & search bar
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        bar.get_style_context().add_class("mua-toolbar")
+
+        self.proc_search = MuaSearchBar(
+            placeholder="Search processes by name, PID, user, or command…",
+            on_changed=self._on_proc_search,
+        )
+        self.proc_search.set_hexpand(True)
+        bar.pack_start(self.proc_search, True, True, 0)
+
+        self.btn_term = Gtk.Button(label="End Process")
+        self.btn_term.set_tooltip_text("Send SIGTERM to selected process")
+        self.btn_term.get_style_context().add_class("mua-btn")
+        self.btn_term.connect("clicked", lambda *_: self._confirm_signal(signal.SIGTERM))
+        self.btn_term.set_sensitive(False)
+        bar.pack_start(self.btn_term, False, False, 0)
+
+        self.btn_kill = Gtk.Button(label="Force Kill")
+        self.btn_kill.set_tooltip_text("Send SIGKILL to selected process")
+        self.btn_kill.get_style_context().add_class("tm-danger-btn")
+        self.btn_kill.connect("clicked", lambda *_: self._confirm_signal(signal.SIGKILL))
+        self.btn_kill.set_sensitive(False)
+        bar.pack_start(self.btn_kill, False, False, 0)
+
+        self.btn_suspend = Gtk.Button(label="Suspend")
+        self.btn_suspend.set_tooltip_text("Toggle SIGSTOP / SIGCONT on selected process")
+        self.btn_suspend.get_style_context().add_class("mua-btn")
+        self.btn_suspend.connect("clicked", lambda *_: self._toggle_suspend_process())
+        self.btn_suspend.set_sensitive(False)
+        bar.pack_start(self.btn_suspend, False, False, 0)
+
+        root.pack_start(bar, False, False, 0)
+
+        # Columns: name, pid, user, cpu_float, cpu_str, mem_float, mem_str, status, state_code, threads, cmdline
+        self.proc_store = Gtk.ListStore(
+            str, int, str, float, str, float, str, str, str, int, str
+        )
+        self.proc_filter = self.proc_store.filter_new()
+        self.proc_filter.set_visible_func(self._proc_filter_fn)
+        self.proc_sort = Gtk.TreeModelSort(model=self.proc_filter)
+        self.proc_sort.set_sort_column_id(3, Gtk.SortType.DESCENDING)
+
+        self.proc_tree = Gtk.TreeView(model=self.proc_sort)
+        self.proc_tree.set_headers_visible(True)
+        self.proc_tree.set_headers_clickable(True)
+        self.proc_tree.set_enable_search(False)
+        self.proc_tree.set_rules_hint(False)
+
+        col_specs = [
+            ("Process Name", 0, 0, True, 240, 0.0),
+            ("PID", 1, 1, False, 80, 1.0),
+            ("User", 2, 2, False, 115, 0.0),
+            ("CPU %", 4, 3, False, 85, 1.0),
+            ("Memory", 6, 5, False, 105, 1.0),
+            ("Status", 7, 7, False, 110, 0.0),
+        ]
+        for title, text_col, sort_col, expand, min_w, xalign in col_specs:
+            r = Gtk.CellRendererText()
+            r.set_property("xalign", xalign)
+            if expand:
+                r.set_property("ellipsize", Pango.EllipsizeMode.END)
+            col = Gtk.TreeViewColumn(title, r, text=text_col)
+            col.set_sort_column_id(sort_col)
+            col.set_resizable(True)
+            col.set_expand(expand)
+            col.set_min_width(min_w)
+            self.proc_tree.append_column(col)
+
+        sel = self.proc_tree.get_selection()
+        sel.set_mode(Gtk.SelectionMode.SINGLE)
+        sel.connect("changed", self._on_proc_selection_changed)
+
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        sw.add(self.proc_tree)
+        root.pack_start(sw, True, True, 0)
+
+        # Process detail footer
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        footer.get_style_context().add_class("tm-proc-footer")
+
+        self.proc_detail_lbl = Gtk.Label(label="Select a process to inspect details or send signals.", xalign=0)
+        self.proc_detail_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        self.proc_detail_lbl.get_style_context().add_class("tm-mono")
+        footer.pack_start(self.proc_detail_lbl, True, True, 0)
+
+        self.proc_count_lbl = Gtk.Label(label="0 processes", xalign=1)
+        self.proc_count_lbl.get_style_context().add_class("mua-dim")
+        footer.pack_end(self.proc_count_lbl, False, False, 0)
+
+        root.pack_start(footer, False, False, 0)
+        return root
+
+    def _on_proc_search(self, text):
+        self._proc_query = (text or "").strip().lower()
+        self.proc_filter.refilter()
+
+    def _proc_filter_fn(self, model, it, _data):
+        q = self._proc_query
+        if not q:
+            return True
+        name = (model[it][0] or "").lower()
+        pid = str(model[it][1])
+        user = (model[it][2] or "").lower()
+        cmd = (model[it][10] or "").lower()
+        return (q in name) or (q in pid) or (q in user) or (q in cmd)
+
+    def _get_selected_proc(self):
+        sel = self.proc_tree.get_selection()
+        model, it = sel.get_selected()
+        if it is None:
+            return None
+        return {
+            "name": model[it][0],
+            "pid": model[it][1],
+            "user": model[it][2],
+            "cpu": model[it][3],
+            "mem_mb": model[it][5],
+            "status": model[it][7],
+            "state_code": model[it][8],
+            "threads": model[it][9],
+            "cmdline": model[it][10],
+        }
+
+    def _on_proc_selection_changed(self, _sel):
+        p = self._get_selected_proc()
+        has = p is not None
+        self.btn_term.set_sensitive(has)
+        self.btn_kill.set_sensitive(has)
+        self.btn_suspend.set_sensitive(has)
+        if not p:
+            self._selected_pid = None
+            self.proc_detail_lbl.set_text("Select a process to inspect details or send signals.")
+            self.proc_detail_lbl.set_tooltip_text("")
+            self.btn_suspend.set_label("Suspend")
+            return
+        self._selected_pid = p["pid"]
+        is_stopped = p["state_code"] in ("T", "t")
+        self.btn_suspend.set_label("Resume" if is_stopped else "Suspend")
+        summary = (
+            f"PID {p['pid']}  •  {p['name']}  •  User: {p['user']}  •  "
+            f"{p['threads']} threads  •  {p['mem_mb']:.1f} MB  •  Cmd: {p['cmdline']}"
+        )
+        self.proc_detail_lbl.set_text(summary)
+        self.proc_detail_lbl.set_tooltip_text(p["cmdline"])
+
+    def _confirm_signal(self, sig):
+        p = self._get_selected_proc()
+        if not p:
+            self.show_toast("Select a process first")
+            return
+        if sig == signal.SIGKILL:
+            title = f"Force Kill {p['name']}?"
+            msg = (
+                f"Send SIGKILL to {p['name']} (PID {p['pid']}, user {p['user']})?\n"
+                "Unsaved data in this process will be lost immediately."
+            )
+            action_lbl = "Force Kill"
+            action_icon = "process-stop-symbolic"
+        else:
+            title = f"End Process {p['name']}?"
+            msg = (
+                f"Send SIGTERM to {p['name']} (PID {p['pid']}, user {p['user']})?\n"
+                "The process will be asked to exit cleanly."
+            )
+            action_lbl = "End Process"
+            action_icon = "window-close-symbolic"
+
+        MuaDialog(
+            self,
+            self.chameleon,
+            title,
+            msg,
+            [
+                ("Cancel", "dialog-cancel-symbolic", None),
+                (action_lbl, action_icon, lambda pid=p["pid"], nm=p["name"], s=sig: self._send_signal(pid, nm, s)),
+            ],
+        )
+
+    def _toggle_suspend_process(self):
+        p = self._get_selected_proc()
+        if not p:
+            return
+        sig = signal.SIGCONT if p["state_code"] in ("T", "t") else signal.SIGSTOP
+        self._send_signal(p["pid"], p["name"], sig)
+
+    def _send_signal(self, pid, name, sig):
+        sig_name = sig.name if hasattr(sig, "name") else str(sig)
+        try:
+            os.kill(pid, sig)
+            self.show_toast(f"Sent {sig_name} to {name} (PID {pid})")
+            GLib.timeout_add(250, lambda: (self._poll_and_update(), False)[1])
+        except ProcessLookupError:
+            self.show_toast(f"Process {pid} already exited")
+        except PermissionError:
+            self.show_toast(f"Requesting elevation for {sig_name} on PID {pid}…")
+            self._pkexec_kill(pid, name, sig, sig_name)
+        except Exception as exc:
+            self.show_toast(f"Signal failed: {exc}")
+
+    def _pkexec_kill(self, pid, name, sig, sig_name):
+        def _worker():
+            try:
+                res = subprocess.run(
+                    ["pkexec", "kill", f"-{int(sig)}", str(pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+                if res.returncode == 0:
+                    msg = f"Sent {sig_name} to {name} (PID {pid}) with elevated privileges"
+                else:
+                    err = (res.stderr or "").strip() or f"exit code {res.returncode}"
+                    msg = f"Elevated {sig_name} cancelled or failed: {err}"
+            except Exception as exc:
+                msg = f"pkexec kill failed: {exc}"
+
+            def _done():
+                self.show_toast(msg)
+                self._poll_and_update()
+                return False
+
+            GLib.idle_add(_done)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _update_process_view(self):
+        selected_pid = self._selected_pid
+        vadj = None
+        parent = self.proc_tree.get_parent()
+        if isinstance(parent, Gtk.ScrolledWindow):
+            vadj = parent.get_vadjustment()
+        scroll_val = vadj.get_value() if vadj else 0.0
+
+        self.proc_tree.freeze_child_notify()
+        self.proc_store.clear()
+        for p in self.telemetry.processes:
+            self.proc_store.append(
+                [
+                    p["name"],
+                    p["pid"],
+                    p["user"],
+                    p["cpu"],
+                    f"{p['cpu']:.1f}%",
+                    p["mem_mb"],
+                    f"{p['mem_mb']:.1f} MB",
+                    p["status"],
+                    p["state_code"],
+                    p["threads"],
+                    p["cmdline"],
+                ]
+            )
+        self.proc_tree.thaw_child_notify()
+
+        if selected_pid is not None:
+            it = self.proc_sort.get_iter_first()
+            while it is not None:
+                if self.proc_sort[it][1] == selected_pid:
+                    self.proc_tree.get_selection().select_iter(it)
+                    break
+                it = self.proc_sort.iter_next(it)
+
+        if vadj is not None:
+            GLib.idle_add(lambda: (vadj.set_value(min(scroll_val, max(0.0, vadj.get_upper() - vadj.get_page_size()))), False)[1])
+
+        self.proc_count_lbl.set_text(
+            f"{self.telemetry.proc_count} processes  •  {self.telemetry.thread_count} threads  •  {self.telemetry.running_count} running"
+        )
+
+    # ═════════════════════════════════════════════════════════════════════════
+    # LENS 2: PERFORMANCE (Sidebar + Real-Time Cairo Graphs)
+    # ═════════════════════════════════════════════════════════════════════════
+
+    def _build_performance_lens(self):
+        paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+        paned.set_position(235)
+
+        # Left sidebar
+        sb_scroll = Gtk.ScrolledWindow()
+        sb_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sb_scroll.get_style_context().add_class("tm-perf-sidebar")
+        sb_scroll.set_size_request(215, -1)
+
+        self.perf_listbox = Gtk.ListBox()
+        self.perf_listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.perf_listbox.connect("row-selected", self._on_perf_row_selected)
+        sb_scroll.add(self.perf_listbox)
+        paned.pack1(sb_scroll, False, False)
+
+        # Sidebar rows + sparklines
+        self._sb_vals = {}
+        self._sb_sparks = {}
+        self._sb_rows = {}
+
+        sidebar_items = [
+            ("cpu", "CPU", "0.0%", False, 100.0, None),
+            ("memory", "Memory & Swap", "0.0%", False, 100.0, (0.61, 0.35, 0.71)),
+            ("gpu", "GPU", "0%", False, 100.0, (0.18, 0.80, 0.44)),
+            ("disks", "Disks / Drives", "0 KB/s", True, 1024 * 1024, (0.95, 0.61, 0.07)),
+            ("network", "Network", "0 KB/s", True, 128 * 1024, (0.20, 0.60, 0.86)),
+            ("npu", "NPU", "Not detected", False, 100.0, (0.91, 0.26, 0.58)),
+        ]
+        for key, title, init_val, auto_s, min_m, col_rgb in sidebar_items:
+            row = Gtk.ListBoxRow()
+            row._perf_key = key
+            hb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            hb.get_style_context().add_class("tm-perf-row")
+
+            spark = CairoSparkline(self.chameleon, color_override=col_rgb, auto_scale=auto_s, min_max=min_m)
+            spark.set_valign(Gtk.Align.CENTER)
+            hb.pack_start(spark, False, False, 0)
+
+            vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            vb.set_valign(Gtk.Align.CENTER)
+            t_lbl = Gtk.Label(label=title, xalign=0)
+            t_lbl.get_style_context().add_class("tm-card-title")
+            v_lbl = Gtk.Label(label=init_val, xalign=0)
+            v_lbl.get_style_context().add_class("mua-dim")
+            v_lbl.get_style_context().add_class("tm-mono")
+            v_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            vb.pack_start(t_lbl, False, False, 0)
+            vb.pack_start(v_lbl, False, False, 0)
+            hb.pack_start(vb, True, True, 0)
+
+            row.add(hb)
+            self.perf_listbox.add(row)
+            self._sb_vals[key] = v_lbl
+            self._sb_sparks[key] = spark
+            self._sb_rows[key] = row
+
+        # Right detail stack
+        self.perf_stack = Gtk.Stack()
+        self.perf_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.perf_stack.set_transition_duration(120)
+
+        self.perf_stack.add_named(self._build_perf_cpu(), "cpu")
+        self.perf_stack.add_named(self._build_perf_memory(), "memory")
+        self.perf_stack.add_named(self._build_perf_gpu(), "gpu")
+        self.perf_stack.add_named(self._build_perf_disks(), "disks")
+        self.perf_stack.add_named(self._build_perf_network(), "network")
+        self.perf_stack.add_named(self._build_perf_npu(), "npu")
+
+        paned.pack2(self.perf_stack, True, False)
+        self.perf_listbox.select_row(self._sb_rows["cpu"])
+        return paned
+
+    def _on_perf_row_selected(self, _lb, row):
+        if row is not None and hasattr(row, "_perf_key"):
+            self._active_perf_page = row._perf_key
+            self.perf_stack.set_visible_child_name(row._perf_key)
+
+    def _jump_to_perf(self, key):
+        self.lens_bar.select("performance")
+        if key in self._sb_rows:
+            self.perf_listbox.select_row(self._sb_rows[key])
+
+    def _wrap_perf_scroll(self, inner):
+        inner.set_border_width(14)
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sw.add(inner)
+        return sw
+
+    # ── Performance: CPU ────────────────────────────────────────────────────
+
+    def _build_perf_cpu(self):
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        tbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        t = Gtk.Label(label="CPU", xalign=0)
+        t.get_style_context().add_class("mua-title")
+        sub = Gtk.Label(label=self.telemetry.cpu_model, xalign=0)
+        sub.get_style_context().add_class("mua-dim")
+        sub.set_ellipsize(Pango.EllipsizeMode.END)
+        tbox.pack_start(t, False, False, 0)
+        tbox.pack_start(sub, False, False, 0)
+        hdr.pack_start(tbox, True, True, 0)
+
+        self.cpu_big_lbl = Gtk.Label(label="0.0%", xalign=1)
+        self.cpu_big_lbl.get_style_context().add_class("tm-metric-big")
+        self.cpu_big_lbl.get_style_context().add_class("tm-mono")
+        hdr.pack_end(self.cpu_big_lbl, False, False, 0)
+        vb.pack_start(hdr, False, False, 0)
+
+        self.cpu_graph = CairoTelemetryGraph(
+            self.chameleon,
+            primary_label="Total CPU %",
+            auto_scale=False,
+            fixed_max=100.0,
+            unit_fmt=lambda v: f"{v:.0f}%",
+            height=195,
+        )
+        vb.pack_start(self.cpu_graph, False, False, 0)
+
+        # Stats row
+        stats = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        c1, self.cpu_freq_lbl = _make_stat_tile("Frequency", "—")
+        c2, self.cpu_load_lbl = _make_stat_tile("Load Average", "—")
+        c3, self.cpu_uptime_lbl = _make_stat_tile("Uptime", "—")
+        c4, self.cpu_procs_lbl = _make_stat_tile("Processes / Threads", "—")
+        for c in (c1, c2, c3, c4):
+            stats.pack_start(c, True, True, 0)
+        vb.pack_start(stats, False, False, 0)
+
+        # Per-core breakdown card
+        cores_card = MuaGlassCard(spacing=8)
+        ch = Gtk.Label(label=f"Logical Cores ({self.telemetry.num_cpus})", xalign=0)
+        ch.get_style_context().add_class("tm-card-title")
+        cores_card.pack_start(ch, False, False, 0)
+
+        cols = 4 if self.telemetry.num_cpus >= 8 else (2 if self.telemetry.num_cpus >= 2 else 1)
+        grid = Gtk.Grid()
+        grid.set_column_spacing(12)
+        grid.set_row_spacing(6)
+        grid.set_column_homogeneous(True)
+        self._core_bars = []
+        self._core_lbls = []
+        for idx in range(self.telemetry.num_cpus):
+            cell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            row_h = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+            cl = Gtk.Label(label=f"Core {idx}", xalign=0)
+            cl.get_style_context().add_class("tm-metric-label")
+            vl = Gtk.Label(label="0%", xalign=1)
+            vl.get_style_context().add_class("tm-metric-label")
+            vl.get_style_context().add_class("tm-mono")
+            row_h.pack_start(cl, False, False, 0)
+            row_h.pack_end(vl, False, False, 0)
+
+            pb = Gtk.ProgressBar()
+            pb.get_style_context().add_class("tm-bar")
+            cell.pack_start(row_h, False, False, 0)
+            cell.pack_start(pb, False, False, 0)
+            grid.attach(cell, idx % cols, idx // cols, 1, 1)
+            self._core_bars.append(pb)
+            self._core_lbls.append(vl)
+
+        cores_card.pack_start(grid, False, False, 0)
+        vb.pack_start(cores_card, False, False, 0)
+        return self._wrap_perf_scroll(vb)
+
+    # ── Performance: Memory & Swap ──────────────────────────────────────────
+
+    def _build_perf_memory(self):
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        t = Gtk.Label(label="Memory & Swap", xalign=0)
+        t.get_style_context().add_class("mua-title")
+        hdr.pack_start(t, True, True, 0)
+        self.mem_big_lbl = Gtk.Label(label="0.0%", xalign=1)
+        self.mem_big_lbl.get_style_context().add_class("tm-metric-big")
+        self.mem_big_lbl.get_style_context().add_class("tm-mono")
+        hdr.pack_end(self.mem_big_lbl, False, False, 0)
+        vb.pack_start(hdr, False, False, 0)
+
+        self.mem_graph = CairoTelemetryGraph(
+            self.chameleon,
+            primary_label="RAM %",
+            secondary_label="Swap %",
+            primary_rgb=(0.61, 0.35, 0.71),
+            secondary_rgb=(0.95, 0.61, 0.07),
+            auto_scale=False,
+            fixed_max=100.0,
+            unit_fmt=lambda v: f"{v:.0f}%",
+            height=210,
+        )
+        vb.pack_start(self.mem_graph, False, False, 0)
+
+        row1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        c1, self.mem_used_lbl = _make_stat_tile("RAM Used / Total", "—")
+        c2, self.mem_avail_lbl = _make_stat_tile("Available", "—")
+        c3, self.mem_cached_lbl = _make_stat_tile("Cached / Buffers", "—")
+        for c in (c1, c2, c3):
+            row1.pack_start(c, True, True, 0)
+        vb.pack_start(row1, False, False, 0)
+
+        # Progress breakdown card
+        card = MuaGlassCard(spacing=10)
+        r_lbl = Gtk.Label(label="RAM Allocation", xalign=0)
+        r_lbl.get_style_context().add_class("tm-card-title")
+        self.mem_ram_bar = Gtk.ProgressBar()
+        self.mem_ram_bar.get_style_context().add_class("tm-bar")
+
+        s_hb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        s_lbl = Gtk.Label(label="Swap Space", xalign=0)
+        s_lbl.get_style_context().add_class("tm-card-title")
+        self.mem_swap_lbl = Gtk.Label(label="0 B / 0 B", xalign=1)
+        self.mem_swap_lbl.get_style_context().add_class("mua-dim")
+        self.mem_swap_lbl.get_style_context().add_class("tm-mono")
+        s_hb.pack_start(s_lbl, False, False, 0)
+        s_hb.pack_end(self.mem_swap_lbl, False, False, 0)
+
+        self.mem_swap_bar = Gtk.ProgressBar()
+        self.mem_swap_bar.get_style_context().add_class("tm-bar")
+
+        card.pack_start(r_lbl, False, False, 0)
+        card.pack_start(self.mem_ram_bar, False, False, 0)
+        card.pack_start(s_hb, False, False, 0)
+        card.pack_start(self.mem_swap_bar, False, False, 0)
+        vb.pack_start(card, False, False, 0)
+        return self._wrap_perf_scroll(vb)
+
+    # ── Performance: GPU ────────────────────────────────────────────────────
+
+    def _build_perf_gpu(self):
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        tbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        t = Gtk.Label(label="GPU", xalign=0)
+        t.get_style_context().add_class("mua-title")
+        self.gpu_name_lbl = Gtk.Label(label="Detecting graphics adapters…", xalign=0)
+        self.gpu_name_lbl.get_style_context().add_class("mua-dim")
+        self.gpu_name_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        tbox.pack_start(t, False, False, 0)
+        tbox.pack_start(self.gpu_name_lbl, False, False, 0)
+        hdr.pack_start(tbox, True, True, 0)
+
+        self.gpu_combo = Gtk.ComboBoxText()
+        self.gpu_combo.set_valign(Gtk.Align.CENTER)
+        self.gpu_combo.connect("changed", self._on_gpu_selected)
+        hdr.pack_end(self.gpu_combo, False, False, 0)
+
+        self.gpu_big_lbl = Gtk.Label(label="0%", xalign=1)
+        self.gpu_big_lbl.get_style_context().add_class("tm-metric-big")
+        self.gpu_big_lbl.get_style_context().add_class("tm-mono")
+        hdr.pack_end(self.gpu_big_lbl, False, False, 8)
+        vb.pack_start(hdr, False, False, 0)
+
+        self.gpu_graph = CairoTelemetryGraph(
+            self.chameleon,
+            primary_label="GPU Busy %",
+            secondary_label="VRAM %",
+            primary_rgb=(0.18, 0.80, 0.44),
+            secondary_rgb=(0.22, 0.74, 0.97),
+            auto_scale=False,
+            fixed_max=100.0,
+            unit_fmt=lambda v: f"{v:.0f}%",
+            height=210,
+        )
+        vb.pack_start(self.gpu_graph, False, False, 0)
+
+        row1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        c1, self.gpu_vram_lbl = _make_stat_tile("VRAM Used / Total", "—")
+        c2, self.gpu_temp_lbl = _make_stat_tile("Temperature", "—")
+        c3, self.gpu_power_lbl = _make_stat_tile("Power Draw", "—")
+        c4, self.gpu_driver_lbl = _make_stat_tile("Driver / Source", "—")
+        for c in (c1, c2, c3, c4):
+            row1.pack_start(c, True, True, 0)
+        vb.pack_start(row1, False, False, 0)
+
+        self.gpu_note_lbl = Gtk.Label(label="", xalign=0)
+        self.gpu_note_lbl.set_line_wrap(True)
+        self.gpu_note_lbl.get_style_context().add_class("mua-dim")
+        vb.pack_start(self.gpu_note_lbl, False, False, 0)
+        return self._wrap_perf_scroll(vb)
+
+    def _on_gpu_selected(self, cb):
+        idx = cb.get_active()
+        if idx >= 0 and idx != self._selected_gpu:
+            self._selected_gpu = idx
+            self.gpu_graph.reset()
+
+    # ── Performance: Disks / Drives ─────────────────────────────────────────
+
+    def _build_perf_disks(self):
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        tbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        t = Gtk.Label(label="Disks & Drives", xalign=0)
+        t.get_style_context().add_class("mua-title")
+        self.disk_sub_lbl = Gtk.Label(label="Physical block devices (SSD / HDD / NVMe)", xalign=0)
+        self.disk_sub_lbl.get_style_context().add_class("mua-dim")
+        tbox.pack_start(t, False, False, 0)
+        tbox.pack_start(self.disk_sub_lbl, False, False, 0)
+        hdr.pack_start(tbox, True, True, 0)
+
+        self.disk_combo = Gtk.ComboBoxText()
+        self.disk_combo.set_valign(Gtk.Align.CENTER)
+        self.disk_combo.append("all", "All Drives Combined")
+        self.disk_combo.set_active_id("all")
+        self.disk_combo.connect("changed", self._on_disk_selected)
+        hdr.pack_end(self.disk_combo, False, False, 0)
+        vb.pack_start(hdr, False, False, 0)
+
+        self.disk_graph = CairoTelemetryGraph(
+            self.chameleon,
+            primary_label="Read",
+            secondary_label="Write",
+            primary_rgb=(0.95, 0.61, 0.07),
+            secondary_rgb=(0.22, 0.74, 0.97),
+            auto_scale=True,
+            fixed_max=1024.0 * 1024.0,
+            unit_fmt=_fmt_rate_bps,
+            height=205,
+        )
+        vb.pack_start(self.disk_graph, False, False, 0)
+
+        stats = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        c1, self.disk_read_lbl = _make_stat_tile("Read Speed", "0 B/s")
+        c2, self.disk_write_lbl = _make_stat_tile("Write Speed", "0 B/s")
+        c3, self.disk_type_lbl = _make_stat_tile("Drive Type", "—")
+        c4, self.disk_cap_lbl = _make_stat_tile("Capacity", "—")
+        for c in (c1, c2, c3, c4):
+            stats.pack_start(c, True, True, 0)
+        vb.pack_start(stats, False, False, 0)
+
+        # Detected drives list card
+        dcard = MuaGlassCard(spacing=6)
+        dt = Gtk.Label(label="Detected Storage Devices", xalign=0)
+        dt.get_style_context().add_class("tm-card-title")
+        dcard.pack_start(dt, False, False, 0)
+        self.disk_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        dcard.pack_start(self.disk_list_box, False, False, 0)
+        vb.pack_start(dcard, False, False, 0)
+        return self._wrap_perf_scroll(vb)
+
+    def _on_disk_selected(self, cb):
+        aid = cb.get_active_id()
+        if aid and aid != self._selected_disk:
+            self._selected_disk = aid
+            self.disk_graph.reset()
+
+    # ── Performance: Network ────────────────────────────────────────────────
+
+    def _build_perf_network(self):
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        tbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        t = Gtk.Label(label="Network", xalign=0)
+        t.get_style_context().add_class("mua-title")
+        self.net_sub_lbl = Gtk.Label(label="Live interface throughput (Rx / Tx)", xalign=0)
+        self.net_sub_lbl.get_style_context().add_class("mua-dim")
+        tbox.pack_start(t, False, False, 0)
+        tbox.pack_start(self.net_sub_lbl, False, False, 0)
+        hdr.pack_start(tbox, True, True, 0)
+
+        self.net_combo = Gtk.ComboBoxText()
+        self.net_combo.set_valign(Gtk.Align.CENTER)
+        self.net_combo.connect("changed", self._on_net_selected)
+        hdr.pack_end(self.net_combo, False, False, 0)
+        vb.pack_start(hdr, False, False, 0)
+
+        self.net_graph = CairoTelemetryGraph(
+            self.chameleon,
+            primary_label="Download (Rx)",
+            secondary_label="Upload (Tx)",
+            primary_rgb=(0.20, 0.60, 0.86),
+            secondary_rgb=(0.91, 0.30, 0.24),
+            auto_scale=True,
+            fixed_max=128.0 * 1024.0,
+            unit_fmt=_fmt_rate_bps,
+            height=205,
+        )
+        vb.pack_start(self.net_graph, False, False, 0)
+
+        stats = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        c1, self.net_rx_lbl = _make_stat_tile("Download (Rx)", "0 B/s")
+        c2, self.net_tx_lbl = _make_stat_tile("Upload (Tx)", "0 B/s")
+        c3, self.net_ip_lbl = _make_stat_tile("IPv4 Address", "—")
+        c4, self.net_state_lbl = _make_stat_tile("Type / Link", "—")
+        for c in (c1, c2, c3, c4):
+            stats.pack_start(c, True, True, 0)
+        vb.pack_start(stats, False, False, 0)
+
+        ncard = MuaGlassCard(spacing=6)
+        nt = Gtk.Label(label="Interface Details", xalign=0)
+        nt.get_style_context().add_class("tm-card-title")
+        ncard.pack_start(nt, False, False, 0)
+        r1, self.net_mac_lbl = _make_kv_row("MAC Address", "—")
+        r2, self.net_speed_lbl = _make_kv_row("Link Speed", "—")
+        r3, self.net_tot_rx_lbl = _make_kv_row("Total Received", "—")
+        r4, self.net_tot_tx_lbl = _make_kv_row("Total Sent", "—")
+        for r in (r1, r2, r3, r4):
+            ncard.pack_start(r, False, False, 0)
+        vb.pack_start(ncard, False, False, 0)
+        return self._wrap_perf_scroll(vb)
+
+    def _on_net_selected(self, cb):
+        aid = cb.get_active_id()
+        if aid and aid != self._selected_net:
+            self._selected_net = aid
+            self.net_graph.reset()
+
+    # ── Performance: NPU ────────────────────────────────────────────────────
+
+    def _build_perf_npu(self):
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        tbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        t = Gtk.Label(label="Neural Processing Unit (NPU)", xalign=0)
+        t.get_style_context().add_class("mua-title")
+        self.npu_sub_lbl = Gtk.Label(label="AI Accelerator Telemetry", xalign=0)
+        self.npu_sub_lbl.get_style_context().add_class("mua-dim")
+        tbox.pack_start(t, False, False, 0)
+        tbox.pack_start(self.npu_sub_lbl, False, False, 0)
+        hdr.pack_start(tbox, True, True, 0)
+
+        self.npu_big_lbl = Gtk.Label(label="—", xalign=1)
+        self.npu_big_lbl.get_style_context().add_class("tm-metric-big")
+        self.npu_big_lbl.get_style_context().add_class("tm-mono")
+        hdr.pack_end(self.npu_big_lbl, False, False, 0)
+        vb.pack_start(hdr, False, False, 0)
+
+        if self.telemetry.npu_info["present"]:
+            dev = self.telemetry.npu_info["devices"][0]
+            self.npu_sub_lbl.set_text(f"{dev['name']}  ({dev['driver']})")
+            self.npu_graph = CairoTelemetryGraph(
+                self.chameleon,
+                primary_label="NPU Utilization %",
+                primary_rgb=(0.91, 0.26, 0.58),
+                auto_scale=False,
+                fixed_max=100.0,
+                unit_fmt=lambda v: f"{v:.0f}%",
+                height=210,
+            )
+            vb.pack_start(self.npu_graph, False, False, 0)
+
+            stats = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            c1, self.npu_drv_lbl = _make_stat_tile("Driver", dev["driver"])
+            c2, self.npu_freq_lbl = _make_stat_tile("Clock Frequency", "—")
+            c3, self.npu_temp_lbl = _make_stat_tile("Temperature", "—")
+            c4, self.npu_node_lbl = _make_stat_tile("Device Node", dev["devnode"] or dev["id"])
+            for c in (c1, c2, c3, c4):
+                stats.pack_start(c, True, True, 0)
+            vb.pack_start(stats, False, False, 0)
+        else:
+            self.npu_graph = None
+            info_card = MuaGlassCard(spacing=10)
+            ih = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            ic = Gtk.Image.new_from_icon_name("dialog-information-symbolic", Gtk.IconSize.DIALOG)
+            ic.set_pixel_size(28)
+            ih.pack_start(ic, False, False, 0)
+            it = Gtk.Label(label="No dedicated NPU detected on this system", xalign=0)
+            it.get_style_context().add_class("tm-metric-med")
+            ih.pack_start(it, True, True, 0)
+            info_card.pack_start(ih, False, False, 0)
+
+            desc = Gtk.Label(
+                label=(
+                    "Unity Task Manager automatically scans Linux accelerator and platform NPU interfaces "
+                    "for Intel AI Boost / VPU (intel_vpu), AMD Ryzen AI (amdxdna), and Rockchip / SoC NPUs. "
+                    "No compatible hardware node was found."
+                ),
+                xalign=0,
+            )
+            desc.set_line_wrap(True)
+            desc.get_style_context().add_class("mua-dim")
+            info_card.pack_start(desc, False, False, 0)
+
+            sep = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+            sep.get_style_context().add_class("mua-sep")
+            info_card.pack_start(sep, False, False, 4)
+
+            p_hdr = Gtk.Label(label="Probed Subsystems", xalign=0)
+            p_hdr.get_style_context().add_class("tm-card-title")
+            info_card.pack_start(p_hdr, False, False, 0)
+
+            for probe in self.telemetry.npu_info["probed"]:
+                row, _ = _make_kv_row(probe, "Not present")
+                info_card.pack_start(row, False, False, 0)
+
+            vb.pack_start(info_card, False, False, 0)
+
+        return self._wrap_perf_scroll(vb)
+
+    # ═════════════════════════════════════════════════════════════════════════
+    # LENS 3: RESOURCES & SUMMARY ("startup" lens id)
+    # ═════════════════════════════════════════════════════════════════════════
+
+    def _build_summary_lens(self):
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        vb.set_border_width(14)
+
+        # Top System Banner Card
+        banner = MuaGlassCard(spacing=6)
+        bh = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        b_ic = Gtk.Image.new_from_icon_name("computer-symbolic", Gtk.IconSize.DIALOG)
+        b_ic.set_pixel_size(30)
+        bh.pack_start(b_ic, False, False, 0)
+
+        bt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        h_lbl = Gtk.Label(label=f"{self.telemetry.hostname}  •  {self.telemetry.os_name}", xalign=0)
+        h_lbl.get_style_context().add_class("tm-metric-med")
+        k_lbl = Gtk.Label(
+            label=f"Kernel {self.telemetry.kernel}  •  {platform.machine()}  •  {self.telemetry.num_cpus} logical CPUs",
+            xalign=0,
+        )
+        k_lbl.get_style_context().add_class("mua-dim")
+        bt.pack_start(h_lbl, False, False, 0)
+        bt.pack_start(k_lbl, False, False, 0)
+        bh.pack_start(bt, True, True, 0)
+
+        self.sum_uptime_lbl = Gtk.Label(label="Uptime 00:00:00", xalign=1)
+        self.sum_uptime_lbl.get_style_context().add_class("tm-badge")
+        self.sum_uptime_lbl.get_style_context().add_class("tm-mono")
+        self.sum_uptime_lbl.set_valign(Gtk.Align.CENTER)
+        bh.pack_end(self.sum_uptime_lbl, False, False, 0)
+        banner.pack_start(bh, False, False, 0)
+        vb.pack_start(banner, False, False, 0)
+
+        # 2x3 Hardware Overview Grid
+        grid = Gtk.Grid()
+        grid.set_column_spacing(12)
+        grid.set_row_spacing(12)
+        grid.set_column_homogeneous(True)
+        grid.set_row_homogeneous(True)
+
+        self._sum_cards = {}
+        specs = [
+            ("cpu", "CPU", "cpu-symbolic", 0, 0),
+            ("memory", "Memory & Swap", "drive-harddisk-solidstate-symbolic", 1, 0),
+            ("gpu", "Graphics (GPU)", "video-display-symbolic", 2, 0),
+            ("disks", "Drives & Storage", "drive-harddisk-symbolic", 0, 1),
+            ("network", "Network", "network-wired-symbolic", 1, 1),
+            ("npu", "AI Accelerator (NPU)", "applications-science-symbolic", 2, 1),
+        ]
+        for key, title, icon_name, col, row in specs:
+            btn = Gtk.Button()
+            btn.get_style_context().add_class("tm-summary-btn")
+            btn.set_tooltip_text(f"Open {title} live graph in Performance")
+            btn.connect("clicked", lambda _b, k=key: self._jump_to_perf(k))
+
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            ic = Gtk.Image.new_from_icon_name(icon_name, Gtk.IconSize.LARGE_TOOLBAR)
+            ic.set_pixel_size(20)
+            tl = Gtk.Label(label=title, xalign=0)
+            tl.get_style_context().add_class("tm-card-title")
+            top.pack_start(ic, False, False, 0)
+            top.pack_start(tl, True, True, 0)
+            box.pack_start(top, False, False, 0)
+
+            val_lbl = Gtk.Label(label="—", xalign=0)
+            val_lbl.get_style_context().add_class("tm-metric-big")
+            val_lbl.get_style_context().add_class("tm-mono")
+            val_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            box.pack_start(val_lbl, False, False, 0)
+
+            d1 = Gtk.Label(label="—", xalign=0)
+            d1.get_style_context().add_class("mua-dim")
+            d1.set_ellipsize(Pango.EllipsizeMode.END)
+            d2 = Gtk.Label(label="", xalign=0)
+            d2.get_style_context().add_class("tm-metric-label")
+            d2.set_ellipsize(Pango.EllipsizeMode.END)
+            box.pack_start(d1, False, False, 0)
+            box.pack_start(d2, False, False, 0)
+
+            bar = Gtk.ProgressBar()
+            bar.get_style_context().add_class("tm-bar")
+            box.pack_end(bar, False, False, 0)
+
+            btn.add(box)
+            grid.attach(btn, col, row, 1, 1)
+            self._sum_cards[key] = (val_lbl, d1, d2, bar)
+
+        vb.pack_start(grid, True, True, 0)
+
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sw.add(vb)
+        return sw
+
+    # ═════════════════════════════════════════════════════════════════════════
+    # Live UI Refresh Pipeline
+    # ═════════════════════════════════════════════════════════════════════════
+
+    def _poll_and_update(self):
+        t = self.telemetry
+        t.poll_all()
+
+        # Header live badge
+        self.hdr_pill.set_text(f"CPU {t.cpu_total:.0f}%  •  RAM {t.mem_pct:.0f}%")
+
+        # 1. Update Processes Lens
+        self._update_process_view()
+
+        # 2. Update CPU
+        self.cpu_big_lbl.set_text(f"{t.cpu_total:.1f}%")
+        self.cpu_graph.push(t.cpu_total)
+        self._sb_sparks["cpu"].push(t.cpu_total)
+        freq_s = f"{t.cpu_freq_mhz / 1000.0:.2f} GHz" if t.cpu_freq_mhz >= 1000 else (f"{t.cpu_freq_mhz:.0f} MHz" if t.cpu_freq_mhz > 0 else "—")
+        self._sb_vals["cpu"].set_text(f"{t.cpu_total:.1f}%  {freq_s}")
+        self.cpu_freq_lbl.set_text(freq_s)
+        self.cpu_load_lbl.set_text(f"{t.load_avg[0]:.2f}  {t.load_avg[1]:.2f}  {t.load_avg[2]:.2f}")
+        self.cpu_uptime_lbl.set_text(_fmt_uptime(t.uptime_sec))
+        self.cpu_procs_lbl.set_text(f"{t.proc_count} / {t.thread_count}")
+
+        for idx, pct in enumerate(t.cpu_per_core):
+            if idx < len(self._core_bars):
+                self._core_bars[idx].set_fraction(max(0.0, min(1.0, pct / 100.0)))
+                self._core_lbls[idx].set_text(f"{pct:.0f}%")
+
+        # 3. Update Memory & Swap
+        self.mem_big_lbl.set_text(f"{t.mem_pct:.1f}%")
+        self.mem_graph.push(t.mem_pct, t.swap_pct)
+        self._sb_sparks["memory"].push(t.mem_pct)
+        self._sb_vals["memory"].set_text(f"{_fmt_bytes(t.mem_used)} / {_fmt_bytes(t.mem_total)}")
+        self.mem_used_lbl.set_text(f"{_fmt_bytes(t.mem_used)} / {_fmt_bytes(t.mem_total)}")
+        self.mem_avail_lbl.set_text(_fmt_bytes(t.mem_avail))
+        self.mem_cached_lbl.set_text(_fmt_bytes(t.mem_cached))
+        self.mem_ram_bar.set_fraction(max(0.0, min(1.0, t.mem_pct / 100.0)))
+        self.mem_swap_lbl.set_text(f"{_fmt_bytes(t.swap_used)} / {_fmt_bytes(t.swap_total)} ({t.swap_pct:.0f}%)")
+        self.mem_swap_bar.set_fraction(max(0.0, min(1.0, t.swap_pct / 100.0)))
+
+        # 4. Update GPU
+        self._update_gpu_ui()
+
+        # 5. Update Disks
+        self._update_disks_ui()
+
+        # 6. Update Network
+        self._update_network_ui()
+
+        # 7. Update NPU
+        self._update_npu_ui()
+
+        # 8. Update Summary Lens
+        self._update_summary_ui()
+
+    def _update_gpu_ui(self):
+        gpus = self.telemetry.gpus
+        # Sync combo if GPU list changed
+        cur_ids = [g["id"] for g in gpus]
+        if getattr(self, "_last_gpu_ids", None) != cur_ids:
+            self._last_gpu_ids = cur_ids
+            self.gpu_combo.remove_all()
+            for idx, g in enumerate(gpus):
+                self.gpu_combo.append(str(idx), f"{g['vendor']} — {g['id']}")
+            if gpus:
+                self._selected_gpu = min(self._selected_gpu, len(gpus) - 1)
+                self.gpu_combo.set_active(self._selected_gpu)
+            self.gpu_combo.set_visible(len(gpus) > 1)
+
+        if not gpus:
+            self.gpu_name_lbl.set_text("No DRM or NVIDIA GPU detected")
+            self.gpu_big_lbl.set_text("—")
+            self._sb_vals["gpu"].set_text("Not detected")
+            self.gpu_graph.push(0.0, 0.0)
+            self._sb_sparks["gpu"].push(0.0)
+            return
+
+        g = gpus[min(self._selected_gpu, len(gpus) - 1)]
+        self.gpu_name_lbl.set_text(g["name"])
+        util = g["util_pct"]
+        v_pct = g["vram_pct"]
+        self.gpu_big_lbl.set_text(f"{util:.0f}%")
+        self.gpu_graph.push(util, v_pct)
+        self._sb_sparks["gpu"].push(util)
+        temp_str = f"{g['temp_c']:.0f}°C" if g["temp_c"] is not None else "—"
+        self._sb_vals["gpu"].set_text(f"{util:.0f}%  {temp_str}" if g["temp_c"] is not None else f"{util:.0f}%  {g['vendor']}")
+
+        if g["vram_total"] > 0:
+            self.gpu_vram_lbl.set_text(f"{_fmt_bytes(g['vram_used'])} / {_fmt_bytes(g['vram_total'])}")
+        else:
+            self.gpu_vram_lbl.set_text("Shared / N/A")
+        self.gpu_temp_lbl.set_text(temp_str)
+        self.gpu_power_lbl.set_text(f"{g['power_w']:.1f} W" if g["power_w"] is not None else "—")
+        self.gpu_driver_lbl.set_text(f"{g['driver']} ({g['source']})")
+
+        if not g.get("util_available", True) and g["source"] == "drm-sysfs":
+            self.gpu_note_lbl.set_text(
+                "Note: This GPU driver does not expose sysfs gpu_busy_percent; hardware identity and available sensors are displayed."
+            )
+        else:
+            self.gpu_note_lbl.set_text("")
+
+    def _update_disks_ui(self):
+        drives = self.telemetry.drives
+        cur_devs = [d["dev"] for d in drives]
+        if getattr(self, "_last_disk_devs", None) != cur_devs:
+            self._last_disk_devs = cur_devs
+            self.disk_combo.remove_all()
+            self.disk_combo.append("all", "All Drives Combined")
+            for d in drives:
+                self.disk_combo.append(d["dev"], f"{d['dev']} ({d['kind']}) — {d['model']}")
+            if self._selected_disk != "all" and self._selected_disk not in cur_devs:
+                self._selected_disk = "all"
+            self.disk_combo.set_active_id(self._selected_disk)
+
+            for child in self.disk_list_box.get_children():
+                self.disk_list_box.remove(child)
+            self._disk_row_lbls = {}
+            for d in drives:
+                row, v_lbl = _make_kv_row(
+                    f"/dev/{d['dev']}  •  {d['kind']}  •  {d['model']} ({_fmt_bytes(d['size_bytes'])})",
+                    "R 0 B/s  W 0 B/s",
+                )
+                self.disk_list_box.pack_start(row, False, False, 0)
+                self._disk_row_lbls[d["dev"]] = v_lbl
+            self.disk_list_box.show_all()
+
+        for d in drives:
+            lbl = getattr(self, "_disk_row_lbls", {}).get(d["dev"])
+            if lbl is not None:
+                lbl.set_text(f"R {_fmt_rate_bps(d['read_bps'])}  •  W {_fmt_rate_bps(d['write_bps'])}")
+
+        if self._selected_disk == "all":
+            r_bps = self.telemetry.total_disk_read_bps
+            w_bps = self.telemetry.total_disk_write_bps
+            tot_cap = sum(d["size_bytes"] for d in drives)
+            self.disk_type_lbl.set_text(f"{len(drives)} Physical Drives")
+            self.disk_cap_lbl.set_text(_fmt_bytes(tot_cap))
+        else:
+            match = next((d for d in drives if d["dev"] == self._selected_disk), None)
+            if match:
+                r_bps = match["read_bps"]
+                w_bps = match["write_bps"]
+                self.disk_type_lbl.set_text(match["kind"])
+                self.disk_cap_lbl.set_text(_fmt_bytes(match["size_bytes"]))
+            else:
+                r_bps = w_bps = 0.0
+
+        self.disk_graph.push(r_bps, w_bps)
+        self._sb_sparks["disks"].push(r_bps + w_bps)
+        self._sb_vals["disks"].set_text(f"R {_fmt_rate_bps(r_bps)}")
+        self.disk_read_lbl.set_text(_fmt_rate_bps(r_bps))
+        self.disk_write_lbl.set_text(_fmt_rate_bps(w_bps))
+
+    def _update_network_ui(self):
+        ifaces = self.telemetry.net_ifaces
+        cur_names = [i["name"] for i in ifaces]
+        if getattr(self, "_last_net_names", None) != cur_names:
+            self._last_net_names = cur_names
+            self.net_combo.remove_all()
+            for i in ifaces:
+                state_dot = "●" if i["is_up"] else "○"
+                self.net_combo.append(i["name"], f"{state_dot} {i['name']} ({i['kind']})")
+            if ifaces:
+                if self._selected_net not in cur_names:
+                    self._selected_net = ifaces[0]["name"]
+                self.net_combo.set_active_id(self._selected_net)
+
+        if not ifaces:
+            self._sb_vals["network"].set_text("No interfaces")
+            self.net_graph.push(0.0, 0.0)
+            self._sb_sparks["network"].push(0.0)
+            return
+
+        active = next((i for i in ifaces if i["name"] == self._selected_net), ifaces[0])
+        rx, tx = active["rx_bps"], active["tx_bps"]
+        self.net_graph.push(rx, tx)
+        self._sb_sparks["network"].push(rx + tx)
+        self._sb_vals["network"].set_text(f"{active['kind']}  ↓{_fmt_rate_bps(rx)}")
+
+        self.net_rx_lbl.set_text(_fmt_rate_bps(rx))
+        self.net_tx_lbl.set_text(_fmt_rate_bps(tx))
+        self.net_ip_lbl.set_text(active["ip"])
+        link_txt = "Connected" if active["is_up"] else active["operstate"].capitalize()
+        self.net_state_lbl.set_text(f"{active['kind']} • {link_txt}")
+        self.net_mac_lbl.set_text(active["mac"])
+        self.net_speed_lbl.set_text(f"{active['speed_mbps']} Mbps" if active["speed_mbps"] else "—")
+        self.net_tot_rx_lbl.set_text(_fmt_bytes(active["rx_total"]))
+        self.net_tot_tx_lbl.set_text(_fmt_bytes(active["tx_total"]))
+
+    def _update_npu_ui(self):
+        npu = self.telemetry.npu_info
+        if npu["present"]:
+            u = npu["util_pct"]
+            self.npu_big_lbl.set_text(f"{u:.0f}%")
+            self._sb_vals["npu"].set_text(f"{u:.0f}%  {npu['devices'][0]['driver']}")
+            self._sb_sparks["npu"].push(u)
+            if self.npu_graph is not None:
+                self.npu_graph.push(u)
+            if hasattr(self, "npu_freq_lbl"):
+                self.npu_freq_lbl.set_text(f"{npu['freq_mhz']:.0f} MHz" if npu["freq_mhz"] > 0 else "—")
+            if hasattr(self, "npu_temp_lbl"):
+                self.npu_temp_lbl.set_text(f"{npu['temp_c']:.0f}°C" if npu["temp_c"] is not None else "—")
+        else:
+            self.npu_big_lbl.set_text("N/A")
+            self._sb_vals["npu"].set_text("Not detected")
+            self._sb_sparks["npu"].push(0.0)
+
+    def _update_summary_ui(self):
+        t = self.telemetry
+        self.sum_uptime_lbl.set_text(f"Uptime {_fmt_uptime(t.uptime_sec)}")
+
+        # CPU
+        v, d1, d2, bar = self._sum_cards["cpu"]
+        v.set_text(f"{t.cpu_total:.1f}%")
+        d1.set_text(t.cpu_model)
+        d2.set_text(f"{t.num_cpus} threads  •  Load {t.load_avg[0]:.2f}  •  {t.proc_count} procs")
+        bar.set_fraction(max(0.0, min(1.0, t.cpu_total / 100.0)))
+
+        # Memory
+        v, d1, d2, bar = self._sum_cards["memory"]
+        v.set_text(f"{t.mem_pct:.1f}%")
+        d1.set_text(f"{_fmt_bytes(t.mem_used)} / {_fmt_bytes(t.mem_total)}")
+        d2.set_text(f"Cached {_fmt_bytes(t.mem_cached)}  •  Swap {_fmt_bytes(t.swap_used)}/{_fmt_bytes(t.swap_total)}")
+        bar.set_fraction(max(0.0, min(1.0, t.mem_pct / 100.0)))
+
+        # GPU
+        v, d1, d2, bar = self._sum_cards["gpu"]
+        if t.gpus:
+            g = t.gpus[0]
+            v.set_text(f"{g['util_pct']:.0f}%")
+            d1.set_text(g["name"])
+            t_s = f"{g['temp_c']:.0f}°C" if g["temp_c"] is not None else "—"
+            vr_s = f"VRAM {_fmt_bytes(g['vram_used'])}/{_fmt_bytes(g['vram_total'])}" if g["vram_total"] > 0 else f"Driver: {g['driver']}"
+            d2.set_text(f"{vr_s}  •  {t_s}")
+            bar.set_fraction(max(0.0, min(1.0, g["util_pct"] / 100.0)))
+        else:
+            v.set_text("—")
+            d1.set_text("No GPU detected")
+            d2.set_text("")
+            bar.set_fraction(0.0)
+
+        # Drives
+        v, d1, d2, bar = self._sum_cards["disks"]
+        tot_rw = t.total_disk_read_bps + t.total_disk_write_bps
+        v.set_text(_fmt_rate_bps(tot_rw))
+        if t.drives:
+            tot_cap = sum(d["size_bytes"] for d in t.drives)
+            d1.set_text(f"{len(t.drives)} drive(s)  •  {_fmt_bytes(tot_cap)} total")
+            d2.set_text(f"Read {_fmt_rate_bps(t.total_disk_read_bps)}  •  Write {_fmt_rate_bps(t.total_disk_write_bps)}")
+            bar.set_fraction(min(1.0, tot_rw / (200.0 * 1024 * 1024)))
+        else:
+            d1.set_text("No physical drives detected")
+            d2.set_text("")
+            bar.set_fraction(0.0)
+
+        # Network
+        v, d1, d2, bar = self._sum_cards["network"]
+        if t.net_ifaces:
+            ni = next((i for i in t.net_ifaces if i["is_up"]), t.net_ifaces[0])
+            v.set_text(f"↓ {_fmt_rate_bps(ni['rx_bps'])}")
+            d1.set_text(f"{ni['name']} ({ni['kind']})  •  {ni['ip']}")
+            d2.set_text(f"Upload {_fmt_rate_bps(ni['tx_bps'])}  •  {len(t.net_ifaces)} interface(s)")
+            bar.set_fraction(min(1.0, (ni["rx_bps"] + ni["tx_bps"]) / (10.0 * 1024 * 1024)))
+        else:
+            v.set_text("Offline")
+            d1.set_text("No network interfaces")
+            d2.set_text("")
+            bar.set_fraction(0.0)
+
+        # NPU
+        v, d1, d2, bar = self._sum_cards["npu"]
+        if t.npu_info["present"]:
+            dev = t.npu_info["devices"][0]
+            v.set_text(f"{t.npu_info['util_pct']:.0f}%")
+            d1.set_text(dev["name"])
+            d2.set_text(f"Driver: {dev['driver']}")
+            bar.set_fraction(max(0.0, min(1.0, t.npu_info["util_pct"] / 100.0)))
+        else:
+            v.set_text("None")
+            d1.set_text("No dedicated NPU detected")
+            d2.set_text("Scanned /sys/class/accel & platform NPU")
+            bar.set_fraction(0.0)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Application Entrypoint
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TaskManagerApp(MuaApplication):
+    def __init__(self):
+        super().__init__("org.unity78.TaskManager")
+        self.win = None
+
+    def do_activate(self):
+        _install_task_manager_css()
+        if self.win is None:
+            self.win = TaskManagerWindow(self)
+        self.win.show_all()
+        self.win.present()
+
+
+def main():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    app = TaskManagerApp()
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

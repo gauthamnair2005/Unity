@@ -1,0 +1,1044 @@
+#!/usr/bin/env python3
+"""
+Camera — Modern Unity App (MUA)
+GPU Chameleon Blurred Glass Photo & Video Camera:
+  - Native GStreamer 1.0 viewfinder (`v4l2src ! videoconvert ! video/x-raw,format=RGB ! appsink`)
+    rendered onto a crisp rounded-corner Gtk.DrawingArea via GdkPixbuf + Cairo.
+  - Graceful no-camera placeholder card ("No camera detected — connect a webcam and click Refresh")
+    when no /dev/video* capture device is present.
+  - Auto-detects /dev/video* devices via /sys/class/video4linux.
+  - Mirror Flip toggle, Countdown Timer (Off, 3s, 10s with big animated overlay),
+    and Color Filters (Normal, B&W, Warm, Cool).
+  - Photo Mode: circular Shutter button + white flash animation -> saves PNG to ~/Pictures/Camera/.
+  - Video Mode: Record/Stop button + pulsing red REC indicator & live MM:SS timer ->
+    records via GStreamer (v4l2src + pulsesrc -> vp8enc/theoraenc/jpegenc + webmmux/matroskamux)
+    to ~/Videos/Camera/.
+  - Bottom filmstrip of recent captures (click to open in unity-photos or unity-media-player).
+"""
+
+import datetime
+import fcntl
+import math
+import os
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+for _p in ("/opt/unity-7.8/lib/mua", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mua")):
+    if os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import cairo
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
+gi.require_version("Gst", "1.0")
+from gi.repository import Gdk, GdkPixbuf, GLib, Gst, Gtk
+
+from mua import MuaApplication, MuaGlassCard, MuaWindow
+
+Gst.init(None)
+
+PICTURES_DIR = os.path.expanduser("~/Pictures/Camera")
+VIDEOS_DIR = os.path.expanduser("~/Videos/Camera")
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+VIDEO_EXTS = {".webm", ".mkv", ".mp4", ".avi", ".mov"}
+
+APP_CSS = b"""
+button.cam-shutter {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.94);
+    border: 4px solid rgba(255, 255, 255, 0.42);
+    border-radius: 999px;
+    min-width: 64px;
+    min-height: 64px;
+    padding: 0;
+    color: #1A1A1A;
+    box-shadow: 0 3px 16px rgba(0, 0, 0, 0.45);
+    transition: all 120ms ease-out;
+}
+button.cam-shutter:hover {
+    background-color: #FFFFFF;
+    border-color: rgba(255, 255, 255, 0.85);
+}
+button.cam-shutter:active {
+    background-color: rgba(220, 220, 220, 0.95);
+}
+button.cam-shutter-video {
+    background-color: rgba(226, 48, 40, 0.94);
+    border-color: rgba(255, 195, 190, 0.68);
+    color: #FFFFFF;
+}
+button.cam-shutter-video:hover {
+    background-color: #F23A30;
+    border-color: #FFFFFF;
+}
+button.cam-shutter-recording {
+    background-color: #FF2E24;
+    border-color: #FFFFFF;
+    border-radius: 16px;
+}
+button.cam-mode-btn {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.20);
+    border-radius: 16px;
+    padding: 5px 14px;
+    color: rgba(255, 255, 255, 0.82);
+}
+button.cam-mode-btn.cam-mode-active {
+    background-color: rgba(221, 72, 20, 0.88);
+    border-color: rgba(255, 185, 155, 0.65);
+    color: #FFFFFF;
+}
+button.cam-thumb-btn {
+    background-image: none;
+    background-color: rgba(0, 0, 0, 0.36);
+    border: 1px solid rgba(255, 255, 255, 0.20);
+    border-radius: 6px;
+    padding: 2px;
+}
+button.cam-thumb-btn:hover {
+    border-color: rgba(255, 255, 255, 0.82);
+    background-color: rgba(255, 255, 255, 0.14);
+}
+.cam-filmstrip {
+    background-color: rgba(8, 6, 12, 0.42);
+    border-top: 1px solid rgba(255, 255, 255, 0.12);
+    padding: 6px 12px;
+}
+"""
+
+
+def _install_app_css():
+    prov = Gtk.CssProvider()
+    prov.load_from_data(APP_CSS)
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 5
+    )
+
+
+def _is_v4l2_capture_device(dev_path):
+    """Check V4L2 VIDIOC_QUERYCAP to filter out metadata-only nodes."""
+    VIDIOC_QUERYCAP = 0x80685600
+    V4L2_CAP_VIDEO_CAPTURE = 0x00000001
+    V4L2_CAP_DEVICE_CAPS = 0x80000000
+    try:
+        fd = os.open(dev_path, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            buf = bytearray(104)
+            fcntl.ioctl(fd, VIDIOC_QUERYCAP, buf)
+            caps, dev_caps = struct.unpack_from("<II", buf, 84)
+            eff = dev_caps if (caps & V4L2_CAP_DEVICE_CAPS) else caps
+            return bool(eff & V4L2_CAP_VIDEO_CAPTURE)
+        finally:
+            os.close(fd)
+    except Exception:
+        return True  # Allow fallback if ioctl unavailable
+
+
+def discover_cameras():
+    """Auto-detect /dev/video* capture devices via /sys/class/video4linux."""
+    sys_dir = "/sys/class/video4linux"
+    cams = []
+    if not os.path.isdir(sys_dir):
+        return cams
+    for entry in sorted(os.listdir(sys_dir)):
+        if not entry.startswith("video"):
+            continue
+        dev_path = f"/dev/{entry}"
+        if not os.path.exists(dev_path):
+            continue
+        if not _is_v4l2_capture_device(dev_path):
+            continue
+        name = entry
+        name_file = os.path.join(sys_dir, entry, "name")
+        if os.path.isfile(name_file):
+            try:
+                raw = open(name_file, "r", encoding="utf-8").read().strip()
+                if raw:
+                    name = f"{raw} ({dev_path})"
+            except Exception:
+                pass
+        cams.append((dev_path, name))
+    return cams
+
+
+def _rounded_rect(cr, x, y, w, h, r):
+    r = min(r, w / 2.0, h / 2.0)
+    cr.new_sub_path()
+    cr.arc(x + w - r, y + r, r, -math.pi / 2.0, 0.0)
+    cr.arc(x + w - r, y + h - r, r, 0.0, math.pi / 2.0)
+    cr.arc(x + r, y + h - r, r, math.pi / 2.0, math.pi)
+    cr.arc(x + r, y + r, r, math.pi, 3.0 * math.pi / 2.0)
+    cr.close_path()
+
+
+def _apply_filter_cairo(cr, x, y, w, h, filter_name):
+    """Overlay fast Cairo color-filter tinting for Warm/Cool (B&W is handled by Gst videobalance or saturation)."""
+    if filter_name == "Warm":
+        cr.save()
+        cr.set_operator(cairo.OPERATOR_OVER)
+        cr.set_source_rgba(1.0, 0.52, 0.14, 0.16)
+        cr.rectangle(x, y, w, h)
+        cr.fill()
+        cr.restore()
+    elif filter_name == "Cool":
+        cr.save()
+        cr.set_operator(cairo.OPERATOR_OVER)
+        cr.set_source_rgba(0.16, 0.56, 1.0, 0.17)
+        cr.rectangle(x, y, w, h)
+        cr.fill()
+        cr.restore()
+
+
+# ---------------------------------------------------------------------------
+# Rounded-Corner Live Camera Viewfinder DrawingArea
+# ---------------------------------------------------------------------------
+class CameraViewfinder(Gtk.DrawingArea):
+    def __init__(self):
+        super().__init__()
+        self.set_size_request(560, 360)
+        self._lock = threading.Lock()
+        self._pixbuf = None
+        self.mirror = True
+        self.color_filter = "Normal"
+        self.flash_alpha = 0.0
+        self.countdown_val = 0
+        self.countdown_frac = 0.0
+        self.is_recording = False
+        self.rec_seconds = 0
+        self.connect("draw", self._on_draw)
+
+    def set_frame_pixbuf(self, pixbuf):
+        with self._lock:
+            self._pixbuf = pixbuf
+        self.queue_draw()
+
+    def get_current_pixbuf(self):
+        with self._lock:
+            return self._pixbuf
+
+    def clear_frame(self):
+        with self._lock:
+            self._pixbuf = None
+        self.queue_draw()
+
+    def _on_draw(self, widget, cr):
+        alloc = widget.get_allocation()
+        w = float(alloc.width)
+        h = float(alloc.height)
+        if w < 10 or h < 10:
+            return False
+
+        radius = 12.0
+        cr.save()
+        _rounded_rect(cr, 0.5, 0.5, w - 1.0, h - 1.0, radius)
+        cr.clip()
+
+        # Dark stage background
+        cr.set_source_rgba(0.04, 0.03, 0.06, 0.82)
+        cr.paint()
+
+        with self._lock:
+            pb = self._pixbuf
+
+        if pb is not None:
+            pw = float(pb.get_width())
+            ph = float(pb.get_height())
+            if pw > 0 and ph > 0:
+                scale = min(w / pw, h / ph)
+                dw = pw * scale
+                dh = ph * scale
+                dx = (w - dw) / 2.0
+                dy = (h - dh) / 2.0
+
+                cr.save()
+                if self.mirror:
+                    cr.translate(dx + dw, dy)
+                    cr.scale(-scale, scale)
+                else:
+                    cr.translate(dx, dy)
+                    cr.scale(scale, scale)
+                Gdk.cairo_set_source_pixbuf(cr, pb, 0, 0)
+                cr.paint()
+                cr.restore()
+
+                _apply_filter_cairo(cr, dx, dy, dw, dh, self.color_filter)
+
+        # Recording pill overlay (top-left)
+        if self.is_recording:
+            m, s = divmod(int(self.rec_seconds), 60)
+            txt = f"REC  {m:02d}:{s:02d}"
+            pill_x, pill_y, pill_w, pill_h = 16.0, 16.0, 114.0, 30.0
+            _rounded_rect(cr, pill_x, pill_y, pill_w, pill_h, 15.0)
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.64)
+            cr.fill_preserve()
+            cr.set_source_rgba(1.0, 0.28, 0.24, 0.78)
+            cr.set_line_width(1.2)
+            cr.stroke()
+
+            pulse = 0.55 + 0.45 * math.sin(time.monotonic() * 6.0)
+            cr.arc(pill_x + 16.0, pill_y + pill_h / 2.0, 5.2, 0, 2 * math.pi)
+            cr.set_source_rgba(1.0, 0.22, 0.18, pulse)
+            cr.fill()
+
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.96)
+            cr.select_font_face("Ubuntu Mono", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+            cr.set_font_size(13.5)
+            cr.move_to(pill_x + 28.0, pill_y + 20.0)
+            cr.show_text(txt)
+
+        # Big animated Countdown Overlay
+        if self.countdown_val > 0:
+            cx, cy = w / 2.0, h / 2.0
+            ring_r = min(w, h) * 0.18
+            cr.arc(cx, cy, ring_r, 0, 2 * math.pi)
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.52)
+            cr.fill()
+
+            cr.set_line_width(5.0)
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.25)
+            cr.arc(cx, cy, ring_r, 0, 2 * math.pi)
+            cr.stroke()
+
+            cr.set_source_rgba(0.914, 0.329, 0.125, 0.96)
+            cr.arc(cx, cy, ring_r, -math.pi / 2.0, -math.pi / 2.0 + 2 * math.pi * max(0.05, self.countdown_frac))
+            cr.stroke()
+
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.98)
+            cr.select_font_face("Ubuntu", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+            cr.set_font_size(ring_r * 1.05)
+            num_str = str(self.countdown_val)
+            ext = cr.text_extents(num_str)
+            cr.move_to(cx - ext.width / 2.0 - ext.x_bearing, cy - ext.height / 2.0 - ext.y_bearing)
+            cr.show_text(num_str)
+
+        # White Flash Overlay (Photo shutter)
+        if self.flash_alpha > 0.01:
+            cr.set_source_rgba(1.0, 1.0, 1.0, self.flash_alpha)
+            cr.paint()
+
+        cr.restore()
+
+        # Crisp glass rim
+        _rounded_rect(cr, 0.5, 0.5, w - 1.0, h - 1.0, radius)
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.22)
+        cr.set_line_width(1.0)
+        cr.stroke()
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Main Camera Window
+# ---------------------------------------------------------------------------
+class CameraWindow(MuaWindow):
+    def __init__(self, app):
+        super().__init__(app, title="Camera", width=960, height=660, frameless=True, radius=10.0)
+        self.set_icon_name("org.gnome.Screenshot")
+        _install_app_css()
+
+        os.makedirs(PICTURES_DIR, exist_ok=True)
+        os.makedirs(VIDEOS_DIR, exist_ok=True)
+
+        self._cameras = []
+        self._current_dev = None
+        self._mode = "photo"  # photo | video
+        self._filter = "Normal"
+        self._timer_sec = 0
+        self._mirror = True
+        self._is_recording = False
+        self._rec_start_mono = 0.0
+        self._rec_filepath = None
+        self._rec_stopping = False
+
+        self._pipeline = None
+        self._videobalance = None
+        self._countdown_tid = 0
+        self._countdown_end = 0.0
+        self._flash_tid = 0
+        self._rec_tick_tid = 0
+
+        self._build_menus()
+        self._build_ui()
+        self.refresh_cameras()
+        self.refresh_filmstrip()
+
+        self.connect("destroy", self._on_destroy)
+
+    def _build_menus(self):
+        self.add_menu(
+            "_Camera",
+            [
+                ("_Capture / Record", self.trigger_shutter, "space"),
+                ("Switch _Mode (Photo / Video)", self._toggle_mode, "m"),
+                ("_Refresh Cameras", self.refresh_cameras, "<Control>r"),
+                None,
+                ("Open _Pictures Folder", lambda: self._open_folder(PICTURES_DIR), "<Control>o"),
+                ("Open _Videos Folder", lambda: self._open_folder(VIDEOS_DIR)),
+                None,
+                ("_Quit", self.close, "<Control>q"),
+            ],
+        )
+        self.add_menu(
+            "_Effects",
+            [
+                ("Toggle _Mirror Flip", lambda: self.mirror_btn.set_active(not self.mirror_btn.get_active()), "<Control>f"),
+                None,
+                ("Filter: _Normal", lambda: self.filter_combo.set_active_id("Normal")),
+                ("Filter: _B&W", lambda: self.filter_combo.set_active_id("B&W")),
+                ("Filter: _Warm", lambda: self.filter_combo.set_active_id("Warm")),
+                ("Filter: _Cool", lambda: self.filter_combo.set_active_id("Cool")),
+            ],
+        )
+
+    def _build_ui(self):
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+
+        # Top Toolbar: Camera selector, Mirror toggle, Timer selector, Color Filter selector, Refresh
+        tb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        tb.get_style_context().add_class("mua-toolbar")
+
+        cam_ic = Gtk.Image.new_from_icon_name("camera-web-symbolic", Gtk.IconSize.BUTTON)
+        tb.pack_start(cam_ic, False, False, 0)
+
+        self.cam_combo = Gtk.ComboBoxText()
+        self.cam_combo.connect("changed", self._on_camera_changed)
+        tb.pack_start(self.cam_combo, True, True, 0)
+
+        btn_ref = Gtk.Button()
+        btn_ref.get_style_context().add_class("mua-icon-btn")
+        btn_ref.set_tooltip_text("Refresh camera devices")
+        btn_ref.add(Gtk.Image.new_from_icon_name("view-refresh-symbolic", Gtk.IconSize.BUTTON))
+        btn_ref.connect("clicked", lambda *_: self.refresh_cameras())
+        tb.pack_start(btn_ref, False, False, 0)
+
+        # Mirror flip toggle
+        self.mirror_btn = Gtk.ToggleButton(label="Mirror")
+        self.mirror_btn.set_active(True)
+        self.mirror_btn.get_style_context().add_class("mua-icon-btn")
+        self.mirror_btn.set_tooltip_text("Mirror horizontal flip")
+        self.mirror_btn.connect("toggled", self._on_mirror_toggled)
+        tb.pack_start(self.mirror_btn, False, False, 0)
+
+        # Countdown timer selector
+        t_lbl = Gtk.Label(label="Timer:")
+        t_lbl.get_style_context().add_class("mua-dim")
+        self.timer_combo = Gtk.ComboBoxText()
+        for tid, tlabel in (("0", "Off"), ("3", "3s"), ("10", "10s")):
+            self.timer_combo.append(tid, tlabel)
+        self.timer_combo.set_active_id("0")
+        self.timer_combo.connect("changed", lambda cb: setattr(self, "_timer_sec", int(cb.get_active_id() or "0")))
+        tb.pack_start(t_lbl, False, False, 2)
+        tb.pack_start(self.timer_combo, False, False, 0)
+
+        # Color Filter selector
+        f_lbl = Gtk.Label(label="Filter:")
+        f_lbl.get_style_context().add_class("mua-dim")
+        self.filter_combo = Gtk.ComboBoxText()
+        for fname in ("Normal", "B&W", "Warm", "Cool"):
+            self.filter_combo.append(fname, fname)
+        self.filter_combo.set_active_id("Normal")
+        self.filter_combo.connect("changed", self._on_filter_changed)
+        tb.pack_start(f_lbl, False, False, 2)
+        tb.pack_start(self.filter_combo, False, False, 0)
+
+        root.pack_start(tb, False, False, 0)
+
+        # Center Stage: Stack between Live Viewfinder and No-Camera Placeholder Card
+        stage_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        stage_wrap.set_margin_top(12)
+        stage_wrap.set_margin_bottom(10)
+        stage_wrap.set_margin_start(16)
+        stage_wrap.set_margin_end(16)
+
+        self.stage_stack = Gtk.Stack()
+        self.stage_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.stage_stack.set_transition_duration(150)
+
+        # Page 1: Live viewfinder
+        self.viewfinder = CameraViewfinder()
+        self.stage_stack.add_named(self.viewfinder, "live")
+
+        # Page 2: Sleek MUA No-Camera Placeholder Card
+        nocam_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        nocam_wrap.set_valign(Gtk.Align.CENTER)
+        nocam_wrap.set_halign(Gtk.Align.CENTER)
+        nocam_card = MuaGlassCard(spacing=14)
+        nocam_card.set_size_request(460, 220)
+        nocam_card.set_valign(Gtk.Align.CENTER)
+
+        nc_ic = Gtk.Image.new_from_icon_name("camera-disabled-symbolic", Gtk.IconSize.DIALOG)
+        nc_ic.set_pixel_size(56)
+        nocam_card.pack_start(nc_ic, False, False, 8)
+
+        nc_title = Gtk.Label(label="No camera detected")
+        nc_title.get_style_context().add_class("mua-title")
+        nocam_card.pack_start(nc_title, False, False, 0)
+
+        nc_sub = Gtk.Label(label="No camera detected — connect a webcam and click Refresh")
+        nc_sub.get_style_context().add_class("mua-dim")
+        nc_sub.set_line_wrap(True)
+        nc_sub.set_justify(Gtk.Justification.CENTER)
+        nocam_card.pack_start(nc_sub, False, False, 0)
+
+        nc_btn = Gtk.Button(label="Refresh Cameras")
+        nc_btn.get_style_context().add_class("mua-btn")
+        nc_btn.get_style_context().add_class("mua-btn-accent")
+        nc_btn.set_halign(Gtk.Align.CENTER)
+        nc_btn.connect("clicked", lambda *_: self.refresh_cameras())
+        nocam_card.pack_start(nc_btn, False, False, 6)
+
+        nocam_wrap.pack_start(nocam_card, False, False, 0)
+        self.stage_stack.add_named(nocam_wrap, "nocam")
+
+        stage_wrap.pack_start(self.stage_stack, True, True, 0)
+
+        # Shutter & Mode Bar
+        ctrl_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=18)
+        ctrl_bar.set_halign(Gtk.Align.CENTER)
+
+        self.btn_mode_photo = Gtk.Button(label="Photo")
+        self.btn_mode_photo.get_style_context().add_class("cam-mode-btn")
+        self.btn_mode_photo.get_style_context().add_class("cam-mode-active")
+        self.btn_mode_photo.connect("clicked", lambda *_: self.set_mode("photo"))
+        ctrl_bar.pack_start(self.btn_mode_photo, False, False, 0)
+
+        self.btn_shutter = Gtk.Button()
+        self.btn_shutter.get_style_context().add_class("cam-shutter")
+        self.btn_shutter.set_tooltip_text("Take Photo (Space)")
+        self.shutter_ic = Gtk.Image.new_from_icon_name("camera-photo-symbolic", Gtk.IconSize.LARGE_TOOLBAR)
+        self.btn_shutter.add(self.shutter_ic)
+        self.btn_shutter.connect("clicked", lambda *_: self.trigger_shutter())
+        ctrl_bar.pack_start(self.btn_shutter, False, False, 0)
+
+        self.btn_mode_video = Gtk.Button(label="Video")
+        self.btn_mode_video.get_style_context().add_class("cam-mode-btn")
+        self.btn_mode_video.connect("clicked", lambda *_: self.set_mode("video"))
+        ctrl_bar.pack_start(self.btn_mode_video, False, False, 0)
+
+        stage_wrap.pack_start(ctrl_bar, False, False, 0)
+        root.pack_start(stage_wrap, True, True, 0)
+
+        # Bottom Filmstrip of recent captures
+        film_wrap = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        film_wrap.get_style_context().add_class("cam-filmstrip")
+
+        sw_film = Gtk.ScrolledWindow()
+        sw_film.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
+        sw_film.set_size_request(-1, 74)
+        self.film_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        sw_film.add(self.film_box)
+        film_wrap.pack_start(sw_film, True, True, 0)
+
+        root.pack_end(film_wrap, False, False, 0)
+        self.content_area.pack_start(root, True, True, 0)
+
+    # ------------------------------------------------------------------
+    # Camera Discovery & Pipeline Management
+    # ------------------------------------------------------------------
+    def refresh_cameras(self):
+        if self._is_recording:
+            return
+        self._stop_pipeline()
+        self._cameras = discover_cameras()
+        self.cam_combo.remove_all()
+
+        if not self._cameras:
+            self._current_dev = None
+            self.cam_combo.append("none", "No camera detected")
+            self.cam_combo.set_active(0)
+            self.cam_combo.set_sensitive(False)
+            self.btn_shutter.set_sensitive(False)
+            self.stage_stack.set_visible_child_name("nocam")
+            return
+
+        for dev, label in self._cameras:
+            self.cam_combo.append(dev, label)
+        self.cam_combo.set_sensitive(True)
+        self.btn_shutter.set_sensitive(True)
+        self.stage_stack.set_visible_child_name("live")
+        self.cam_combo.set_active(0)
+
+    def _on_camera_changed(self, combo):
+        dev = combo.get_active_id()
+        if not dev or dev == "none":
+            return
+        self._current_dev = dev
+        self._start_preview_pipeline(dev)
+
+    def _on_mirror_toggled(self, btn):
+        self._mirror = btn.get_active()
+        self.viewfinder.mirror = self._mirror
+        self.viewfinder.queue_draw()
+
+    def _on_filter_changed(self, combo):
+        self._filter = combo.get_active_id() or "Normal"
+        self.viewfinder.color_filter = self._filter
+        if self._videobalance is not None:
+            try:
+                self._videobalance.set_property("saturation", 0.0 if self._filter == "B&W" else 1.0)
+            except Exception:
+                pass
+        self.viewfinder.queue_draw()
+
+    def _toggle_mode(self):
+        self.set_mode("video" if self._mode == "photo" else "photo")
+
+    def set_mode(self, mode):
+        if self._is_recording or mode == self._mode:
+            return
+        self._mode = mode
+        sc_p = self.btn_mode_photo.get_style_context()
+        sc_v = self.btn_mode_video.get_style_context()
+        sc_s = self.btn_shutter.get_style_context()
+        if mode == "photo":
+            sc_p.add_class("cam-mode-active")
+            sc_v.remove_class("cam-mode-active")
+            sc_s.remove_class("cam-shutter-video")
+            self.shutter_ic.set_from_icon_name("camera-photo-symbolic", Gtk.IconSize.LARGE_TOOLBAR)
+            self.btn_shutter.set_tooltip_text("Take Photo (Space)")
+        else:
+            sc_v.add_class("cam-mode-active")
+            sc_p.remove_class("cam-mode-active")
+            sc_s.add_class("cam-shutter-video")
+            self.shutter_ic.set_from_icon_name("media-record-symbolic", Gtk.IconSize.LARGE_TOOLBAR)
+            self.btn_shutter.set_tooltip_text("Start Video Recording (Space)")
+
+    def _stop_pipeline(self):
+        if self._pipeline is not None:
+            try:
+                bus = self._pipeline.get_bus()
+                if bus:
+                    bus.remove_signal_watch()
+                self._pipeline.set_state(Gst.State.NULL)
+            except Exception:
+                pass
+            self._pipeline = None
+            self._videobalance = None
+        self.viewfinder.clear_frame()
+
+    def _start_preview_pipeline(self, dev_path):
+        self._stop_pipeline()
+        sat = 0.0 if self._filter == "B&W" else 1.0
+        has_bal = Gst.ElementFactory.find("videobalance") is not None
+        bal_str = f" ! videobalance name=vbal saturation={sat:.2f}" if has_bal else ""
+        desc = (
+            f'v4l2src device="{dev_path}" ! videoconvert{bal_str} ! '
+            f'video/x-raw,format=RGB ! '
+            f'appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false'
+        )
+        try:
+            pipe = Gst.parse_launch(desc)
+        except Exception as e:
+            self.show_toast(f"Camera pipeline error: {e}", 3200)
+            self.stage_stack.set_visible_child_name("nocam")
+            return
+
+        self._pipeline = pipe
+        self._videobalance = pipe.get_by_name("vbal")
+        sink = pipe.get_by_name("sink")
+        if sink is not None:
+            sink.connect("new-sample", self._on_new_sample)
+
+        bus = pipe.get_bus()
+        bus.add_signal_watch()
+        bus.connect("message::error", self._on_gst_error)
+
+        ret = pipe.set_state(Gst.State.PLAYING)
+        if ret == Gst.StateChangeReturn.FAILURE:
+            self.show_toast(f"Could not open {dev_path}", 3000)
+            self._stop_pipeline()
+            self.stage_stack.set_visible_child_name("nocam")
+        else:
+            self.stage_stack.set_visible_child_name("live")
+
+    def _on_new_sample(self, sink):
+        sample = sink.emit("pull-sample")
+        if sample is None:
+            return Gst.FlowReturn.OK
+        caps = sample.get_caps()
+        buf = sample.get_buffer()
+        if caps is None or buf is None:
+            return Gst.FlowReturn.OK
+        st = caps.get_structure(0)
+        w = st.get_value("width")
+        h = st.get_value("height")
+        ok, map_info = buf.map(Gst.MapFlags.READ)
+        if not ok:
+            return Gst.FlowReturn.OK
+        try:
+            raw = bytes(map_info.data)
+            stride = w * 3
+            if len(raw) >= stride * h:
+                gbytes = GLib.Bytes.new(raw)
+                pb = GdkPixbuf.Pixbuf.new_from_bytes(
+                    gbytes, GdkPixbuf.Colorspace.RGB, False, 8, w, h, stride
+                )
+                GLib.idle_add(self.viewfinder.set_frame_pixbuf, pb)
+        finally:
+            buf.unmap(map_info)
+        return Gst.FlowReturn.OK
+
+    def _on_gst_error(self, _bus, msg):
+        err, _ = msg.parse_error()
+        self.show_toast(f"Camera error: {err.message}", 3200)
+        if self._is_recording:
+            self._finish_video_recording(saved=False)
+
+    # ------------------------------------------------------------------
+    # Shutter, Countdown, Photo Capture & Video Recording
+    # ------------------------------------------------------------------
+    def trigger_shutter(self):
+        if not self._current_dev:
+            self.show_toast("No camera connected")
+            return
+        if self._is_recording:
+            self.stop_video_recording()
+            return
+        if self._countdown_tid:
+            # Cancel active countdown
+            GLib.source_remove(self._countdown_tid)
+            self._countdown_tid = 0
+            self.viewfinder.countdown_val = 0
+            self.viewfinder.queue_draw()
+            return
+
+        if self._timer_sec > 0:
+            self._start_countdown(self._timer_sec)
+        else:
+            self._execute_capture()
+
+    def _start_countdown(self, seconds):
+        self._countdown_end = time.monotonic() + float(seconds)
+
+        def _tick():
+            rem = self._countdown_end - time.monotonic()
+            if rem <= 0.0:
+                self._countdown_tid = 0
+                self.viewfinder.countdown_val = 0
+                self.viewfinder.queue_draw()
+                self._execute_capture()
+                return False
+            self.viewfinder.countdown_val = int(math.ceil(rem))
+            self.viewfinder.countdown_frac = rem - math.floor(rem)
+            self.viewfinder.queue_draw()
+            return True
+
+        self._countdown_tid = GLib.timeout_add(33, _tick)
+
+    def _execute_capture(self):
+        if self._mode == "photo":
+            self._capture_photo()
+        else:
+            self.start_video_recording()
+
+    def _trigger_flash_anim(self):
+        if self._flash_tid:
+            GLib.source_remove(self._flash_tid)
+        self.viewfinder.flash_alpha = 0.92
+        self.viewfinder.queue_draw()
+
+        def _fade():
+            self.viewfinder.flash_alpha = max(0.0, self.viewfinder.flash_alpha - 0.14)
+            self.viewfinder.queue_draw()
+            if self.viewfinder.flash_alpha <= 0.01:
+                self._flash_tid = 0
+                return False
+            return True
+
+        self._flash_tid = GLib.timeout_add(24, _fade)
+
+    def _capture_photo(self):
+        pb = self.viewfinder.get_current_pixbuf()
+        if pb is None:
+            self.show_toast("No video frame ready yet")
+            return
+
+        self._trigger_flash_anim()
+        try:
+            subprocess.Popen(
+                ["canberra-gtk-play", "-i", "camera-shutter"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
+
+        w = pb.get_width()
+        h = pb.get_height()
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+        cr = cairo.Context(surf)
+        if self._mirror:
+            cr.translate(w, 0)
+            cr.scale(-1.0, 1.0)
+        Gdk.cairo_set_source_pixbuf(cr, pb, 0, 0)
+        cr.paint()
+        if self._mirror:
+            cr.identity_matrix()
+        _apply_filter_cairo(cr, 0, 0, w, h, self._filter)
+
+        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        out_path = os.path.join(PICTURES_DIR, f"IMG_{stamp}.png")
+        try:
+            surf.write_to_png(out_path)
+            self.show_toast(f"Saved {os.path.basename(out_path)}")
+            self.refresh_filmstrip()
+        except Exception as e:
+            self.show_toast(f"Save failed: {e}", 3200)
+
+    def _pick_video_codec(self):
+        """Select best available GStreamer video encoder + muxer + file extension."""
+        candidates = [
+            ("vp8enc", "vp8enc deadline=1", "webmmux", ".webm"),
+            ("theoraenc", "theoraenc", "matroskamux", ".mkv"),
+            ("jpegenc", "jpegenc", "matroskamux", ".mkv"),
+        ]
+        for elem, enc_str, mux, ext in candidates:
+            if Gst.ElementFactory.find(elem) and Gst.ElementFactory.find(mux):
+                return enc_str, mux, ext
+        return None, None, None
+
+    def start_video_recording(self):
+        if self._is_recording or not self._current_dev:
+            return
+        enc_str, mux, ext = self._pick_video_codec()
+        if not enc_str:
+            self.show_toast("No GStreamer video encoder available", 3200)
+            return
+
+        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        out_path = os.path.join(VIDEOS_DIR, f"VID_{stamp}{ext}")
+        escaped_path = out_path.replace("\\", "\\\\").replace('"', '\\"')
+
+        sat = 0.0 if self._filter == "B&W" else 1.0
+        has_bal = Gst.ElementFactory.find("videobalance") is not None
+        bal_str = f" ! videobalance name=vbal saturation={sat:.2f}" if has_bal else ""
+        has_flip = Gst.ElementFactory.find("videoflip") is not None
+        flip_str = " ! videoflip method=horizontal-flip" if (self._mirror and has_flip) else ""
+
+        # Optional audio branch if pulsesrc + opusenc available
+        audio_branch = ""
+        if Gst.ElementFactory.find("pulsesrc") and Gst.ElementFactory.find("opusenc"):
+            audio_branch = " pulsesrc ! audioconvert ! audioresample ! queue ! opusenc ! mux."
+
+        desc = (
+            f'v4l2src device="{self._current_dev}" ! videoconvert{bal_str} ! tee name=t '
+            f't. ! queue leaky=downstream max-size-buffers=2 ! videoconvert ! video/x-raw,format=RGB ! '
+            f'appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false '
+            f't. ! queue ! videoconvert{flip_str} ! {enc_str} ! {mux} name=mux ! filesink location="{escaped_path}"'
+            f'{audio_branch}'
+        )
+
+        self._stop_pipeline()
+        try:
+            pipe = Gst.parse_launch(desc)
+        except Exception as e:
+            self.show_toast(f"Video pipeline error: {e}", 3200)
+            self._start_preview_pipeline(self._current_dev)
+            return
+
+        self._pipeline = pipe
+        self._videobalance = pipe.get_by_name("vbal")
+        sink = pipe.get_by_name("sink")
+        if sink is not None:
+            sink.connect("new-sample", self._on_new_sample)
+
+        bus = pipe.get_bus()
+        bus.add_signal_watch()
+        bus.connect("message::error", self._on_gst_error)
+        bus.connect("message::eos", self._on_rec_eos)
+
+        ret = pipe.set_state(Gst.State.PLAYING)
+        if ret == Gst.StateChangeReturn.FAILURE:
+            self.show_toast("Failed to start video recording", 3200)
+            self._start_preview_pipeline(self._current_dev)
+            return
+
+        self._is_recording = True
+        self._rec_stopping = False
+        self._rec_filepath = out_path
+        self._rec_start_mono = time.monotonic()
+        self.viewfinder.is_recording = True
+        self.viewfinder.rec_seconds = 0
+
+        self.btn_shutter.get_style_context().add_class("cam-shutter-recording")
+        self.shutter_ic.set_from_icon_name("media-playback-stop-symbolic", Gtk.IconSize.LARGE_TOOLBAR)
+        self.btn_shutter.set_tooltip_text("Stop Video Recording")
+        self.cam_combo.set_sensitive(False)
+        self.btn_mode_photo.set_sensitive(False)
+        self.btn_mode_video.set_sensitive(False)
+
+        self._rec_tick_tid = GLib.timeout_add(250, self._on_rec_tick)
+
+    def _on_rec_tick(self):
+        if not self._is_recording:
+            self._rec_tick_tid = 0
+            return False
+        self.viewfinder.rec_seconds = int(time.monotonic() - self._rec_start_mono)
+        self.viewfinder.queue_draw()
+        return True
+
+    def stop_video_recording(self):
+        if not self._is_recording or self._rec_stopping:
+            return
+        self._rec_stopping = True
+        self.show_toast("Finalizing video…", 1800)
+        if self._pipeline is not None:
+            self._pipeline.send_event(Gst.Event.new_eos())
+            GLib.timeout_add(2000, self._force_finish_video)
+        else:
+            self._finish_video_recording(saved=True)
+
+    def _on_rec_eos(self, _bus, _msg):
+        if self._is_recording:
+            self._finish_video_recording(saved=True)
+
+    def _force_finish_video(self):
+        if self._is_recording and self._rec_stopping:
+            self._finish_video_recording(saved=True)
+        return False
+
+    def _finish_video_recording(self, saved=True):
+        self._is_recording = False
+        self._rec_stopping = False
+        if self._rec_tick_tid:
+            GLib.source_remove(self._rec_tick_tid)
+            self._rec_tick_tid = 0
+
+        self.viewfinder.is_recording = False
+        self.btn_shutter.get_style_context().remove_class("cam-shutter-recording")
+        self.shutter_ic.set_from_icon_name("media-record-symbolic", Gtk.IconSize.LARGE_TOOLBAR)
+        self.btn_shutter.set_tooltip_text("Start Video Recording (Space)")
+        self.cam_combo.set_sensitive(True)
+        self.btn_mode_photo.set_sensitive(True)
+        self.btn_mode_video.set_sensitive(True)
+
+        self._stop_pipeline()
+        if saved and self._rec_filepath and os.path.isfile(self._rec_filepath):
+            self.show_toast(f"Saved {os.path.basename(self._rec_filepath)}")
+        self.refresh_filmstrip()
+        if self._current_dev:
+            self._start_preview_pipeline(self._current_dev)
+
+    # ------------------------------------------------------------------
+    # Bottom Filmstrip
+    # ------------------------------------------------------------------
+    def refresh_filmstrip(self):
+        for ch in self.film_box.get_children():
+            self.film_box.remove(ch)
+
+        items = []
+        for folder, kind, exts in (
+            (PICTURES_DIR, "image", IMAGE_EXTS),
+            (VIDEOS_DIR, "video", VIDEO_EXTS),
+        ):
+            if not os.path.isdir(folder):
+                continue
+            try:
+                for fn in os.listdir(folder):
+                    full = os.path.join(folder, fn)
+                    ext = os.path.splitext(fn)[1].lower()
+                    if os.path.isfile(full) and ext in exts:
+                        items.append((os.stat(full).st_mtime, full, fn, kind))
+            except Exception:
+                pass
+
+        items.sort(key=lambda x: -x[0])
+        items = items[:24]
+
+        if not items:
+            lbl = Gtk.Label(label="Recent photos and videos will appear here")
+            lbl.get_style_context().add_class("mua-dim")
+            lbl.set_margin_start(8)
+            self.film_box.pack_start(lbl, False, False, 0)
+            self.film_box.show_all()
+            return
+
+        for _mt, full, fn, kind in items:
+            btn = Gtk.Button()
+            btn.get_style_context().add_class("cam-thumb-btn")
+            btn.set_tooltip_text(fn)
+            btn.set_size_request(86, 58)
+
+            if kind == "image":
+                try:
+                    pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(full, 80, 52, True)
+                    btn.add(Gtk.Image.new_from_pixbuf(pb))
+                except Exception:
+                    btn.add(Gtk.Image.new_from_icon_name("image-x-generic-symbolic", Gtk.IconSize.LARGE_TOOLBAR))
+            else:
+                vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                vb.set_valign(Gtk.Align.CENTER)
+                vb.pack_start(Gtk.Image.new_from_icon_name("video-x-generic-symbolic", Gtk.IconSize.LARGE_TOOLBAR), False, False, 0)
+                vl = Gtk.Label(label="VIDEO")
+                vl.set_markup("<small><b>VIDEO</b></small>")
+                vb.pack_start(vl, False, False, 0)
+                btn.add(vb)
+
+            btn.connect("clicked", lambda _b, p=full, k=kind: self._open_capture(p, k))
+            self.film_box.pack_start(btn, False, False, 0)
+
+        self.film_box.show_all()
+
+    def _open_capture(self, filepath, kind):
+        if kind == "image":
+            cmds = [
+                ["/opt/unity-7.8/bin/unity-photos", filepath],
+                ["unity-photos", filepath],
+                ["xdg-open", filepath],
+            ]
+        else:
+            cmds = [
+                ["/opt/unity-7.8/bin/unity-media-player", filepath],
+                ["unity-media-player", filepath],
+                ["xdg-open", filepath],
+            ]
+        for cmd in cmds:
+            try:
+                subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return
+            except FileNotFoundError:
+                continue
+
+    def _open_folder(self, folder):
+        os.makedirs(folder, exist_ok=True)
+        for cmd in (["/opt/unity-7.8/bin/unity-files", folder], ["xdg-open", folder]):
+            try:
+                subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return
+            except FileNotFoundError:
+                continue
+
+    def _on_destroy(self, *_args):
+        for attr in ("_countdown_tid", "_flash_tid", "_rec_tick_tid"):
+            tid = getattr(self, attr, 0)
+            if tid:
+                GLib.source_remove(tid)
+                setattr(self, attr, 0)
+        self._stop_pipeline()
+
+
+class CameraApp(MuaApplication):
+    def __init__(self):
+        super().__init__("org.unity78.Camera")
+        self._win = None
+
+    def do_activate(self):
+        if self._win is None:
+            self._win = CameraWindow(self)
+        self._win.show_all()
+        self._win.present()
+
+
+def main():
+    app = CameraApp()
+    sys.exit(app.run(sys.argv))
+
+
+if __name__ == "__main__":
+    main()

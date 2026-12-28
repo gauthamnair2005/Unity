@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Sound Recorder
+GenericName=Audio Recorder
+Comment=Record voice memos and audio with live waveform visualization in WAV, OGG Opus, or FLAC
+Exec=/opt/unity-7.8/bin/unity-sound-recorder
+Icon=unity-sound-recorder
+Terminal=false
+Categories=AudioVideo;Audio;Recorder;
+StartupNotify=true
+StartupWMClass=unity-sound-recorder

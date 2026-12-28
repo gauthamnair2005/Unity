@@ -287,6 +287,52 @@ void LauncherIcon::ColorForIcon(GdkPixbuf* pixbuf, nux::Color& background, nux::
 
   guchar* img = gdk_pixbuf_get_pixels(pixbuf);
 
+  // Monochrome-logo detection: flat white/black MUA logos carry no hue, so the classic
+  // saturation-weighted average degenerates to plain white. Measure how colourful the
+  // visible pixels really are and, for neutral icons, derive a stable tasteful hue from the
+  // logo's shape (coarse alpha mask) instead of its (neutral) colour.
+  double sat_sum = 0.0, alpha_sum = 0.0;
+  for (unsigned int j = 0; j < height; j++)
+  {
+    for (unsigned int i = 0; i < width; i++)
+    {
+      guchar* px = img + (j * row_bytes + i * 4);
+      float a = px[3] / 255.0f;
+      float mx = MAX(px[0], MAX(px[1], px[2]));
+      float mn = MIN(px[0], MIN(px[1], px[2]));
+      sat_sum += a * (mx - mn) / 255.0f;
+      alpha_sum += a;
+    }
+  }
+
+  if (alpha_sum > 1.0 && (sat_sum / alpha_sum) < 0.10)
+  {
+    guint32 shape_hash = 2166136261u;
+    for (unsigned int gy = 0; gy < 8; gy++)
+    {
+      for (unsigned int gx = 0; gx < 8; gx++)
+      {
+        unsigned int x = ((gx * 2 + 1) * width) / 16;
+        unsigned int y = ((gy * 2 + 1) * height) / 16;
+        guchar a = *(img + (y * row_bytes + x * 4) + 3);
+        shape_hash = (shape_hash ^ (guint32)(a >> 5)) * 16777619u;
+      }
+    }
+
+    // Curated muted palette (no garish primaries) that sits well on translucent Chameleon
+    // glass; fixed saturation/value keep every tile visibly related.
+    static const float kHues[] = {
+      0.595f, 0.540f, 0.480f, 0.405f, 0.330f, 0.140f,
+      0.075f, 0.020f, 0.960f, 0.900f, 0.800f, 0.700f
+    };
+    nux::color::HueSaturationValue mono_hsv(kHues[shape_hash % (sizeof(kHues) / sizeof(kHues[0]))], 0.46f, 0.78f);
+    background = nux::Color(nux::color::RedGreenBlue(mono_hsv));
+    mono_hsv.saturation = 0.55f;
+    mono_hsv.value = 1.0f;
+    glow = nux::Color(nux::color::RedGreenBlue(mono_hsv));
+    return;
+  }
+
   for (unsigned int i = 0; i < width; i++)
   {
     for (unsigned int j = 0; j < height; j++)

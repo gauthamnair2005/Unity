@@ -37,6 +37,7 @@ from mua.widgets import _DashLensPip
 
 ACCOUNTS_INI = os.path.join(GLib.get_user_config_dir(), "unity-7.8", "online-accounts.ini")
 ARCHIVE_EXTS = (".zip", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".tar.zst", ".7z", ".rar")
+DISK_IMAGE_EXTS = (".iso", ".img")
 
 
 def _fmt_size(n):
@@ -714,9 +715,64 @@ class FilesWindow(MuaWindow):
             for m in mounts:
                 root = m.get_root()
                 if root:
-                    self.mounts_list.add(self._make_sidebar_row(m.get_name(), "drive-removable-media-symbolic", root.get_uri()))
+                    vol = m.get_volume()
+                    dev = vol.get_identifier("unix-device") if vol else ""
+                    ic = "media-optical-symbolic" if (dev and ("loop" in dev or "sr" in dev)) else "drive-removable-media-symbolic"
+                    row = self._make_sidebar_row(m.get_name(), ic, root.get_uri())
+                    if m.can_unmount() or m.can_eject():
+                        ej = Gtk.Button()
+                        ej.set_relief(Gtk.ReliefStyle.NONE)
+                        ej.get_style_context().add_class("mua-tool-btn")
+                        ej.set_tooltip_text("Unmount / Eject")
+                        ej.add(Gtk.Image.new_from_icon_name("media-eject-symbolic", Gtk.IconSize.MENU))
+                        ej.connect("clicked", lambda _b, mnt=m, d=dev: self._unmount_mount(mnt, d))
+                        hb = row.get_child()
+                        if isinstance(hb, Gtk.Box):
+                            hb.pack_end(ej, False, False, 0)
+                    self.mounts_list.add(row)
         self.mounts_list.show_all()
         return False
+
+    def _unmount_mount(self, mount, dev=""):
+        name = mount.get_name() or "drive"
+        root = mount.get_root()
+        root_path = root.get_path() if root else ""
+        # Navigate away if we are currently inside this mount
+        if root_path and self._current_file:
+            cur_p = self._current_file.get_path() or ""
+            if cur_p == root_path or cur_p.startswith(root_path + "/"):
+                self.navigate_to(Gio.File.new_for_path(os.path.expanduser("~")))
+
+        def _cleanup_loop():
+            if dev and dev.startswith("/dev/loop"):
+                def _del():
+                    try:
+                        subprocess.run(["udisksctl", "loop-delete", "-b", dev], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8)
+                    except Exception:
+                        pass
+                    GLib.idle_add(self._reload_mounts)
+                threading.Thread(target=_del, daemon=True).start()
+            else:
+                GLib.idle_add(self._reload_mounts)
+
+        if mount.can_eject():
+            def _ej_done(obj, res):
+                try:
+                    obj.eject_with_operation_finish(res)
+                    self.show_toast(f"Ejected {name}", 2400)
+                except Exception as e:
+                    self.show_toast(f"Eject failed: {e}", 3200)
+                _cleanup_loop()
+            mount.eject_with_operation(Gio.MountUnmountFlags.NONE, Gtk.MountOperation.new(self), None, _ej_done)
+        elif mount.can_unmount():
+            def _um_done(obj, res):
+                try:
+                    obj.unmount_with_operation_finish(res)
+                    self.show_toast(f"Unmounted {name}", 2400)
+                except Exception as e:
+                    self.show_toast(f"Unmount failed: {e}", 3200)
+                _cleanup_loop()
+            mount.unmount_with_operation(Gio.MountUnmountFlags.NONE, Gtk.MountOperation.new(self), None, _um_done)
 
     def _setup_accounts_monitor(self):
         os.makedirs(os.path.dirname(ACCOUNTS_INI), exist_ok=True)
@@ -1078,6 +1134,9 @@ class FilesWindow(MuaWindow):
         if path.lower().endswith(ARCHIVE_EXTS):
             subprocess.Popen(["/opt/unity-7.8/bin/unity-archiver", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return
+        if path.lower().endswith(DISK_IMAGE_EXTS):
+            self.action_mount_iso(path)
+            return
         try:
             Gio.AppInfo.launch_default_for_uri(uri, None)
         except Exception as e:
@@ -1151,6 +1210,8 @@ class FilesWindow(MuaWindow):
                 add_i("Compress…", lambda: subprocess.Popen(["/opt/unity-7.8/bin/unity-archiver", "--compress"] + paths, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
                 if len(paths) == 1 and paths[0].lower().endswith(ARCHIVE_EXTS):
                     add_i("Extract Here", lambda: subprocess.Popen(["/opt/unity-7.8/bin/unity-archiver", "--extract-here", paths[0]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                if len(paths) == 1 and paths[0].lower().endswith(DISK_IMAGE_EXTS):
+                    add_i("Mount Disk Image", lambda p=paths[0]: self.action_mount_iso(p))
             m.append(Gtk.SeparatorMenuItem())
             add_i("Move to Trash", self.action_trash)
             add_i("Properties", self.action_properties)
@@ -1165,6 +1226,85 @@ class FilesWindow(MuaWindow):
             add_i("Show Hidden Files" if not self._show_hidden else "Hide Hidden Files", self.toggle_hidden)
         m.show_all()
         m.popup_at_pointer(ev)
+
+    def action_mount_iso(self, path):
+        if not path or not os.path.isfile(path):
+            return
+        name = os.path.basename(path)
+        self.show_toast(f"Mounting {name}…", 2200)
+
+        def _worker():
+            import re
+            try:
+                cmd = ["udisksctl", "loop-setup", "-f", path]
+                if path.lower().endswith(".iso"):
+                    cmd.insert(2, "-r")
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+                out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+                if proc.returncode != 0:
+                    GLib.idle_add(self.show_toast, f"Mount failed: {out.strip()[:120]}", 3600)
+                    return
+                m = re.search(r"(/dev/loop\d+)", out)
+                if not m:
+                    GLib.idle_add(self.show_toast, f"Attached {name} (check Drives sidebar)", 2800)
+                    GLib.idle_add(self._reload_mounts)
+                    return
+                loop_dev = m.group(1)
+
+                # Wait briefly for partitions/auto-mount, then mount if needed
+                target_dev = loop_dev
+                mount_dir = ""
+                for _ in range(8):
+                    time.sleep(0.25)
+                    ls = subprocess.run(
+                        ["lsblk", "-rn", "-o", "PATH,MOUNTPOINT", loop_dev],
+                        capture_output=True, text=True, timeout=5,
+                    )
+                    lines = [ln.strip() for ln in (ls.stdout or "").splitlines() if ln.strip()]
+                    for ln in lines:
+                        parts = ln.split(None, 1)
+                        if len(parts) == 2 and parts[1]:
+                            mount_dir = parts[1]
+                            break
+                    if mount_dir:
+                        break
+                    if len(lines) > 1:
+                        # Prefer first partition if the image has a partition table
+                        target_dev = lines[1].split()[0]
+
+                if not mount_dir:
+                    mp = subprocess.run(
+                        ["udisksctl", "mount", "-b", target_dev, "--no-user-interaction"],
+                        capture_output=True, text=True, timeout=15,
+                    )
+                    mout = (mp.stdout or "") + "\n" + (mp.stderr or "")
+                    mm = re.search(r"at\s+(/\S+?)\.?\s*$", mout, re.MULTILINE)
+                    if mm:
+                        mount_dir = mm.group(1)
+                    else:
+                        ls2 = subprocess.run(
+                            ["lsblk", "-rn", "-o", "MOUNTPOINT", target_dev],
+                            capture_output=True, text=True, timeout=5,
+                        )
+                        for ln in (ls2.stdout or "").splitlines():
+                            if ln.strip():
+                                mount_dir = ln.strip()
+                                break
+
+                def _finish():
+                    self._reload_mounts()
+                    if mount_dir and os.path.isdir(mount_dir):
+                        self.show_toast(f"Mounted {name}", 2600)
+                        self.navigate_to(Gio.File.new_for_path(mount_dir))
+                    else:
+                        self.show_toast(f"Attached {name} on {loop_dev}", 3000)
+                    return False
+
+                GLib.idle_add(_finish)
+            except Exception as e:
+                GLib.idle_add(self.show_toast, f"Mount failed: {e}", 3400)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def action_open_as_admin(self):
         target = None

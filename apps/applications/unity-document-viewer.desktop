@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Document Viewer
+GenericName=PDF & Document Viewer
+Comment=View, search, and read PDF documents
+Exec=/opt/unity-7.8/bin/unity-document-viewer %U
+Icon=unity-document-viewer
+Terminal=false
+Categories=Office;Viewer;
+MimeType=application/pdf;
+StartupNotify=true
+StartupWMClass=unity-document-viewer

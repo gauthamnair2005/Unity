@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Photos
+GenericName=Image Viewer & Gallery
+Comment=Browse photos and view images with zoom, rotate, slideshow, and EXIF info
+Exec=/opt/unity-7.8/bin/unity-photos %U
+Icon=unity-photos
+Terminal=false
+Categories=Graphics;Viewer;Photography;
+MimeType=image/png;image/jpeg;image/webp;image/gif;image/svg+xml;image/bmp;
+StartupNotify=true
+StartupWMClass=unity-photos

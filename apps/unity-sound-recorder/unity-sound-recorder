@@ -1,0 +1,1095 @@
+#!/usr/bin/env python3
+"""
+Sound Recorder — Modern Unity App (MUA)
+GPU Chameleon Blurred Glass Audio Recorder & Library:
+  - Native GStreamer 1.0 recording pipeline (pulsesrc -> level -> wavenc / opusenc+oggmux / flacenc -> filesink)
+    with clean pw-record WAV fallback if an encoder plugin is unavailable.
+  - Input source selector via `pactl list short sources` (excluding `.monitor` by default,
+    with a toggle to include system audio loopback sources).
+  - Real-time 30 FPS Cairo scrolling accent-colored waveform + Peak-Hold dB VU Meter
+    driven directly by GStreamer `level` bus messages + crisp `MM:SS.d` elapsed timer.
+  - Circular Record button, Pause/Resume, Stop (finalizes container via EOS).
+  - Recordings Library with native GStreamer `playbin` playback & live progress scrubber,
+    Rename, Delete to Trash, and Open Folder in Files.
+"""
+
+import collections
+import datetime
+import math
+import os
+import signal
+import subprocess
+import sys
+import time
+import urllib.parse
+
+for _p in ("/opt/unity-7.8/lib/mua", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mua")):
+    if os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import cairo
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("Gst", "1.0")
+from gi.repository import Gdk, Gio, GLib, Gst, Gtk, Pango
+
+from mua import MuaApplication, MuaGlassCard, MuaSectionHeader, MuaWindow
+
+Gst.init(None)
+
+AUDIO_EXTS = {".wav", ".ogg", ".opus", ".flac", ".mp3", ".m4a", ".aac"}
+
+FORMATS = [
+    ("wav", "WAV (Lossless PCM)", ".wav"),
+    ("ogg", "OGG Opus (Compact)", ".ogg"),
+    ("flac", "FLAC (Lossless Compressed)", ".flac"),
+]
+
+APP_CSS = b"""
+.sr-timer {
+    font-family: "Ubuntu Mono", monospace;
+    font-size: 32px;
+    font-weight: 600;
+    letter-spacing: 1px;
+    color: #FFFFFF;
+}
+.sr-db-lbl {
+    font-family: "Ubuntu Mono", monospace;
+    font-size: 12px;
+    color: rgba(255, 255, 255, 0.85);
+}
+button.sr-rec-btn {
+    background-image: none;
+    background-color: rgba(224, 52, 42, 0.90);
+    border: 2px solid rgba(255, 180, 175, 0.72);
+    border-radius: 999px;
+    min-width: 62px;
+    min-height: 62px;
+    padding: 0;
+    color: #FFFFFF;
+    box-shadow: 0 3px 14px rgba(224, 52, 42, 0.45);
+    transition: all 140ms ease-out;
+}
+button.sr-rec-btn:hover {
+    background-color: #F03E33;
+    border-color: #FFFFFF;
+    box-shadow: 0 0 20px rgba(240, 62, 51, 0.68);
+}
+button.sr-rec-btn.sr-recording {
+    background-color: rgba(255, 58, 48, 0.98);
+    border-color: #FFFFFF;
+}
+button.sr-ctrl-circle {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.10);
+    border: 1px solid rgba(255, 255, 255, 0.28);
+    border-radius: 999px;
+    min-width: 46px;
+    min-height: 46px;
+    padding: 0;
+    color: #FFFFFF;
+}
+button.sr-ctrl-circle:hover {
+    background-color: rgba(255, 255, 255, 0.22);
+    border-color: rgba(255, 255, 255, 0.65);
+}
+button.sr-ctrl-circle:disabled {
+    opacity: 0.36;
+}
+.sr-lib-row {
+    background-color: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 6px;
+    padding: 7px 10px;
+}
+.sr-lib-row:hover {
+    background-color: rgba(255, 255, 255, 0.11);
+    border-color: rgba(255, 255, 255, 0.24);
+}
+.sr-lib-row-playing {
+    background-color: rgba(221, 72, 20, 0.24);
+    border-color: rgba(233, 84, 32, 0.62);
+}
+.sr-fmt-pill {
+    background-color: rgba(255, 255, 255, 0.12);
+    border: 1px solid rgba(255, 255, 255, 0.24);
+    border-radius: 8px;
+    padding: 1px 7px;
+    font-size: 10px;
+    font-weight: 600;
+}
+.sr-status-dot {
+    font-size: 12px;
+    font-weight: 600;
+    color: #FF7B72;
+}
+"""
+
+
+def _install_app_css():
+    prov = Gtk.CssProvider()
+    prov.load_from_data(APP_CSS)
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 5
+    )
+
+
+def _get_recordings_dir():
+    music = os.path.expanduser("~/Music")
+    target = os.path.join(music, "Recordings") if os.path.isdir(music) else os.path.expanduser("~/Recordings")
+    os.makedirs(target, exist_ok=True)
+    return target
+
+
+def _hex_to_rgb(hex_color):
+    s = (hex_color or "#E95420").strip().lstrip("#")
+    if len(s) != 6:
+        return (0.914, 0.329, 0.125)
+    return (int(s[0:2], 16) / 255.0, int(s[2:4], 16) / 255.0, int(s[4:6], 16) / 255.0)
+
+
+def _fmt_elapsed(secs):
+    secs = max(0.0, float(secs))
+    m = int(secs // 60)
+    s = int(secs % 60)
+    d = int((secs - int(secs)) * 10)
+    return f"{m:02d}:{s:02d}.{d:d}"
+
+
+def _fmt_mmss(secs):
+    secs = max(0, int(secs))
+    m, s = divmod(secs, 60)
+    return f"{m:02d}:{s:02d}"
+
+
+def _fmt_size(n):
+    val = float(n)
+    for u in ("B", "KB", "MB", "GB"):
+        if val < 1024.0:
+            return f"{val:.1f} {u}" if u != "B" else f"{int(val)} B"
+        val /= 1024.0
+    return f"{val:.1f} TB"
+
+
+def _list_audio_sources(include_monitors=False):
+    """Query PulseAudio / PipeWire-Pulse sources via pactl."""
+    descriptions = {}
+    try:
+        out_full = subprocess.check_output(["pactl", "list", "sources"], text=True, stderr=subprocess.DEVNULL, timeout=4)
+        cur_name = None
+        for line in out_full.splitlines():
+            s = line.strip()
+            if s.startswith("Name:"):
+                cur_name = s.split(":", 1)[1].strip()
+            elif s.startswith("Description:") and cur_name:
+                descriptions[cur_name] = s.split(":", 1)[1].strip()
+    except Exception:
+        pass
+
+    sources = []
+    try:
+        out = subprocess.check_output(["pactl", "list", "short", "sources"], text=True, stderr=subprocess.DEVNULL, timeout=4)
+        for line in out.splitlines():
+            parts = line.split("\t")
+            if len(parts) < 2:
+                continue
+            name = parts[1].strip()
+            is_mon = name.endswith(".monitor")
+            if is_mon and not include_monitors:
+                continue
+            desc = descriptions.get(name) or name
+            if is_mon and "monitor" not in desc.lower():
+                desc = f"{desc} (Loopback)"
+            sources.append((name, desc))
+    except Exception:
+        pass
+
+    if not sources:
+        sources.append(("default", "System Default Microphone"))
+    return sources
+
+
+# ---------------------------------------------------------------------------
+# Real-time Cairo Scrolling Waveform + Peak VU Meter
+# ---------------------------------------------------------------------------
+class WaveformCanvas(Gtk.DrawingArea):
+    def __init__(self, chameleon):
+        super().__init__()
+        self.chameleon = chameleon
+        self.set_size_request(-1, 154)
+        self.history = collections.deque([0.0] * 96, maxlen=96)
+        self.current_rms_db = -60.0
+        self.current_peak_db = -60.0
+        self.peak_hold_db = -60.0
+        self.peak_hold_ts = 0.0
+        self.active = False
+        self.paused = False
+        self.connect("draw", self._on_draw)
+
+    def push_level(self, rms_db, peak_db):
+        self.current_rms_db = max(-60.0, min(0.0, float(rms_db)))
+        self.current_peak_db = max(-60.0, min(0.0, float(peak_db)))
+        now = time.monotonic()
+        if self.current_peak_db >= self.peak_hold_db or (now - self.peak_hold_ts) > 1.2:
+            self.peak_hold_db = self.current_peak_db
+            self.peak_hold_ts = now
+
+    def tick_frame(self):
+        if self.active and not self.paused:
+            norm = max(0.02, min(1.0, (self.current_rms_db + 60.0) / 60.0))
+            # Slight power curve for crisp visual dynamics
+            norm = math.pow(norm, 0.85)
+            self.history.append(norm)
+        elif not self.active:
+            # Smoothly decay levels to floor
+            self.current_rms_db = max(-60.0, self.current_rms_db - 2.5)
+            self.current_peak_db = max(-60.0, self.current_peak_db - 2.5)
+            self.peak_hold_db = max(-60.0, self.peak_hold_db - 1.5)
+        self.queue_draw()
+
+    def reset(self):
+        self.history = collections.deque([0.0] * 96, maxlen=96)
+        self.current_rms_db = -60.0
+        self.current_peak_db = -60.0
+        self.peak_hold_db = -60.0
+        self.queue_draw()
+
+    def _on_draw(self, widget, cr):
+        alloc = widget.get_allocation()
+        w = float(alloc.width)
+        h = float(alloc.height)
+        if w < 10 or h < 10:
+            return False
+
+        ar, ag, ab = _hex_to_rgb(self.chameleon.accent_hex)
+
+        # Rounded dark frosted stage
+        r = 8.0
+        cr.new_sub_path()
+        cr.arc(w - r, r, r, -math.pi / 2, 0)
+        cr.arc(w - r, h - r, r, 0, math.pi / 2)
+        cr.arc(r, h - r, r, math.pi / 2, math.pi)
+        cr.arc(r, r, r, math.pi, 3 * math.pi / 2)
+        cr.close_path()
+        cr.set_source_rgba(0.03, 0.02, 0.05, 0.52)
+        cr.fill_preserve()
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.16)
+        cr.set_line_width(1.0)
+        cr.stroke()
+
+        # Reserve bottom 26px for horizontal Peak VU Meter + dB scale
+        vu_h = 26.0
+        wave_h = h - vu_h - 10.0
+        cy = 6.0 + wave_h / 2.0
+
+        # Subtle center line
+        cr.move_to(12.0, cy)
+        cr.line_to(w - 12.0, cy)
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.12)
+        cr.set_line_width(1.0)
+        cr.stroke()
+
+        # Scrolling accent bars
+        n = len(self.history)
+        pad_x = 14.0
+        usable_w = max(20.0, w - 2.0 * pad_x)
+        step = usable_w / n
+        bar_w = max(2.2, step * 0.62)
+        max_amp = (wave_h / 2.0) - 8.0
+
+        for idx, val in enumerate(self.history):
+            x = pad_x + idx * step
+            bh = max(2.0, val * max_amp)
+            age_alpha = 0.25 + 0.75 * (idx / max(1, n - 1))
+            if self.paused:
+                age_alpha *= 0.45
+
+            # Glowing bar
+            cr.set_source_rgba(ar, ag, ab, age_alpha if val > 0.01 else 0.14)
+            cr.rectangle(x, cy - bh, bar_w, bh * 2.0)
+            cr.fill()
+
+            # Crisp bright tip highlight
+            if val > 0.12:
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.35 * age_alpha)
+                cr.rectangle(x, cy - bh, bar_w, 2.0)
+                cr.rectangle(x, cy + bh - 2.0, bar_w, 2.0)
+                cr.fill()
+
+        # Peak VU Meter bar at bottom
+        vu_y = h - vu_h + 2.0
+        vu_bar_x = 14.0
+        vu_bar_w = w - 82.0
+        vu_bar_h = 9.0
+
+        # Track
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.12)
+        cr.rectangle(vu_bar_x, vu_y, vu_bar_w, vu_bar_h)
+        cr.fill()
+
+        # Gradient fill (green -> amber -> red)
+        peak_norm = max(0.0, min(1.0, (self.current_peak_db + 60.0) / 60.0))
+        fill_w = vu_bar_w * peak_norm
+        if fill_w > 0.5:
+            grad = cairo.LinearGradient(vu_bar_x, 0, vu_bar_x + vu_bar_w, 0)
+            grad.add_color_stop_rgba(0.0, 0.18, 0.80, 0.44, 0.92)
+            grad.add_color_stop_rgba(0.70, 0.95, 0.72, 0.14, 0.94)
+            grad.add_color_stop_rgba(0.92, 0.94, 0.25, 0.22, 0.98)
+            cr.set_source(grad)
+            cr.rectangle(vu_bar_x, vu_y, fill_w, vu_bar_h)
+            cr.fill()
+
+        # Peak hold tick
+        hold_norm = max(0.0, min(1.0, (self.peak_hold_db + 60.0) / 60.0))
+        if hold_norm > 0.02:
+            hx = vu_bar_x + vu_bar_w * hold_norm
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.92)
+            cr.rectangle(hx - 1.0, vu_y - 1.0, 2.0, vu_bar_h + 2.0)
+            cr.fill()
+
+        # dB readout on right
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.84)
+        cr.select_font_face("Ubuntu Mono", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        cr.set_font_size(11.0)
+        db_txt = f"{self.current_peak_db:5.1f} dB" if self.current_peak_db > -59.5 else "  -∞ dB"
+        cr.move_to(vu_bar_x + vu_bar_w + 8.0, vu_y + 8.5)
+        cr.show_text(db_txt)
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Main Sound Recorder Window
+# ---------------------------------------------------------------------------
+class SoundRecorderWindow(MuaWindow):
+    def __init__(self, app):
+        super().__init__(app, title="Sound Recorder", width=860, height=580, frameless=True, radius=10.0)
+        self.set_icon_name("audio-x-generic")
+        _install_app_css()
+
+        self.rec_dir = _get_recordings_dir()
+        self._include_loopback = False
+
+        # Recording state
+        self._state = "idle"  # idle | recording | paused
+        self._rec_pipeline = None
+        self._rec_pw_proc = None
+        self._rec_filepath = None
+        self._rec_start_mono = 0.0
+        self._rec_accum_sec = 0.0
+        self._rec_stopping = False
+
+        # Playback state
+        self._playbin = Gst.ElementFactory.make("playbin", "sr_player")
+        self._play_bus = self._playbin.get_bus()
+        self._play_bus.add_signal_watch()
+        self._play_bus.connect("message::eos", self._on_play_eos)
+        self._play_bus.connect("message::error", self._on_play_error)
+        self._playing_path = None
+        self._is_playing = False
+        self._seeking = False
+        self._play_duration_ns = 0
+
+        self._build_menus()
+        self._build_ui()
+        self._populate_sources()
+        self.refresh_library()
+
+        self._wave_tid = GLib.timeout_add(33, self._on_wave_tick)  # 30 FPS
+        self._play_tid = GLib.timeout_add(200, self._on_playback_tick)
+        self.connect("destroy", self._on_destroy)
+
+    def _build_menus(self):
+        self.add_menu(
+            "_File",
+            [
+                ("Open Recordings _Folder", self.open_recordings_folder, "<Control>o"),
+                ("_Refresh Library", self.refresh_library, "<Control>r"),
+                None,
+                ("_Quit", self.close, "<Control>q"),
+            ],
+        )
+        self.add_menu(
+            "_Recording",
+            [
+                ("_Record / Stop", self._on_rec_btn_clicked, "<Control>space"),
+                ("_Pause / Resume", self._on_pause_clicked, "<Control>p"),
+            ],
+        )
+
+    def _build_ui(self):
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        root.set_margin_top(12)
+        root.set_margin_bottom(12)
+        root.set_margin_start(16)
+        root.set_margin_end(16)
+
+        # Top Settings Strip (Input source + Loopback toggle + Format selector)
+        cfg_card = MuaGlassCard(spacing=8)
+        cfg_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+
+        # Source selector
+        src_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        src_ic = Gtk.Image.new_from_icon_name("audio-input-microphone-symbolic", Gtk.IconSize.BUTTON)
+        self.src_combo = Gtk.ComboBoxText()
+        self.src_combo.set_hexpand(True)
+        src_box.pack_start(src_ic, False, False, 0)
+        src_box.pack_start(self.src_combo, True, True, 0)
+        cfg_row.pack_start(src_box, True, True, 0)
+
+        # Format selector
+        fmt_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        fmt_lbl = Gtk.Label(label="Format:")
+        fmt_lbl.get_style_context().add_class("mua-dim")
+        self.fmt_combo = Gtk.ComboBoxText()
+        for fid, flabel, _ext in FORMATS:
+            self.fmt_combo.append(fid, flabel)
+        self.fmt_combo.set_active_id("ogg")
+        fmt_box.pack_start(fmt_lbl, False, False, 0)
+        fmt_box.pack_start(self.fmt_combo, False, False, 0)
+        cfg_row.pack_start(fmt_box, False, False, 0)
+
+        # Loopback checkbox
+        self.chk_loopback = Gtk.CheckButton(label="System audio (loopback)")
+        self.chk_loopback.set_tooltip_text("Include PulseAudio/PipeWire .monitor sources")
+        self.chk_loopback.connect("toggled", self._on_loopback_toggled)
+        cfg_row.pack_end(self.chk_loopback, False, False, 0)
+
+        cfg_card.pack_start(cfg_row, False, False, 0)
+        root.pack_start(cfg_card, False, False, 0)
+
+        # Live Waveform + Timer + Transport Controls Card
+        rec_card = MuaGlassCard(spacing=10)
+        self.waveform = WaveformCanvas(self.chameleon)
+        rec_card.pack_start(self.waveform, False, False, 0)
+
+        ctrl_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+
+        # Left: Elapsed timer + status
+        timer_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        self.timer_lbl = Gtk.Label(label="00:00.0", xalign=0)
+        self.timer_lbl.get_style_context().add_class("sr-timer")
+        self.status_lbl = Gtk.Label(label="Ready to record", xalign=0)
+        self.status_lbl.get_style_context().add_class("mua-dim")
+        timer_col.pack_start(self.timer_lbl, False, False, 0)
+        timer_col.pack_start(self.status_lbl, False, False, 0)
+        ctrl_row.pack_start(timer_col, True, True, 0)
+
+        # Center/Right: Circular Record, Pause/Resume, Stop buttons
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        btn_row.set_valign(Gtk.Align.CENTER)
+
+        self.btn_pause = Gtk.Button()
+        self.btn_pause.get_style_context().add_class("sr-ctrl-circle")
+        self.btn_pause.set_tooltip_text("Pause / Resume")
+        self.pause_img = Gtk.Image.new_from_icon_name("media-playback-pause-symbolic", Gtk.IconSize.LARGE_TOOLBAR)
+        self.btn_pause.add(self.pause_img)
+        self.btn_pause.set_sensitive(False)
+        self.btn_pause.connect("clicked", lambda *_: self._on_pause_clicked())
+        btn_row.pack_start(self.btn_pause, False, False, 0)
+
+        self.btn_rec = Gtk.Button()
+        self.btn_rec.get_style_context().add_class("sr-rec-btn")
+        self.btn_rec.set_tooltip_text("Start Recording")
+        self.rec_img = Gtk.Image.new_from_icon_name("media-record-symbolic", Gtk.IconSize.DND)
+        self.btn_rec.add(self.rec_img)
+        self.btn_rec.connect("clicked", lambda *_: self._on_rec_btn_clicked())
+        btn_row.pack_start(self.btn_rec, False, False, 0)
+
+        self.btn_stop = Gtk.Button()
+        self.btn_stop.get_style_context().add_class("sr-ctrl-circle")
+        self.btn_stop.set_tooltip_text("Stop & Save Recording")
+        self.btn_stop.add(Gtk.Image.new_from_icon_name("media-playback-stop-symbolic", Gtk.IconSize.LARGE_TOOLBAR))
+        self.btn_stop.set_sensitive(False)
+        self.btn_stop.connect("clicked", lambda *_: self.stop_recording())
+        btn_row.pack_start(self.btn_stop, False, False, 0)
+
+        ctrl_row.pack_end(btn_row, False, False, 0)
+        rec_card.pack_start(ctrl_row, False, False, 0)
+        root.pack_start(rec_card, False, False, 0)
+
+        # Recordings Library Section
+        lib_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        lib_hdr.pack_start(
+            MuaSectionHeader("Recordings Library", icon="folder-music-symbolic", right_text=self.rec_dir),
+            True,
+            True,
+            0,
+        )
+        btn_open_dir = Gtk.Button(label="Open Folder")
+        btn_open_dir.get_style_context().add_class("mua-btn")
+        btn_open_dir.connect("clicked", lambda *_: self.open_recordings_folder())
+        lib_hdr.pack_end(btn_open_dir, False, False, 0)
+        root.pack_start(lib_hdr, False, False, 0)
+
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.lib_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        sw.add(self.lib_box)
+        root.pack_start(sw, True, True, 0)
+
+        # Bottom Playback Scrubber Bar (hidden until a recording is playing/loaded)
+        self.play_bar = MuaGlassCard(spacing=6)
+        prow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+
+        self.btn_play_toggle = Gtk.Button()
+        self.btn_play_toggle.get_style_context().add_class("mua-icon-btn")
+        self.play_toggle_img = Gtk.Image.new_from_icon_name("media-playback-start-symbolic", Gtk.IconSize.BUTTON)
+        self.btn_play_toggle.add(self.play_toggle_img)
+        self.btn_play_toggle.connect("clicked", lambda *_: self._toggle_current_playback())
+        prow.pack_start(self.btn_play_toggle, False, False, 0)
+
+        self.play_name_lbl = Gtk.Label(label="No track selected", xalign=0)
+        self.play_name_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        self.play_name_lbl.set_width_chars(20)
+        prow.pack_start(self.play_name_lbl, False, False, 0)
+
+        self.play_pos_lbl = Gtk.Label(label="00:00")
+        self.play_pos_lbl.get_style_context().add_class("sr-db-lbl")
+        prow.pack_start(self.play_pos_lbl, False, False, 0)
+
+        self.play_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0.0, 100.0, 0.5)
+        self.play_scale.set_draw_value(False)
+        self.play_scale.get_style_context().add_class("mua-slider")
+        self.play_scale.connect("button-press-event", self._on_seek_start)
+        self.play_scale.connect("button-release-event", self._on_seek_end)
+        prow.pack_start(self.play_scale, True, True, 0)
+
+        self.play_dur_lbl = Gtk.Label(label="00:00")
+        self.play_dur_lbl.get_style_context().add_class("sr-db-lbl")
+        prow.pack_start(self.play_dur_lbl, False, False, 0)
+
+        btn_pstop = Gtk.Button()
+        btn_pstop.get_style_context().add_class("mua-icon-btn")
+        btn_pstop.add(Gtk.Image.new_from_icon_name("media-playback-stop-symbolic", Gtk.IconSize.BUTTON))
+        btn_pstop.connect("clicked", lambda *_: self._stop_playback())
+        prow.pack_end(btn_pstop, False, False, 0)
+
+        self.play_bar.pack_start(prow, False, False, 0)
+        self.play_bar.set_no_show_all(True)
+        root.pack_end(self.play_bar, False, False, 0)
+
+        self.content_area.pack_start(root, True, True, 0)
+
+    def _populate_sources(self):
+        prev_id = self.src_combo.get_active_id()
+        self.src_combo.remove_all()
+        sources = _list_audio_sources(include_monitors=self._include_loopback)
+        for sid, label in sources:
+            self.src_combo.append(sid, label)
+        if prev_id and self.src_combo.set_active_id(prev_id):
+            return
+        if sources:
+            self.src_combo.set_active(0)
+
+    def _on_loopback_toggled(self, chk):
+        self._include_loopback = chk.get_active()
+        self._populate_sources()
+
+    # ------------------------------------------------------------------
+    # Recording Pipeline (GStreamer 1.0 + pw-record fallback)
+    # ------------------------------------------------------------------
+    def _on_rec_btn_clicked(self):
+        if self._state == "idle":
+            self.start_recording()
+        else:
+            self.stop_recording()
+
+    def _on_pause_clicked(self):
+        if self._state == "recording":
+            if self._rec_pipeline is not None:
+                self._rec_pipeline.set_state(Gst.State.PAUSED)
+            self._rec_accum_sec += time.monotonic() - self._rec_start_mono
+            self._state = "paused"
+            self.waveform.paused = True
+            self.pause_img.set_from_icon_name("media-playback-start-symbolic", Gtk.IconSize.LARGE_TOOLBAR)
+            self.status_lbl.set_text("Paused")
+        elif self._state == "paused":
+            if self._rec_pipeline is not None:
+                self._rec_pipeline.set_state(Gst.State.PLAYING)
+            self._rec_start_mono = time.monotonic()
+            self._state = "recording"
+            self.waveform.paused = False
+            self.pause_img.set_from_icon_name("media-playback-pause-symbolic", Gtk.IconSize.LARGE_TOOLBAR)
+            self.status_lbl.set_text(f"Recording • {os.path.basename(self._rec_filepath)}")
+
+    def _build_gst_record_pipeline(self, source_id, fmt_id, filepath):
+        # Verify encoder elements exist
+        needed = ["pulsesrc", "audioconvert", "audioresample", "level", "filesink"]
+        if fmt_id == "wav":
+            needed += ["wavenc"]
+            enc_desc = "wavenc"
+        elif fmt_id == "ogg":
+            needed += ["opusenc", "oggmux"]
+            enc_desc = "opusenc bitrate=128000 ! oggmux"
+        else:
+            needed += ["flacenc"]
+            enc_desc = "flacenc"
+
+        for elem in needed:
+            if Gst.ElementFactory.find(elem) is None:
+                return None
+
+        src_part = f'pulsesrc device="{source_id}"' if source_id and source_id != "default" else "pulsesrc"
+        escaped_path = filepath.replace("\\", "\\\\").replace('"', '\\"')
+        desc = (
+            f"{src_part} ! audioconvert ! audioresample ! "
+            f"level name=lvl interval=33000000 post-messages=true ! "
+            f"{enc_desc} ! filesink location=\"{escaped_path}\""
+        )
+        return Gst.parse_launch(desc)
+
+    def start_recording(self):
+        if self._state != "idle":
+            return
+        self._stop_playback()
+
+        fmt_id = self.fmt_combo.get_active_id() or "ogg"
+        ext = next((e for fid, _, e in FORMATS if fid == fmt_id), ".ogg")
+        source_id = self.src_combo.get_active_id() or "default"
+        stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        filepath = os.path.join(self.rec_dir, f"Recording_{stamp}{ext}")
+
+        pipe = None
+        try:
+            pipe = self._build_gst_record_pipeline(source_id, fmt_id, filepath)
+        except Exception as e:
+            sys.stderr.write(f"GStreamer record pipeline build error: {e}\n")
+            pipe = None
+
+        if pipe is not None:
+            self._rec_pipeline = pipe
+            bus = pipe.get_bus()
+            bus.add_signal_watch()
+            bus.connect("message::element", self._on_rec_level_msg)
+            bus.connect("message::error", self._on_rec_error_msg)
+            bus.connect("message::eos", self._on_rec_eos_msg)
+            ret = pipe.set_state(Gst.State.PLAYING)
+            if ret == Gst.StateChangeReturn.FAILURE:
+                pipe.set_state(Gst.State.NULL)
+                self._rec_pipeline = None
+                self.show_toast("Failed to start GStreamer audio capture")
+                return
+        else:
+            # Clean pw-record WAV fallback
+            filepath = os.path.join(self.rec_dir, f"Recording_{stamp}.wav")
+            cmd = ["pw-record", filepath]
+            if source_id and source_id != "default":
+                cmd = ["pw-record", "--target", source_id, filepath]
+            try:
+                self._rec_pw_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self.show_toast("Using pw-record WAV fallback")
+            except Exception as e:
+                self.show_toast(f"Recording failed: {e}")
+                return
+
+        self._rec_filepath = filepath
+        self._rec_accum_sec = 0.0
+        self._rec_start_mono = time.monotonic()
+        self._rec_stopping = False
+        self._state = "recording"
+
+        self.waveform.reset()
+        self.waveform.active = True
+        self.waveform.paused = False
+
+        self.btn_rec.get_style_context().add_class("sr-recording")
+        self.btn_rec.set_tooltip_text("Stop Recording")
+        self.rec_img.set_from_icon_name("media-playback-stop-symbolic", Gtk.IconSize.DND)
+        self.btn_pause.set_sensitive(self._rec_pipeline is not None)
+        self.btn_stop.set_sensitive(True)
+        self.src_combo.set_sensitive(False)
+        self.fmt_combo.set_sensitive(False)
+        self.chk_loopback.set_sensitive(False)
+        self.status_lbl.set_text(f"Recording • {os.path.basename(filepath)}")
+
+    def stop_recording(self):
+        if self._state == "idle" or self._rec_stopping:
+            return
+        self._rec_stopping = True
+        self.status_lbl.set_text("Finalizing recording…")
+
+        if self._rec_pipeline is not None:
+            if self._state == "paused":
+                self._rec_pipeline.set_state(Gst.State.PLAYING)
+            self._rec_pipeline.send_event(Gst.Event.new_eos())
+            # Safety fallback if EOS takes >1.5s
+            GLib.timeout_add(1500, self._force_finish_recording)
+        elif self._rec_pw_proc is not None:
+            try:
+                self._rec_pw_proc.send_signal(signal.SIGINT)
+                self._rec_pw_proc.wait(timeout=3)
+            except Exception:
+                try:
+                    self._rec_pw_proc.terminate()
+                except Exception:
+                    pass
+            self._rec_pw_proc = None
+            self._finish_recording_ui()
+
+    def _force_finish_recording(self):
+        if self._rec_stopping and self._rec_pipeline is not None:
+            self._cleanup_rec_pipeline()
+            self._finish_recording_ui()
+        return False
+
+    def _on_rec_eos_msg(self, _bus, _msg):
+        if self._rec_pipeline is not None:
+            self._cleanup_rec_pipeline()
+            self._finish_recording_ui()
+
+    def _on_rec_error_msg(self, _bus, msg):
+        err, _dbg = msg.parse_error()
+        self.show_toast(f"Recording error: {err.message}", 3200)
+        self._cleanup_rec_pipeline()
+        self._finish_recording_ui(saved=False)
+
+    def _cleanup_rec_pipeline(self):
+        if self._rec_pipeline is not None:
+            try:
+                bus = self._rec_pipeline.get_bus()
+                if bus:
+                    bus.remove_signal_watch()
+                self._rec_pipeline.set_state(Gst.State.NULL)
+            except Exception:
+                pass
+            self._rec_pipeline = None
+
+    def _finish_recording_ui(self, saved=True):
+        self._state = "idle"
+        self._rec_stopping = False
+        self.waveform.active = False
+        self.waveform.paused = False
+
+        self.btn_rec.get_style_context().remove_class("sr-recording")
+        self.btn_rec.set_tooltip_text("Start Recording")
+        self.rec_img.set_from_icon_name("media-record-symbolic", Gtk.IconSize.DND)
+        self.pause_img.set_from_icon_name("media-playback-pause-symbolic", Gtk.IconSize.LARGE_TOOLBAR)
+        self.btn_pause.set_sensitive(False)
+        self.btn_stop.set_sensitive(False)
+        self.src_combo.set_sensitive(True)
+        self.fmt_combo.set_sensitive(True)
+        self.chk_loopback.set_sensitive(True)
+        self.timer_lbl.set_text("00:00.0")
+        self.status_lbl.set_text("Ready to record")
+
+        if saved and self._rec_filepath and os.path.isfile(self._rec_filepath):
+            self.show_toast(f"Saved {os.path.basename(self._rec_filepath)}")
+        self.refresh_library()
+
+    def _on_rec_level_msg(self, _bus, msg):
+        st = msg.get_structure()
+        if st is None or st.get_name() != "level":
+            return
+        try:
+            rms = st.get_value("rms")
+            peak = st.get_value("peak")
+            rms_v = max(rms) if rms else -60.0
+            peak_v = max(peak) if peak else -60.0
+            self.waveform.push_level(rms_v, peak_v)
+        except Exception:
+            pass
+
+    def _on_wave_tick(self):
+        if self._state == "recording":
+            elapsed = self._rec_accum_sec + (time.monotonic() - self._rec_start_mono)
+            self.timer_lbl.set_text(_fmt_elapsed(elapsed))
+            if self._rec_pw_proc is not None:
+                # Subtle synthetic pulse when pw-record fallback has no Gst level element
+                self.waveform.push_level(-22.0 + 6.0 * math.sin(elapsed * 5.0), -14.0)
+        self.waveform.tick_frame()
+        return True
+
+    # ------------------------------------------------------------------
+    # Recordings Library & GStreamer Playbin Playback
+    # ------------------------------------------------------------------
+    def refresh_library(self):
+        for ch in self.lib_box.get_children():
+            self.lib_box.remove(ch)
+
+        os.makedirs(self.rec_dir, exist_ok=True)
+        files = []
+        try:
+            for fn in os.listdir(self.rec_dir):
+                full = os.path.join(self.rec_dir, fn)
+                ext = os.path.splitext(fn)[1].lower()
+                if os.path.isfile(full) and ext in AUDIO_EXTS:
+                    st = os.stat(full)
+                    files.append((st.st_mtime, full, fn, ext, st.st_size))
+        except Exception:
+            pass
+        files.sort(key=lambda x: -x[0])
+
+        if not files:
+            c = MuaGlassCard()
+            l = Gtk.Label(label="No recordings yet. Press the red Record button above to capture audio.")
+            l.get_style_context().add_class("mua-dim")
+            l.set_margin_top(14)
+            l.set_margin_bottom(14)
+            c.pack_start(l, False, False, 0)
+            self.lib_box.pack_start(c, False, False, 0)
+            self.lib_box.show_all()
+            return
+
+        for mtime, full, fn, ext, sz in files:
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            row.get_style_context().add_class("sr-lib-row")
+            is_cur = (full == self._playing_path)
+            if is_cur:
+                row.get_style_context().add_class("sr-lib-row-playing")
+
+            btn_play = Gtk.Button()
+            btn_play.get_style_context().add_class("mua-icon-btn")
+            ic_name = "media-playback-pause-symbolic" if (is_cur and self._is_playing) else "media-playback-start-symbolic"
+            btn_play.add(Gtk.Image.new_from_icon_name(ic_name, Gtk.IconSize.BUTTON))
+            btn_play.connect("clicked", lambda _b, p=full: self.play_or_toggle_file(p))
+            row.pack_start(btn_play, False, False, 0)
+
+            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            nl = Gtk.Label(label=fn, xalign=0)
+            nl.set_ellipsize(Pango.EllipsizeMode.END)
+            dt_str = datetime.datetime.fromtimestamp(mtime).strftime("%b %d, %H:%M")
+            ml = Gtk.Label(xalign=0)
+            ml.get_style_context().add_class("mua-dim")
+            ml.set_markup(f"<small>{GLib.markup_escape_text(dt_str + ' • ' + _fmt_size(sz))}</small>")
+            col.pack_start(nl, False, False, 0)
+            col.pack_start(ml, False, False, 0)
+            row.pack_start(col, True, True, 0)
+
+            pill = Gtk.Label(label=ext.lstrip(".").upper())
+            pill.get_style_context().add_class("sr-fmt-pill")
+            pill.set_valign(Gtk.Align.CENTER)
+            row.pack_start(pill, False, False, 4)
+
+            btn_ren = Gtk.Button()
+            btn_ren.get_style_context().add_class("mua-icon-btn")
+            btn_ren.set_tooltip_text("Rename")
+            btn_ren.add(Gtk.Image.new_from_icon_name("document-edit-symbolic", Gtk.IconSize.BUTTON))
+            btn_ren.connect("clicked", lambda _b, p=full: self._rename_file_dialog(p))
+            row.pack_end(btn_ren, False, False, 0)
+
+            btn_del = Gtk.Button()
+            btn_del.get_style_context().add_class("mua-icon-btn")
+            btn_del.set_tooltip_text("Move to Trash")
+            btn_del.add(Gtk.Image.new_from_icon_name("user-trash-symbolic", Gtk.IconSize.BUTTON))
+            btn_del.connect("clicked", lambda _b, p=full: self._trash_file(p))
+            row.pack_end(btn_del, False, False, 0)
+
+            self.lib_box.pack_start(row, False, False, 0)
+
+        self.lib_box.show_all()
+
+    def play_or_toggle_file(self, filepath):
+        if self._state != "idle":
+            self.show_toast("Stop recording before playing back")
+            return
+        if self._playing_path == filepath:
+            self._toggle_current_playback()
+            return
+
+        self._playbin.set_state(Gst.State.NULL)
+        uri = "file://" + urllib.parse.quote(filepath)
+        self._playbin.set_property("uri", uri)
+        self._playbin.set_state(Gst.State.PLAYING)
+        self._playing_path = filepath
+        self._is_playing = True
+        self._play_duration_ns = 0
+
+        self.play_name_lbl.set_text(os.path.basename(filepath))
+        self.play_toggle_img.set_from_icon_name("media-playback-pause-symbolic", Gtk.IconSize.BUTTON)
+        self.play_bar.show_all()
+        self.refresh_library()
+
+    def _toggle_current_playback(self):
+        if not self._playing_path:
+            return
+        if self._is_playing:
+            self._playbin.set_state(Gst.State.PAUSED)
+            self._is_playing = False
+            self.play_toggle_img.set_from_icon_name("media-playback-start-symbolic", Gtk.IconSize.BUTTON)
+        else:
+            self._playbin.set_state(Gst.State.PLAYING)
+            self._is_playing = True
+            self.play_toggle_img.set_from_icon_name("media-playback-pause-symbolic", Gtk.IconSize.BUTTON)
+        self.refresh_library()
+
+    def _stop_playback(self):
+        self._playbin.set_state(Gst.State.NULL)
+        self._playing_path = None
+        self._is_playing = False
+        self._play_duration_ns = 0
+        self.play_bar.hide()
+        self.refresh_library()
+
+    def _on_play_eos(self, _bus, _msg):
+        self._playbin.set_state(Gst.State.READY)
+        self._is_playing = False
+        self.play_toggle_img.set_from_icon_name("media-playback-start-symbolic", Gtk.IconSize.BUTTON)
+        self.play_scale.set_value(0.0)
+        self.play_pos_lbl.set_text("00:00")
+        self.refresh_library()
+
+    def _on_play_error(self, _bus, msg):
+        err, _ = msg.parse_error()
+        self.show_toast(f"Playback error: {err.message}")
+        self._stop_playback()
+
+    def _on_playback_tick(self):
+        if self._playing_path and self._is_playing and not self._seeking:
+            ok_d, dur = self._playbin.query_duration(Gst.Format.TIME)
+            ok_p, pos = self._playbin.query_position(Gst.Format.TIME)
+            if ok_d and dur > 0:
+                self._play_duration_ns = dur
+                dur_s = dur / float(Gst.SECOND)
+                self.play_scale.set_range(0.0, max(0.1, dur_s))
+                self.play_dur_lbl.set_text(_fmt_mmss(dur_s))
+            if ok_p and pos >= 0:
+                pos_s = pos / float(Gst.SECOND)
+                self.play_scale.set_value(pos_s)
+                self.play_pos_lbl.set_text(_fmt_mmss(pos_s))
+        return True
+
+    def _on_seek_start(self, *_args):
+        self._seeking = True
+        return False
+
+    def _on_seek_end(self, *_args):
+        self._seeking = False
+        if self._playing_path and self._play_duration_ns > 0:
+            sec = self.play_scale.get_value()
+            self._playbin.seek_simple(
+                Gst.Format.TIME,
+                Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT,
+                int(sec * Gst.SECOND),
+            )
+        return False
+
+    def _rename_file_dialog(self, filepath):
+        base = os.path.basename(filepath)
+        stem, ext = os.path.splitext(base)
+
+        dlg = Gtk.Window(type=Gtk.WindowType.TOPLEVEL, title="Rename Recording")
+        dlg.set_transient_for(self)
+        dlg.set_modal(True)
+        dlg.set_decorated(False)
+        dlg.set_position(Gtk.WindowPosition.CENTER_ON_PARENT)
+        dlg.set_default_size(400, 170)
+        dlg.get_style_context().add_class("mua-window")
+        dlg.get_style_context().add_class("mua-dialog")
+        vis = dlg.get_screen().get_rgba_visual()
+        if vis is not None:
+            dlg.set_visual(vis)
+        dlg.set_app_paintable(True)
+
+        from mua.theme import paint_mua_glass
+
+        dlg.connect("draw", lambda w, cr: (paint_mua_glass(cr, w.get_allocation().width, w.get_allocation().height, self.chameleon, radius=10.0, draw_border=True), False)[1])
+
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        vb.set_margin_top(18)
+        vb.set_margin_bottom(16)
+        vb.set_margin_start(20)
+        vb.set_margin_end(20)
+
+        t = Gtk.Label(label="Rename Recording", xalign=0)
+        t.get_style_context().add_class("mua-title")
+        vb.pack_start(t, False, False, 0)
+
+        entry = Gtk.Entry()
+        entry.set_text(stem)
+        vb.pack_start(entry, False, False, 0)
+
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        row.set_halign(Gtk.Align.END)
+        btn_c = Gtk.Button(label="Cancel")
+        btn_c.get_style_context().add_class("mua-btn")
+        btn_c.connect("clicked", lambda *_: dlg.destroy())
+
+        btn_ok = Gtk.Button(label="Rename")
+        btn_ok.get_style_context().add_class("mua-btn")
+        btn_ok.get_style_context().add_class("mua-btn-accent")
+
+        def _do_rename(*_):
+            new_stem = entry.get_text().strip().replace("/", "_")
+            dlg.destroy()
+            if not new_stem or new_stem == stem:
+                return
+            new_path = os.path.join(os.path.dirname(filepath), new_stem + ext)
+            if os.path.exists(new_path):
+                self.show_toast("A recording with that name already exists")
+                return
+            if self._playing_path == filepath:
+                self._stop_playback()
+            try:
+                os.rename(filepath, new_path)
+                self.show_toast(f"Renamed to {new_stem + ext}")
+                self.refresh_library()
+            except Exception as e:
+                self.show_toast(f"Rename failed: {e}")
+
+        entry.connect("activate", _do_rename)
+        btn_ok.connect("clicked", _do_rename)
+        row.pack_start(btn_c, False, False, 0)
+        row.pack_start(btn_ok, False, False, 0)
+        vb.pack_end(row, False, False, 0)
+
+        dlg.add(vb)
+        dlg.show_all()
+        entry.grab_focus()
+
+    def _trash_file(self, filepath):
+        if self._playing_path == filepath:
+            self._stop_playback()
+        try:
+            gfile = Gio.File.new_for_path(filepath)
+            gfile.trash(None)
+            self.show_toast(f"Moved {os.path.basename(filepath)} to Trash")
+        except Exception as e:
+            self.show_toast(f"Could not move to Trash: {e}")
+        self.refresh_library()
+
+    def open_recordings_folder(self):
+        os.makedirs(self.rec_dir, exist_ok=True)
+        for cmd in (["/opt/unity-7.8/bin/unity-files", self.rec_dir], ["xdg-open", self.rec_dir]):
+            try:
+                subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return
+            except FileNotFoundError:
+                continue
+
+    def _on_destroy(self, *_args):
+        for tid_attr in ("_wave_tid", "_play_tid"):
+            tid = getattr(self, tid_attr, 0)
+            if tid:
+                GLib.source_remove(tid)
+                setattr(self, tid_attr, 0)
+        self._cleanup_rec_pipeline()
+        if self._rec_pw_proc is not None:
+            try:
+                self._rec_pw_proc.terminate()
+            except Exception:
+                pass
+        if self._playbin is not None:
+            self._playbin.set_state(Gst.State.NULL)
+
+
+class SoundRecorderApp(MuaApplication):
+    def __init__(self):
+        super().__init__("org.unity78.SoundRecorder")
+        self._win = None
+
+    def do_activate(self):
+        if self._win is None:
+            self._win = SoundRecorderWindow(self)
+        self._win.show_all()
+        self._win.present()
+
+
+def main():
+    app = SoundRecorderApp()
+    sys.exit(app.run(sys.argv))
+
+
+if __name__ == "__main__":
+    main()

@@ -519,9 +519,16 @@ class MuaSnapLayoutsPopup(Gtk.Window):
 
     def hide_now(self):
         self.cancel_hide()
+        if getattr(self, "_fade_tid", 0):
+            try:
+                GLib.source_remove(self._fade_tid)
+            except Exception:
+                pass
+            self._fade_tid = 0
         self._hover_idx = None
         self._pointer_inside = False
         if self.get_visible():
+            self.set_opacity(1.0)
             self.hide()
 
     def show_at(self, x, y):
@@ -531,9 +538,30 @@ class MuaSnapLayoutsPopup(Gtk.Window):
         cx = max(wx + 6, min(wx + ww - self._win_w - 6, int(round(x))))
         cy = max(wy + 4, min(wy + wh - self._win_h - 6, int(round(y))))
         self.move(cx, cy)
-        if not self.get_visible():
+        was_vis = self.get_visible()
+        if not was_vis:
+            self.set_opacity(0.05)
             self.show_all()
             self.move(cx, cy)
+            if getattr(self, "_fade_tid", 0):
+                try:
+                    GLib.source_remove(self._fade_tid)
+                except Exception:
+                    pass
+            t0 = time.monotonic()
+            def _fade():
+                if not self.get_visible():
+                    self._fade_tid = 0
+                    self.set_opacity(1.0)
+                    return False
+                t = min(1.0, max(0.0, (time.monotonic() - t0) / 0.135))
+                self.set_opacity(0.05 + 0.95 * (1.0 - (1.0 - t) ** 3))
+                if t >= 1.0:
+                    self._fade_tid = 0
+                    self.set_opacity(1.0)
+                    return False
+                return True
+            self._fade_tid = GLib.timeout_add(16, _fade)
         self.queue_draw()
 
     def show_top_center(self, px, py):

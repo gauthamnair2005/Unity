@@ -1,0 +1,2734 @@
+#!/usr/bin/env python3
+"""
+Unity Disks — Modern Unity App (MUA)
+Production-quality Disk Management utility for Unity 7.8:
+  - Discovers physical drives, partitions, and loop/ISO devices via lsblk + UDisks2 D-Bus
+  - Interactive Cairo Proportional Partition Map with unallocated free space visualization
+  - SMART health & temperature monitoring via UDisks2 (ATA & NVMe)
+  - Mount / Unmount, Format, Resize, Create Partition, Delete Partition, Edit Label
+  - Attach / Detach ISO disk images, Eject & Power Off removable drives
+  - Asynchronous worker execution with toast feedback and safety guards
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+for p in ("/opt/unity-7.8/lib/mua", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mua")):
+    if os.path.isdir(p) and p not in sys.path:
+        sys.path.insert(0, p)
+
+import cairo
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("Gio", "2.0")
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango
+
+from mua.theme import paint_mua_glass
+from mua.widgets import (
+    MuaApplication,
+    MuaDialog,
+    MuaGlassCard,
+    MuaLensBar,
+    MuaWindow,
+    _set_x11_mua_glass_property,
+)
+
+# ---------------------------------------------------------------------------
+# Constants & Styling
+# ---------------------------------------------------------------------------
+
+LSBLK_COLUMNS = (
+    "NAME,KNAME,PATH,SIZE,TYPE,FSTYPE,LABEL,MOUNTPOINT,MODEL,VENDOR,"
+    "TRAN,ROTA,RM,SERIAL,UUID,PARTTYPENAME,FSUSE%,FSAVAIL,FSUSED,PTTYPE,PKNAME"
+)
+
+PROTECTED_MOUNTPOINTS = {"/", "/boot", "/boot/efi", "/home", "/usr", "/var", "/etc"}
+DELETE_BLOCKED_MOUNTS = {"/", "/boot", "/boot/efi", "/home"}
+
+MIN_FREE_GAP_BYTES = 2 * 1024 * 1024  # 2 MiB alignment threshold
+MIB = 1024 * 1024
+GIB = 1024 * 1024 * 1024
+
+FILESYSTEM_CHOICES: List[Tuple[str, str]] = [
+    ("ext4", "ext4 — Linux Native"),
+    ("vfat", "FAT32 (vfat) — Universal"),
+    ("exfat", "exFAT — Large Removable Media"),
+    ("ntfs", "NTFS — Windows Compatible"),
+    ("btrfs", "Btrfs — Copy-on-Write Linux"),
+]
+
+# Subtle translucent RGBA fills for partition map segments by filesystem family
+FS_PALETTE: Dict[str, Tuple[float, float, float]] = {
+    "ext4": (0.24, 0.58, 0.88),
+    "ext3": (0.24, 0.54, 0.82),
+    "ext2": (0.24, 0.50, 0.78),
+    "btrfs": (0.18, 0.68, 0.66),
+    "xfs": (0.22, 0.64, 0.74),
+    "f2fs": (0.20, 0.66, 0.58),
+    "vfat": (0.86, 0.62, 0.18),
+    "fat32": (0.86, 0.62, 0.18),
+    "fat16": (0.82, 0.58, 0.18),
+    "exfat": (0.88, 0.52, 0.20),
+    "ntfs": (0.48, 0.42, 0.86),
+    "swap": (0.80, 0.32, 0.44),
+    "iso9660": (0.26, 0.72, 0.46),
+    "udf": (0.26, 0.72, 0.46),
+    "squashfs": (0.34, 0.64, 0.44),
+    "crypto_luks": (0.72, 0.36, 0.78),
+    "lvm2_member": (0.56, 0.46, 0.78),
+}
+
+DISKS_CSS = """
+.disks-sidebar-list {
+    background-color: transparent;
+}
+.disks-sidebar-list row {
+    background-color: transparent;
+    border-radius: 8px;
+    margin: 2px 4px;
+    padding: 8px 10px;
+    border: 1px solid transparent;
+    transition: background-color 140ms ease, border-color 140ms ease;
+}
+.disks-sidebar-list row:hover {
+    background-color: rgba(255, 255, 255, 0.08);
+    border-color: rgba(255, 255, 255, 0.14);
+}
+.disks-sidebar-list row:selected {
+    background-color: rgba(255, 255, 255, 0.16);
+    border-color: rgba(255, 255, 255, 0.34);
+}
+window.mua-window.mua-light .disks-sidebar-list row:hover {
+    background-color: rgba(0, 0, 0, 0.06);
+    border-color: rgba(0, 0, 0, 0.12);
+}
+window.mua-window.mua-light .disks-sidebar-list row:selected {
+    background-color: rgba(0, 0, 0, 0.12);
+    border-color: rgba(0, 0, 0, 0.24);
+}
+.disks-pill {
+    background-color: rgba(255, 255, 255, 0.12);
+    border: 1px solid rgba(255, 255, 255, 0.20);
+    border-radius: 10px;
+    padding: 2px 9px;
+    font-size: 8.5pt;
+    font-weight: 600;
+}
+window.mua-window.mua-light .disks-pill {
+    background-color: rgba(0, 0, 0, 0.07);
+    border-color: rgba(0, 0, 0, 0.16);
+}
+.disks-pill-ok {
+    background-color: rgba(46, 184, 114, 0.22);
+    border: 1px solid rgba(46, 184, 114, 0.45);
+    border-radius: 10px;
+    padding: 2px 9px;
+    font-size: 8.5pt;
+    font-weight: 600;
+}
+.disks-pill-warn {
+    background-color: rgba(232, 162, 34, 0.24);
+    border: 1px solid rgba(232, 162, 34, 0.50);
+    border-radius: 10px;
+    padding: 2px 9px;
+    font-size: 8.5pt;
+    font-weight: 600;
+}
+.disks-pill-danger {
+    background-color: rgba(224, 68, 68, 0.26);
+    border: 1px solid rgba(224, 68, 68, 0.55);
+    border-radius: 10px;
+    padding: 2px 9px;
+    font-size: 8.5pt;
+    font-weight: 600;
+}
+button.disks-btn-danger {
+    background-color: rgba(214, 54, 54, 0.30);
+    border: 1px solid rgba(235, 86, 86, 0.55);
+    border-radius: 6px;
+    padding: 6px 14px;
+    font-weight: 600;
+    color: #ffffff;
+}
+button.disks-btn-danger:hover {
+    background-color: rgba(224, 64, 64, 0.48);
+    border-color: rgba(255, 110, 110, 0.80);
+}
+button.disks-btn-danger:disabled {
+    opacity: 0.42;
+}
+.disks-kv-key {
+    font-size: 9pt;
+    opacity: 0.68;
+}
+.disks-kv-val {
+    font-size: 9.5pt;
+    font-weight: 500;
+}
+.disks-mono {
+    font-family: monospace;
+    font-size: 9pt;
+}
+progressbar.disks-usage trough {
+    min-height: 10px;
+    border-radius: 5px;
+    background-color: rgba(255, 255, 255, 0.12);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+}
+progressbar.disks-usage progress {
+    min-height: 10px;
+    border-radius: 5px;
+    background-color: rgba(233, 84, 32, 0.88);
+}
+window.mua-window.mua-light progressbar.disks-usage trough {
+    background-color: rgba(0, 0, 0, 0.10);
+    border-color: rgba(0, 0, 0, 0.14);
+}
+.disks-warning-box {
+    background-color: rgba(224, 68, 68, 0.18);
+    border: 1px solid rgba(235, 90, 90, 0.45);
+    border-radius: 8px;
+    padding: 10px 12px;
+}
+.disks-entry {
+    background-color: rgba(255, 255, 255, 0.10);
+    border: 1px solid rgba(255, 255, 255, 0.24);
+    border-radius: 6px;
+    padding: 6px 10px;
+    color: #ffffff;
+}
+window.mua-dialog.mua-light .disks-entry {
+    background-color: rgba(0, 0, 0, 0.06);
+    border-color: rgba(0, 0, 0, 0.20);
+    color: #1c1c1e;
+}
+.disks-busy-pill {
+    background-color: rgba(255, 255, 255, 0.14);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    border-radius: 12px;
+    padding: 2px 10px;
+    font-size: 8.5pt;
+}
+"""
+
+
+# ---------------------------------------------------------------------------
+# Formatting & Safety Helpers
+# ---------------------------------------------------------------------------
+
+
+def format_bytes(num_bytes: Optional[int], decimals: int = 1) -> str:
+    if num_bytes is None or num_bytes < 0:
+        return "—"
+    val = float(num_bytes)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB", "PiB"):
+        if abs(val) < 1024.0 or unit == "PiB":
+            if unit == "B":
+                return f"{int(val)} B"
+            return f"{val:.{decimals}f} {unit}"
+        val /= 1024.0
+    return f"{val:.{decimals}f} PiB"
+
+
+def format_bytes_si(num_bytes: Optional[int]) -> str:
+    if num_bytes is None or num_bytes < 0:
+        return "—"
+    val = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB", "TB", "PB"):
+        if abs(val) < 1000.0 or unit == "PB":
+            if unit == "B":
+                return f"{int(val)} B"
+            return f"{val:.1f} {unit}"
+        val /= 1000.0
+    return f"{val:.1f} PB"
+
+
+def decode_dbus_bytestring(val: Any) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, str):
+        return val.rstrip("\x00")
+    if isinstance(val, (bytes, bytearray)):
+        return bytes(val).rstrip(b"\x00").decode("utf-8", errors="replace")
+    if isinstance(val, (list, tuple)):
+        try:
+            return bytes(val).rstrip(b"\x00").decode("utf-8", errors="replace")
+        except Exception:
+            return ""
+    return str(val)
+
+
+def is_protected_mount(mountpoints: Any) -> bool:
+    if not mountpoints:
+        return False
+    mps = [mountpoints] if isinstance(mountpoints, str) else list(mountpoints)
+    return any(os.path.normpath(mp) in PROTECTED_MOUNTPOINTS for mp in mps if mp)
+
+
+def is_delete_blocked_mount(mountpoints: Any) -> bool:
+    if not mountpoints:
+        return False
+    mps = [mountpoints] if isinstance(mountpoints, str) else list(mountpoints)
+    return any(os.path.normpath(mp) in DELETE_BLOCKED_MOUNTS for mp in mps if mp)
+
+
+def is_root_mount(mountpoints: Any) -> bool:
+    if not mountpoints:
+        return False
+    mps = [mountpoints] if isinstance(mountpoints, str) else list(mountpoints)
+    return any(os.path.normpath(mp) == "/" for mp in mps if mp)
+
+
+def parse_fsuse_pct(raw: Any) -> Optional[float]:
+    if raw is None:
+        return None
+    s = str(raw).strip().rstrip("%")
+    if not s:
+        return None
+    try:
+        return max(0.0, min(100.0, float(s)))
+    except ValueError:
+        return None
+
+
+def safe_int(val: Any, default: int = 0) -> int:
+    if val is None:
+        return default
+    try:
+        return int(val)
+    except (ValueError, TypeError):
+        return default
+
+
+# ---------------------------------------------------------------------------
+# Data Models
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class SegmentInfo:
+    kind: str  # "part", "free", "whole"
+    drive_path: str
+    offset: int
+    size: int
+    path: str = ""
+    name: str = ""
+    label: str = ""
+    fstype: str = ""
+    mountpoint: str = ""
+    mountpoints: List[str] = field(default_factory=list)
+    uuid: str = ""
+    parttypename: str = ""
+    fsused: Optional[int] = None
+    fsavail: Optional[int] = None
+    fsuse_pct: Optional[float] = None
+    part_num: int = 0
+    block_obj_path: str = ""
+    has_filesystem: bool = False
+    is_partition: bool = False
+    read_only: bool = False
+
+    @property
+    def display_title(self) -> str:
+        if self.kind == "free":
+            return "Unallocated"
+        if self.label:
+            return self.label
+        if self.name:
+            return self.name
+        return os.path.basename(self.path) or "Volume"
+
+    @property
+    def is_mounted(self) -> bool:
+        return bool(self.mountpoint)
+
+    @property
+    def fs_badge(self) -> str:
+        if self.kind == "free":
+            return "FREE"
+        if self.fstype:
+            return self.fstype.upper()
+        if self.parttypename and "reserved" in self.parttypename.lower():
+            return "MSR"
+        return "RAW"
+
+    @property
+    def segment_key(self) -> str:
+        if self.kind == "free":
+            return f"free:{self.drive_path}:{self.offset}"
+        return f"{self.kind}:{self.path}"
+
+
+@dataclass
+class DriveInfo:
+    name: str
+    path: str
+    size: int
+    dev_type: str  # "disk", "loop", "rom", etc.
+    model: str = ""
+    vendor: str = ""
+    tran: str = ""
+    rota: bool = False
+    removable: bool = False
+    serial: str = ""
+    pttype: str = ""
+    fstype: str = ""
+    label: str = ""
+    mountpoint: str = ""
+    uuid: str = ""
+    fsused: Optional[int] = None
+    fsavail: Optional[int] = None
+    fsuse_pct: Optional[float] = None
+    is_loop: bool = False
+    is_snap_loop: bool = False
+    backing_file: str = ""
+    ejectable: bool = False
+    can_power_off: bool = False
+    smart_status: str = ""
+    smart_temp_c: Optional[int] = None
+    smart_failing: bool = False
+    drive_obj_path: str = ""
+    block_obj_path: str = ""
+    has_partition_table: bool = False
+    segments: List[SegmentInfo] = field(default_factory=list)
+
+    @property
+    def display_name(self) -> str:
+        if self.is_loop:
+            if self.backing_file:
+                return os.path.basename(self.backing_file)
+            if self.label:
+                return self.label
+            return f"Loop Device ({self.name})"
+        parts = []
+        if self.vendor and self.vendor.strip():
+            v = self.vendor.strip()
+            if not self.model.lower().startswith(v.lower()):
+                parts.append(v)
+        if self.model and self.model.strip():
+            parts.append(self.model.strip())
+        if parts:
+            return " ".join(parts)
+        return self.path
+
+    @property
+    def interface_label(self) -> str:
+        if self.is_loop:
+            return "Loop / ISO" if self.backing_file.lower().endswith(".iso") or self.fstype in ("iso9660", "udf") else "Loop"
+        t = (self.tran or "").lower()
+        if t == "nvme" or self.name.startswith("nvme"):
+            return "NVMe"
+        if t == "sata":
+            return "SATA"
+        if t == "usb":
+            return "USB"
+        if t == "mmc":
+            return "SD / MMC"
+        if t == "virtio":
+            return "VirtIO"
+        if t == "scsi" or t == "sas":
+            return t.upper()
+        if self.dev_type == "rom":
+            return "Optical"
+        return t.upper() if t else "Block"
+
+    @property
+    def pttype_label(self) -> str:
+        p = (self.pttype or "").lower()
+        if p == "gpt":
+            return "GPT"
+        if p in ("dos", "mbr"):
+            return "MBR (DOS)"
+        if p:
+            return p.upper()
+        return "None"
+
+    @property
+    def icon_name(self) -> str:
+        if self.is_loop:
+            return "media-optical-symbolic"
+        if self.removable or (self.tran or "").lower() == "usb":
+            return "drive-removable-media-usb-symbolic"
+        if self.dev_type == "rom":
+            return "drive-optical-symbolic"
+        if (self.tran or "").lower() == "nvme" or not self.rota:
+            return "drive-harddisk-solidstate-symbolic"
+        return "drive-harddisk-symbolic"
+
+
+# ---------------------------------------------------------------------------
+# System / UDisks2 Backend
+# ---------------------------------------------------------------------------
+
+
+class DiskBackend:
+    """Combines lsblk discovery with UDisks2 D-Bus introspection and disk operations."""
+
+    UDISKS_BUS = "org.freedesktop.UDisks2"
+    UDISKS_ROOT = "/org/freedesktop/UDisks2"
+
+    def __init__(self):
+        self._bus: Optional[Gio.DBusConnection] = None
+
+    def _get_bus(self) -> Gio.DBusConnection:
+        if self._bus is None:
+            self._bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        return self._bus
+
+    def _get_udisks_objects(self) -> Dict[str, Dict[str, Dict[str, Any]]]:
+        try:
+            bus = self._get_bus()
+            res = bus.call_sync(
+                self.UDISKS_BUS,
+                self.UDISKS_ROOT,
+                "org.freedesktop.DBus.ObjectManager",
+                "GetManagedObjects",
+                None,
+                GLib.VariantType("(a{oa{sa{sv}}})"),
+                Gio.DBusCallFlags.NONE,
+                5000,
+                None,
+            )
+            return res.unpack()[0]
+        except Exception:
+            return {}
+
+    def discover_drives(self) -> List[DriveInfo]:
+        raw_devices = self._run_lsblk()
+        udisks_objs = self._get_udisks_objects()
+
+        # Map /dev/path -> (obj_path, ifaces)
+        block_by_dev: Dict[str, Tuple[str, Dict[str, Dict[str, Any]]]] = {}
+        drives_by_obj: Dict[str, Dict[str, Dict[str, Any]]] = {}
+
+        for obj_path, ifaces in udisks_objs.items():
+            if "org.freedesktop.UDisks2.Drive" in ifaces:
+                drives_by_obj[obj_path] = ifaces
+            if "org.freedesktop.UDisks2.Block" in ifaces:
+                blk = ifaces["org.freedesktop.UDisks2.Block"]
+                dev_path = decode_dbus_bytestring(blk.get("Device"))
+                if dev_path:
+                    block_by_dev[dev_path] = (obj_path, ifaces)
+
+        drives: List[DriveInfo] = []
+
+        for entry in raw_devices:
+            dev_type = (entry.get("type") or "").lower()
+            if dev_type not in ("disk", "loop", "rom"):
+                continue
+
+            path = entry.get("path") or f"/dev/{entry.get('name', '')}"
+            name = entry.get("name") or os.path.basename(path)
+            size = safe_int(entry.get("size"), 0)
+            is_loop = dev_type == "loop"
+
+            blk_obj_path, blk_ifaces = block_by_dev.get(path, ("", {}))
+            blk_props = blk_ifaces.get("org.freedesktop.UDisks2.Block", {})
+            loop_props = blk_ifaces.get("org.freedesktop.UDisks2.Loop", {})
+            pt_props = blk_ifaces.get("org.freedesktop.UDisks2.PartitionTable", {})
+
+            backing_file = decode_dbus_bytestring(loop_props.get("BackingFile"))
+            mountpoint = entry.get("mountpoint") or ""
+            fstype = entry.get("fstype") or ""
+
+            # Detect Ubuntu snap squashfs loops so default view stays clean
+            is_snap_loop = is_loop and (
+                mountpoint.startswith("/snap/")
+                or "/snaps/" in backing_file
+                or backing_file.endswith(".snap")
+                or (fstype == "squashfs" and not backing_file.lower().endswith(".iso"))
+            )
+
+            # Skip completely empty/unbacked loop devices (size == 0)
+            if is_loop and size == 0 and not backing_file:
+                continue
+
+            drive_obj_path = blk_props.get("Drive", "")
+            if not isinstance(drive_obj_path, str) or drive_obj_path == "/":
+                drive_obj_path = ""
+
+            drive_ifaces = drives_by_obj.get(drive_obj_path, {})
+            drive_props = drive_ifaces.get("org.freedesktop.UDisks2.Drive", {})
+            ata_props = drive_ifaces.get("org.freedesktop.UDisks2.Drive.Ata", {})
+            nvme_props = drive_ifaces.get("org.freedesktop.UDisks2.NVMe.Controller", {})
+
+            ejectable = bool(drive_props.get("Ejectable", False))
+            can_power_off = bool(drive_props.get("CanPowerOff", False))
+            removable = bool(entry.get("rm", False)) or bool(drive_props.get("Removable", False))
+
+            # SMART status & temperature
+            smart_status = ""
+            smart_temp_c: Optional[int] = None
+            smart_failing = False
+
+            if ata_props and ata_props.get("SmartSupported"):
+                if ata_props.get("SmartEnabled"):
+                    temp_k = ata_props.get("SmartTemperature", 0)
+                    if isinstance(temp_k, (int, float)) and temp_k > 100:
+                        smart_temp_c = int(round(temp_k - 273.15))
+                    smart_failing = bool(ata_props.get("SmartFailing", False))
+                    smart_status = "Failing" if smart_failing else "Healthy"
+                else:
+                    smart_status = "Disabled"
+            elif nvme_props:
+                temp_k = nvme_props.get("SmartTemperature", 0)
+                if isinstance(temp_k, (int, float)) and temp_k > 100:
+                    smart_temp_c = int(round(temp_k - 273.15))
+                crit = nvme_props.get("SmartCriticalWarning", [])
+                smart_failing = bool(crit)
+                smart_status = "Warning" if smart_failing else "Healthy"
+
+            pttype = entry.get("pttype") or pt_props.get("Type") or ""
+            has_pt = bool(pt_props) or bool(pttype)
+
+            drive = DriveInfo(
+                name=name,
+                path=path,
+                size=size,
+                dev_type=dev_type,
+                model=(entry.get("model") or drive_props.get("Model") or "").strip(),
+                vendor=(entry.get("vendor") or drive_props.get("Vendor") or "").strip(),
+                tran=(entry.get("tran") or drive_props.get("ConnectionBus") or "").strip(),
+                rota=bool(entry.get("rota", False)),
+                removable=removable,
+                serial=(entry.get("serial") or drive_props.get("Serial") or "").strip(),
+                pttype=pttype,
+                fstype=fstype,
+                label=entry.get("label") or "",
+                mountpoint=mountpoint,
+                uuid=entry.get("uuid") or "",
+                fsused=safe_int(entry.get("fsused"), -1) if entry.get("fsused") is not None else None,
+                fsavail=safe_int(entry.get("fsavail"), -1) if entry.get("fsavail") is not None else None,
+                fsuse_pct=parse_fsuse_pct(entry.get("fsuse%")),
+                is_loop=is_loop,
+                is_snap_loop=is_snap_loop,
+                backing_file=backing_file,
+                ejectable=ejectable,
+                can_power_off=can_power_off,
+                smart_status=smart_status,
+                smart_temp_c=smart_temp_c,
+                smart_failing=smart_failing,
+                drive_obj_path=drive_obj_path,
+                block_obj_path=blk_obj_path,
+                has_partition_table=has_pt,
+            )
+
+            drive.segments = self._build_segments(drive, entry.get("children") or [], block_by_dev)
+            drives.append(drive)
+
+        # Sort: physical disks first (NVMe, SATA, USB), then user loops, then snap loops
+        def _sort_key(d: DriveInfo):
+            group = 0 if not d.is_loop else (2 if d.is_snap_loop else 1)
+            return (group, d.name)
+
+        drives.sort(key=_sort_key)
+        return drives
+
+    def _run_lsblk(self) -> List[Dict[str, Any]]:
+        try:
+            proc = subprocess.run(
+                ["lsblk", "-J", "-b", "-o", LSBLK_COLUMNS],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=True,
+            )
+            data = json.loads(proc.stdout or "{}")
+            return data.get("blockdevices", [])
+        except Exception:
+            return []
+
+    def _build_segments(
+        self,
+        drive: DriveInfo,
+        children: List[Dict[str, Any]],
+        block_by_dev: Dict[str, Tuple[str, Dict[str, Dict[str, Any]]]],
+    ) -> List[SegmentInfo]:
+        parts: List[SegmentInfo] = []
+
+        for idx, ch in enumerate(children):
+            ch_type = (ch.get("type") or "").lower()
+            if ch_type not in ("part", "crypt", "lvm", "raid", "linear"):
+                continue
+            ch_path = ch.get("path") or f"/dev/{ch.get('name', '')}"
+            ch_name = ch.get("name") or os.path.basename(ch_path)
+            ch_size = safe_int(ch.get("size"), 0)
+            ch_obj_path, ch_ifaces = block_by_dev.get(ch_path, ("", {}))
+            part_props = ch_ifaces.get("org.freedesktop.UDisks2.Partition", {})
+            blk_props = ch_ifaces.get("org.freedesktop.UDisks2.Block", {})
+            fs_props = ch_ifaces.get("org.freedesktop.UDisks2.Filesystem", {})
+
+            offset = safe_int(part_props.get("Offset"), -1)
+            part_num = safe_int(part_props.get("Number"), 0)
+            if part_num == 0:
+                m = re.search(r"(\d+)$", ch_name)
+                if m:
+                    part_num = int(m.group(1))
+
+            # Collect all mountpoints (handles Btrfs subvolumes mounted at both / and /home)
+            all_mps: List[str] = []
+            lsblk_mp = ch.get("mountpoint") or ""
+            if lsblk_mp:
+                all_mps.append(lsblk_mp)
+            if fs_props:
+                for raw_mp in (fs_props.get("MountPoints") or []):
+                    dec = decode_dbus_bytestring(raw_mp)
+                    if dec and dec not in all_mps:
+                        all_mps.append(dec)
+            if "/" in all_mps:
+                all_mps.remove("/")
+                all_mps.insert(0, "/")
+            mp = all_mps[0] if all_mps else ""
+
+            seg = SegmentInfo(
+                kind="part",
+                drive_path=drive.path,
+                offset=offset,
+                size=ch_size,
+                path=ch_path,
+                name=ch_name,
+                label=ch.get("label") or blk_props.get("IdLabel") or "",
+                fstype=ch.get("fstype") or blk_props.get("IdType") or "",
+                mountpoint=mp,
+                mountpoints=all_mps,
+                uuid=ch.get("uuid") or blk_props.get("IdUUID") or "",
+                parttypename=ch.get("parttypename") or part_props.get("Name") or "",
+                fsused=safe_int(ch.get("fsused"), -1) if ch.get("fsused") is not None else None,
+                fsavail=safe_int(ch.get("fsavail"), -1) if ch.get("fsavail") is not None else None,
+                fsuse_pct=parse_fsuse_pct(ch.get("fsuse%")),
+                part_num=part_num,
+                block_obj_path=ch_obj_path,
+                has_filesystem=bool(fs_props) or bool(ch.get("fstype")),
+                is_partition=bool(part_props) or ch_type == "part",
+                read_only=bool(blk_props.get("ReadOnly", False)),
+            )
+            parts.append(seg)
+
+        # Whole-disk filesystem (e.g. ISO loop or unpartitioned USB stick)
+        if not parts:
+            if drive.fstype or drive.mountpoint:
+                return [
+                    SegmentInfo(
+                        kind="whole",
+                        drive_path=drive.path,
+                        offset=0,
+                        size=drive.size,
+                        path=drive.path,
+                        name=drive.name,
+                        label=drive.label,
+                        fstype=drive.fstype,
+                        mountpoint=drive.mountpoint,
+                        uuid=drive.uuid,
+                        parttypename="Whole Disk Filesystem",
+                        fsused=drive.fsused,
+                        fsavail=drive.fsavail,
+                        fsuse_pct=drive.fsuse_pct,
+                        block_obj_path=drive.block_obj_path,
+                        has_filesystem=bool(drive.fstype),
+                        is_partition=False,
+                        read_only=drive.is_loop and drive.fstype in ("iso9660", "squashfs"),
+                    )
+                ]
+            # Empty unallocated disk
+            if drive.size > 0:
+                return [
+                    SegmentInfo(
+                        kind="free",
+                        drive_path=drive.path,
+                        offset=MIB,
+                        size=max(0, drive.size - 2 * MIB),
+                        name="Unallocated Space",
+                    )
+                ]
+            return []
+
+        # If all partitions have valid UDisks2 offsets, interleave exact unallocated gaps
+        if all(p.offset >= 0 for p in parts):
+            parts.sort(key=lambda p: p.offset)
+            segments: List[SegmentInfo] = []
+            cursor = MIB  # Standard 1 MiB GPT/MBR start alignment
+
+            for p in parts:
+                if p.offset > cursor and (p.offset - cursor) >= MIN_FREE_GAP_BYTES:
+                    segments.append(
+                        SegmentInfo(
+                            kind="free",
+                            drive_path=drive.path,
+                            offset=cursor,
+                            size=p.offset - cursor,
+                            name="Unallocated Space",
+                        )
+                    )
+                segments.append(p)
+                cursor = max(cursor, p.offset + p.size)
+
+            # Trailing unallocated space (leave 1 MiB for backup GPT header)
+            usable_end = max(cursor, drive.size - MIB)
+            if usable_end > cursor and (usable_end - cursor) >= MIN_FREE_GAP_BYTES:
+                segments.append(
+                    SegmentInfo(
+                        kind="free",
+                        drive_path=drive.path,
+                        offset=cursor,
+                        size=usable_end - cursor,
+                        name="Unallocated Space",
+                    )
+                )
+            return segments
+
+        # Fallback if offsets unavailable: append synthetic free space if sum < drive.size
+        total_used = sum(p.size for p in parts)
+        if drive.size > total_used and (drive.size - total_used) >= MIN_FREE_GAP_BYTES:
+            parts.append(
+                SegmentInfo(
+                    kind="free",
+                    drive_path=drive.path,
+                    offset=total_used + MIB,
+                    size=drive.size - total_used - MIB,
+                    name="Unallocated Space",
+                )
+            )
+        return parts
+
+    # ---- Disk Mutations (run on worker thread) ----
+
+    def _run_cmd(self, argv: List[str], timeout: int = 300) -> str:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        out = (proc.stdout or "").strip()
+        err = (proc.stderr or "").strip()
+        if proc.returncode != 0:
+            raise RuntimeError(err or out or f"Command failed: {' '.join(argv)}")
+        return out
+
+    def _dbus_call(
+        self,
+        obj_path: str,
+        iface: str,
+        method: str,
+        params: Optional[GLib.Variant],
+        reply_type: Optional[str] = None,
+        timeout_ms: int = 600000,
+    ) -> Any:
+        bus = self._get_bus()
+        rt = GLib.VariantType(reply_type) if reply_type else None
+        return bus.call_sync(
+            self.UDISKS_BUS,
+            obj_path,
+            iface,
+            method,
+            params,
+            rt,
+            Gio.DBusCallFlags.NONE,
+            timeout_ms,
+            None,
+        )
+
+    def _auth_options(self, extra: Optional[Dict[str, GLib.Variant]] = None) -> Dict[str, GLib.Variant]:
+        opts: Dict[str, GLib.Variant] = {
+            "auth.no_user_interaction": GLib.Variant("b", False),
+        }
+        if extra:
+            opts.update(extra)
+        return opts
+
+    def mount_device(self, dev_path: str) -> str:
+        out = self._run_cmd(["udisksctl", "mount", "-b", dev_path], timeout=60)
+        return out or f"Mounted {dev_path}"
+
+    def unmount_device(self, dev_path: str) -> str:
+        out = self._run_cmd(["udisksctl", "unmount", "-b", dev_path], timeout=60)
+        return out or f"Unmounted {dev_path}"
+
+    def attach_iso(self, iso_path: str) -> str:
+        out = self._run_cmd(["udisksctl", "loop-setup", "-r", "-f", iso_path], timeout=60)
+        return out or f"Attached {os.path.basename(iso_path)}"
+
+    def detach_loop(self, loop_dev_path: str) -> str:
+        # Unmount if mounted first
+        try:
+            subprocess.run(["udisksctl", "unmount", "-b", loop_dev_path], capture_output=True, timeout=15)
+        except Exception:
+            pass
+        out = self._run_cmd(["udisksctl", "loop-delete", "-b", loop_dev_path], timeout=60)
+        return out or f"Detached {loop_dev_path}"
+
+    def eject_or_power_off(self, drive: DriveInfo) -> str:
+        if drive.is_loop:
+            return self.detach_loop(drive.path)
+
+        # Unmount all mounted partitions on this drive first
+        for seg in drive.segments:
+            if seg.is_mounted and seg.path:
+                self.unmount_device(seg.path)
+
+        if drive.drive_obj_path:
+            opts = self._auth_options()
+            if drive.ejectable:
+                self._dbus_call(
+                    drive.drive_obj_path,
+                    "org.freedesktop.UDisks2.Drive",
+                    "Eject",
+                    GLib.Variant("(a{sv})", (opts,)),
+                )
+                return f"Ejected {drive.display_name}"
+            if drive.can_power_off:
+                self._dbus_call(
+                    drive.drive_obj_path,
+                    "org.freedesktop.UDisks2.Drive",
+                    "PowerOff",
+                    GLib.Variant("(a{sv})", (opts,)),
+                )
+                return f"Safely powered off {drive.display_name}"
+
+        # CLI fallback
+        self._run_cmd(["udisksctl", "power-off", "-b", drive.path], timeout=60)
+        return f"Safely powered off {drive.display_name}"
+
+    def set_label(self, seg: SegmentInfo, new_label: str) -> str:
+        if not seg.block_obj_path:
+            raise RuntimeError(f"UDisks2 object not found for {seg.path}")
+        opts = self._auth_options()
+        self._dbus_call(
+            seg.block_obj_path,
+            "org.freedesktop.UDisks2.Filesystem",
+            "SetLabel",
+            GLib.Variant("(sa{sv})", (new_label, opts)),
+        )
+        return f"Updated label on {seg.path} to '{new_label or '(none)'}'"
+
+    def format_partition(self, seg: SegmentInfo, fstype: str, label: str, quick_erase: bool = True) -> str:
+        if is_protected_mount(seg.mountpoints or seg.mountpoint):
+            raise RuntimeError(f"Refusing to format system-mounted partition ({seg.mountpoint}).")
+
+        if seg.is_mounted:
+            self.unmount_device(seg.path)
+
+        # Primary: UDisks2 Block.Format over system D-Bus (interactive Polkit auth)
+        if seg.block_obj_path:
+            extra: Dict[str, GLib.Variant] = {}
+            if label.strip():
+                extra["label"] = GLib.Variant("s", label.strip())
+            if not quick_erase:
+                extra["erase"] = GLib.Variant("s", "zero")
+            opts = self._auth_options(extra)
+            try:
+                self._dbus_call(
+                    seg.block_obj_path,
+                    "org.freedesktop.UDisks2.Block",
+                    "Format",
+                    GLib.Variant("(sa{sv})", (fstype, opts)),
+                )
+                return f"Formatted {seg.path} as {fstype.upper()}"
+            except GLib.Error as exc:
+                # If user dismissed Polkit auth, propagate immediately
+                if "NotAuthorizedDismissed" in str(exc) or "Cancelled" in str(exc):
+                    raise RuntimeError("Authentication cancelled.") from exc
+                # Fall through to pkexec mkfs.* fallback if UDisks2 lacks format support
+                dbus_err = str(exc)
+            else:
+                dbus_err = ""
+        else:
+            dbus_err = "No UDisks2 object"
+
+        # Fallback: pkexec mkfs.*
+        cmd = self._build_mkfs_cmd(seg.path, fstype, label.strip())
+        if not cmd:
+            raise RuntimeError(f"Format failed ({dbus_err}) and no mkfs.{fstype} binary found.")
+        self._run_cmd(["pkexec"] + cmd, timeout=600)
+        return f"Formatted {seg.path} as {fstype.upper()}"
+
+    def _build_mkfs_cmd(self, dev_path: str, fstype: str, label: str) -> Optional[List[str]]:
+        if fstype == "ext4":
+            bin_p = shutil.which("mkfs.ext4") or "/usr/sbin/mkfs.ext4"
+            if not os.path.exists(bin_p):
+                return None
+            cmd = [bin_p, "-F"]
+            if label:
+                cmd += ["-L", label[:16]]
+            return cmd + [dev_path]
+        if fstype == "vfat":
+            bin_p = shutil.which("mkfs.vfat") or "/usr/sbin/mkfs.vfat"
+            if not os.path.exists(bin_p):
+                return None
+            cmd = [bin_p, "-F", "32"]
+            if label:
+                cmd += ["-n", label[:11]]
+            return cmd + [dev_path]
+        if fstype == "exfat":
+            bin_p = shutil.which("mkfs.exfat") or "/usr/sbin/mkfs.exfat"
+            if not os.path.exists(bin_p):
+                return None
+            cmd = [bin_p]
+            if label:
+                cmd += ["-L", label[:15]]
+            return cmd + [dev_path]
+        if fstype == "ntfs":
+            bin_p = shutil.which("mkfs.ntfs") or "/usr/sbin/mkfs.ntfs"
+            if not os.path.exists(bin_p):
+                return None
+            cmd = [bin_p, "-f"]
+            if label:
+                cmd += ["-L", label[:32]]
+            return cmd + [dev_path]
+        if fstype == "btrfs":
+            bin_p = shutil.which("mkfs.btrfs") or "/usr/sbin/mkfs.btrfs"
+            if not os.path.exists(bin_p):
+                return None
+            cmd = [bin_p, "-f"]
+            if label:
+                cmd += ["-L", label[:256]]
+            return cmd + [dev_path]
+        return None
+
+    def create_partition(
+        self,
+        drive: DriveInfo,
+        offset: int,
+        size: int,
+        fstype: str,
+        label: str,
+    ) -> str:
+        if not drive.block_obj_path:
+            raise RuntimeError(f"UDisks2 block object not found for {drive.path}")
+
+        opts = self._auth_options()
+
+        # If the disk has no partition table yet, initialize GPT first
+        if not drive.has_partition_table:
+            self._dbus_call(
+                drive.block_obj_path,
+                "org.freedesktop.UDisks2.Block",
+                "Format",
+                GLib.Variant("(sa{sv})", ("gpt", opts)),
+            )
+
+        # Align offset & size to 1 MiB boundaries
+        aligned_offset = max(MIB, ((offset + MIB - 1) // MIB) * MIB)
+        aligned_size = max(MIB, (size // MIB) * MIB)
+
+        fmt_extra: Dict[str, GLib.Variant] = {}
+        if label.strip():
+            fmt_extra["label"] = GLib.Variant("s", label.strip())
+        fmt_opts = self._auth_options(fmt_extra)
+
+        self._dbus_call(
+            drive.block_obj_path,
+            "org.freedesktop.UDisks2.PartitionTable",
+            "CreatePartitionAndFormat",
+            GLib.Variant(
+                "(ttssa{sv}sa{sv})",
+                (aligned_offset, aligned_size, "", label.strip(), opts, fstype, fmt_opts),
+            ),
+            reply_type="(o)",
+        )
+        return f"Created {format_bytes(aligned_size)} {fstype.upper()} partition on {drive.path}"
+
+    def delete_partition(self, seg: SegmentInfo) -> str:
+        if is_delete_blocked_mount(seg.mountpoints or seg.mountpoint):
+            raise RuntimeError(f"Refusing to delete critical mounted partition ({seg.mountpoint}).")
+
+        if seg.is_mounted:
+            self.unmount_device(seg.path)
+
+        if not seg.block_obj_path:
+            raise RuntimeError(f"UDisks2 partition object not found for {seg.path}")
+
+        opts = self._auth_options()
+        self._dbus_call(
+            seg.block_obj_path,
+            "org.freedesktop.UDisks2.Partition",
+            "Delete",
+            GLib.Variant("(a{sv})", (opts,)),
+        )
+        return f"Deleted partition {seg.path}"
+
+    def resize_partition(self, drive: DriveInfo, seg: SegmentInfo, new_size_bytes: int) -> str:
+        if is_root_mount(seg.mountpoints or seg.mountpoint):
+            raise RuntimeError("Cannot resize the active root (/) partition while mounted.")
+
+        # Align to 1 MiB
+        target_bytes = max(MIB, (new_size_bytes // MIB) * MIB)
+        growing = target_bytes > seg.size
+        shrinking = target_bytes < seg.size
+        if not growing and not shrinking:
+            return "Partition size unchanged."
+
+        # Unmount before offline shrink or non-ext4 resize
+        if seg.is_mounted and (shrinking or seg.fstype not in ("ext4", "ext3", "ext2", "btrfs")):
+            self.unmount_device(seg.path)
+
+        opts = self._auth_options()
+
+        # Primary: UDisks2 Partition.Resize + Filesystem.Resize
+        if seg.block_obj_path:
+            try:
+                if shrinking:
+                    if seg.has_filesystem:
+                        self._dbus_call(
+                            seg.block_obj_path,
+                            "org.freedesktop.UDisks2.Filesystem",
+                            "Resize",
+                            GLib.Variant("(ta{sv})", (target_bytes, opts)),
+                        )
+                    self._dbus_call(
+                        seg.block_obj_path,
+                        "org.freedesktop.UDisks2.Partition",
+                        "Resize",
+                        GLib.Variant("(ta{sv})", (target_bytes, opts)),
+                    )
+                else:
+                    self._dbus_call(
+                        seg.block_obj_path,
+                        "org.freedesktop.UDisks2.Partition",
+                        "Resize",
+                        GLib.Variant("(ta{sv})", (target_bytes, opts)),
+                    )
+                    if seg.has_filesystem:
+                        # 0 tells UDisks2 Filesystem.Resize to expand to fill the partition
+                        self._dbus_call(
+                            seg.block_obj_path,
+                            "org.freedesktop.UDisks2.Filesystem",
+                            "Resize",
+                            GLib.Variant("(ta{sv})", (0, opts)),
+                        )
+                return f"Resized {seg.path} to {format_bytes(target_bytes)}"
+            except GLib.Error as exc:
+                if "NotAuthorizedDismissed" in str(exc) or "Cancelled" in str(exc):
+                    raise RuntimeError("Authentication cancelled.") from exc
+                dbus_err = str(exc)
+        else:
+            dbus_err = "No UDisks2 object"
+
+        # Fallback: pkexec sfdisk + resize2fs (for ext2/3/4 partitions)
+        if seg.part_num <= 0 or seg.fstype not in ("ext4", "ext3", "ext2"):
+            raise RuntimeError(f"Resize failed via UDisks2: {dbus_err}")
+
+        sfdisk_bin = shutil.which("sfdisk") or "/usr/sbin/sfdisk"
+        resize2fs_bin = shutil.which("resize2fs") or "/usr/sbin/resize2fs"
+        e2fsck_bin = shutil.which("e2fsck") or "/usr/sbin/e2fsck"
+        if not (os.path.exists(sfdisk_bin) and os.path.exists(resize2fs_bin)):
+            raise RuntimeError(f"Resize failed via UDisks2 ({dbus_err}) and sfdisk/resize2fs not available.")
+
+        size_mib = max(1, target_bytes // MIB)
+        if shrinking:
+            if os.path.exists(e2fsck_bin):
+                subprocess.run(["pkexec", e2fsck_bin, "-f", "-p", seg.path], capture_output=True, timeout=300)
+            self._run_cmd(["pkexec", resize2fs_bin, seg.path, f"{size_mib}M"], timeout=600)
+            proc = subprocess.run(
+                ["pkexec", sfdisk_bin, "--no-reread", "-N", str(seg.part_num), drive.path],
+                input=f",{size_mib}M\n",
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(proc.stderr.strip() or "sfdisk resize failed")
+        else:
+            proc = subprocess.run(
+                ["pkexec", sfdisk_bin, "--no-reread", "-N", str(seg.part_num), drive.path],
+                input=f",{size_mib}M\n",
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(proc.stderr.strip() or "sfdisk resize failed")
+            self._run_cmd(["pkexec", resize2fs_bin, seg.path], timeout=600)
+
+        return f"Resized {seg.path} to {format_bytes(target_bytes)}"
+
+
+# ---------------------------------------------------------------------------
+# Interactive Cairo Proportional Partition Map Widget
+# ---------------------------------------------------------------------------
+
+
+def _rounded_rect(cr: cairo.Context, x: float, y: float, w: float, h: float, r: float):
+    r = max(0.0, min(r, w / 2.0, h / 2.0))
+    cr.new_sub_path()
+    cr.arc(x + w - r, y + r, r, -math.pi / 2.0, 0.0)
+    cr.arc(x + w - r, y + h - r, r, 0.0, math.pi / 2.0)
+    cr.arc(x + r, y + h - r, r, math.pi / 2.0, math.pi)
+    cr.arc(x + r, y + r, r, math.pi, 1.5 * math.pi)
+    cr.close_path()
+
+
+class PartitionMapWidget(Gtk.DrawingArea):
+    """
+    Interactive Cairo proportional partition map:
+      - Renders partitions and unallocated free space proportionally with rounded glass segments
+      - Enforces minimum clickable segment width so small EFI/MSR partitions stay usable
+      - Accent highlight on selected segment, hover sheen, FS badge, label, size, and usage bar
+      - Clicking any segment selects it and invokes on_select(segment)
+    """
+
+    def __init__(self, chameleon, on_select: Callable[[SegmentInfo], None]):
+        super().__init__()
+        self.chameleon = chameleon
+        self._on_select = on_select
+        self._segments: List[SegmentInfo] = []
+        self._selected_key: Optional[str] = None
+        self._hovered_idx: int = -1
+        self._rects: List[Tuple[float, float, float, float, SegmentInfo]] = []
+
+        self.set_size_request(-1, 114)
+        self.set_has_tooltip(True)
+        self.add_events(
+            Gdk.EventMask.BUTTON_PRESS_MASK
+            | Gdk.EventMask.POINTER_MOTION_MASK
+            | Gdk.EventMask.LEAVE_NOTIFY_MASK
+        )
+        self.connect("draw", self._on_draw)
+        self.connect("button-press-event", self._on_click)
+        self.connect("motion-notify-event", self._on_motion)
+        self.connect("leave-notify-event", self._on_leave)
+        self.connect("query-tooltip", self._on_tooltip)
+        self.chameleon.connect("changed", lambda *_: self.queue_draw())
+
+    def set_segments(self, segments: List[SegmentInfo], selected_key: Optional[str]):
+        self._segments = list(segments)
+        self._selected_key = selected_key
+        self._hovered_idx = -1
+        self.queue_draw()
+
+    def set_selected_key(self, selected_key: Optional[str]):
+        self._selected_key = selected_key
+        self.queue_draw()
+
+    def _compute_layout(self, width: float, height: float):
+        pad_x = 4.0
+        pad_y = 6.0
+        gap = 6.0
+        inner_w = max(10.0, width - 2 * pad_x)
+        inner_h = max(40.0, height - 2 * pad_y)
+        n = len(self._segments)
+        if n == 0:
+            self._rects = []
+            return
+
+        total_gaps = gap * (n - 1)
+        avail_w = max(20.0, inner_w - total_gaps)
+        min_seg_w = min(62.0, avail_w / n)
+
+        sizes = [max(1, s.size) for s in self._segments]
+        total_size = float(sum(sizes))
+        raw_widths = [(sz / total_size) * avail_w for sz in sizes]
+
+        # Enforce minimum clickable width while preserving proportionality for large segments
+        widths = [max(min_seg_w, rw) for rw in raw_widths]
+        excess = sum(widths) - avail_w
+        if excess > 0.5:
+            shrinkable = [max(0.0, w - min_seg_w) for w in widths]
+            total_shrink = sum(shrinkable)
+            if total_shrink > 0.1:
+                widths = [w - excess * (sh / total_shrink) for w, sh in zip(widths, shrinkable)]
+
+        rects = []
+        x = pad_x
+        for seg, w in zip(self._segments, widths):
+            rects.append((x, pad_y, w, inner_h, seg))
+            x += w + gap
+        self._rects = rects
+
+    def _hit_test(self, x: float, y: float) -> int:
+        for idx, (rx, ry, rw, rh, _seg) in enumerate(self._rects):
+            if rx <= x <= rx + rw and ry <= y <= ry + rh:
+                return idx
+        return -1
+
+    def _on_click(self, _w, ev):
+        if ev.button != 1:
+            return False
+        idx = self._hit_test(ev.x, ev.y)
+        if 0 <= idx < len(self._rects):
+            seg = self._rects[idx][4]
+            self._selected_key = seg.segment_key
+            self.queue_draw()
+            if self._on_select:
+                self._on_select(seg)
+            return True
+        return False
+
+    def _on_motion(self, _w, ev):
+        idx = self._hit_test(ev.x, ev.y)
+        if idx != self._hovered_idx:
+            self._hovered_idx = idx
+            win = self.get_window()
+            if win:
+                cursor = Gdk.Cursor.new_from_name(self.get_display(), "pointer" if idx >= 0 else "default")
+                win.set_cursor(cursor)
+            self.queue_draw()
+        return False
+
+    def _on_leave(self, _w, _ev):
+        if self._hovered_idx != -1:
+            self._hovered_idx = -1
+            win = self.get_window()
+            if win:
+                win.set_cursor(None)
+            self.queue_draw()
+        return False
+
+    def _on_tooltip(self, _w, x, y, _kbd, tooltip):
+        idx = self._hit_test(x, y)
+        if 0 <= idx < len(self._rects):
+            seg = self._rects[idx][4]
+            if seg.kind == "free":
+                txt = f"Unallocated Free Space\nSize: {format_bytes(seg.size)}\nClick to create a new partition"
+            else:
+                lines = [f"{seg.display_title} ({seg.path})"]
+                lines.append(f"Filesystem: {seg.fstype or 'None'} • Size: {format_bytes(seg.size)}")
+                if seg.mountpoint:
+                    lines.append(f"Mounted at: {seg.mountpoint}")
+                if seg.fsuse_pct is not None:
+                    lines.append(f"Used: {seg.fsuse_pct:.0f}% ({format_bytes(seg.fsused)} / {format_bytes(seg.size)})")
+                txt = "\n".join(lines)
+            tooltip.set_text(txt)
+            return True
+        return False
+
+    def _on_draw(self, widget, cr: cairo.Context):
+        alloc = widget.get_allocation()
+        w, h = float(alloc.width), float(alloc.height)
+        is_light = bool(getattr(self.chameleon, "is_light", False))
+        ar, ag, ab = getattr(self.chameleon, "accent_rgb", (0.91, 0.33, 0.13))
+
+        self._compute_layout(w, h)
+
+        # Outer glass tray
+        _rounded_rect(cr, 1.0, 2.0, w - 2.0, h - 4.0, 10.0)
+        if is_light:
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.05)
+        else:
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.24)
+        cr.fill_preserve()
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.12) if is_light else cr.set_source_rgba(1.0, 1.0, 1.0, 0.14)
+        cr.set_line_width(1.0)
+        cr.stroke()
+
+        if not self._rects:
+            cr.set_source_rgba(0.2, 0.2, 0.2, 0.6) if is_light else cr.set_source_rgba(1.0, 1.0, 1.0, 0.55)
+            cr.select_font_face("Ubuntu", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+            cr.set_font_size(12.0)
+            msg = "No partitions detected on this device"
+            ext = cr.text_extents(msg)
+            cr.move_to((w - ext.width) / 2.0, (h + ext.height) / 2.0)
+            cr.show_text(msg)
+            return False
+
+        for idx, (rx, ry, rw, rh, seg) in enumerate(self._rects):
+            is_sel = seg.segment_key == self._selected_key
+            is_hov = idx == self._hovered_idx
+            is_free = seg.kind == "free"
+
+            cr.save()
+            _rounded_rect(cr, rx, ry, rw, rh, 8.0)
+
+            if is_free:
+                if is_light:
+                    cr.set_source_rgba(0.0, 0.0, 0.0, 0.06 if not is_hov else 0.10)
+                else:
+                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.05 if not is_hov else 0.10)
+                cr.fill_preserve()
+                if is_sel:
+                    cr.set_source_rgba(ar, ag, ab, 0.95)
+                    cr.set_line_width(2.2)
+                    cr.set_dash([])
+                else:
+                    cr.set_source_rgba(0.0, 0.0, 0.0, 0.28) if is_light else cr.set_source_rgba(1.0, 1.0, 1.0, 0.28)
+                    cr.set_line_width(1.2)
+                    cr.set_dash([5.0, 4.0])
+                cr.stroke()
+                cr.set_dash([])
+            else:
+                base_r, base_g, base_b = FS_PALETTE.get((seg.fstype or "").lower(), (0.42, 0.52, 0.64))
+                alpha_top = 0.42 if is_sel else (0.34 if is_hov else 0.25)
+                alpha_bot = 0.26 if is_sel else (0.20 if is_hov else 0.14)
+                grad = cairo.LinearGradient(rx, ry, rx, ry + rh)
+                grad.add_color_stop_rgba(0.0, base_r, base_g, base_b, alpha_top)
+                grad.add_color_stop_rgba(1.0, base_r * 0.7, base_g * 0.7, base_b * 0.7, alpha_bot)
+                cr.set_source(grad)
+                cr.fill_preserve()
+
+                # Top glass sheen
+                cr.save()
+                cr.clip_preserve()
+                sheen = cairo.LinearGradient(rx, ry, rx, ry + rh * 0.45)
+                sheen.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.20 if is_sel else 0.12)
+                sheen.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.0)
+                cr.set_source(sheen)
+                cr.rectangle(rx, ry, rw, rh * 0.45)
+                cr.fill()
+                cr.restore()
+
+                # Border: crisp accent highlight when selected
+                if is_sel:
+                    cr.set_source_rgba(ar, ag, ab, 0.96)
+                    cr.set_line_width(2.4)
+                elif is_hov:
+                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.55) if not is_light else cr.set_source_rgba(0.0, 0.0, 0.0, 0.35)
+                    cr.set_line_width(1.4)
+                else:
+                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.22) if not is_light else cr.set_source_rgba(0.0, 0.0, 0.0, 0.16)
+                    cr.set_line_width(1.0)
+                cr.stroke()
+
+            # Clip text & inner badges to segment bounds
+            _rounded_rect(cr, rx + 2.0, ry + 2.0, max(1.0, rw - 4.0), max(1.0, rh - 4.0), 6.0)
+            cr.clip()
+
+            txt_col = (0.10, 0.10, 0.12, 0.95) if is_light else (1.0, 1.0, 1.0, 0.96)
+            dim_col = (0.15, 0.15, 0.18, 0.72) if is_light else (1.0, 1.0, 1.0, 0.72)
+
+            # Filesystem pill badge
+            badge_txt = seg.fs_badge
+            cr.select_font_face("Ubuntu", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+            cr.set_font_size(9.0)
+            bext = cr.text_extents(badge_txt)
+            bw = min(rw - 12.0, bext.width + 12.0)
+            bh = 17.0
+            bx = rx + 8.0
+            by = ry + 9.0
+            if bw > 18.0:
+                _rounded_rect(cr, bx, by, bw, bh, 5.0)
+                if is_sel and not is_free:
+                    cr.set_source_rgba(ar, ag, ab, 0.85)
+                elif is_light:
+                    cr.set_source_rgba(0.0, 0.0, 0.0, 0.12)
+                else:
+                    cr.set_source_rgba(0.0, 0.0, 0.0, 0.32)
+                cr.fill()
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.96) if (is_sel or not is_light) else cr.set_source_rgba(*txt_col)
+                cr.move_to(bx + 6.0, by + 12.0)
+                cr.show_text(badge_txt)
+
+            # Mounted dot indicator (top-right)
+            if seg.is_mounted and rw >= 70.0:
+                cr.arc(rx + rw - 12.0, ry + 16.0, 4.0, 0, 2 * math.pi)
+                cr.set_source_rgba(0.24, 0.84, 0.48, 0.95)
+                cr.fill()
+
+            # Label / Title
+            cr.select_font_face("Ubuntu", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+            cr.set_font_size(11.0 if rw >= 110.0 else 9.5)
+            cr.set_source_rgba(*txt_col)
+            title = self._ellipsize(cr, seg.display_title, rw - 16.0)
+            cr.move_to(rx + 8.0, ry + 48.0)
+            cr.show_text(title)
+
+            # Size subtitle
+            cr.select_font_face("Ubuntu", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+            cr.set_font_size(9.5)
+            cr.set_source_rgba(*dim_col)
+            sz_txt = self._ellipsize(cr, format_bytes(seg.size), rw - 16.0)
+            cr.move_to(rx + 8.0, ry + 66.0)
+            cr.show_text(sz_txt)
+
+            # Bottom mini usage bar if mounted/known
+            if not is_free and seg.fsuse_pct is not None and rw >= 54.0:
+                bar_x = rx + 8.0
+                bar_y = ry + rh - 14.0
+                bar_w = rw - 16.0
+                bar_h = 5.0
+                _rounded_rect(cr, bar_x, bar_y, bar_w, bar_h, 2.5)
+                cr.set_source_rgba(0.0, 0.0, 0.0, 0.16) if is_light else cr.set_source_rgba(1.0, 1.0, 1.0, 0.16)
+                cr.fill()
+                fill_w = max(3.0, bar_w * (seg.fsuse_pct / 100.0))
+                _rounded_rect(cr, bar_x, bar_y, fill_w, bar_h, 2.5)
+                if seg.fsuse_pct >= 90.0:
+                    cr.set_source_rgba(0.92, 0.30, 0.30, 0.92)
+                else:
+                    cr.set_source_rgba(ar, ag, ab, 0.92)
+                cr.fill()
+
+            cr.restore()
+
+        return False
+
+    @staticmethod
+    def _ellipsize(cr: cairo.Context, text: str, max_w: float) -> str:
+        if max_w <= 8.0:
+            return ""
+        if cr.text_extents(text).width <= max_w:
+            return text
+        lo, hi = 0, len(text)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if cr.text_extents(text[:mid] + "…").width <= max_w:
+                lo = mid
+            else:
+                hi = mid - 1
+        return (text[:lo] + "…") if lo > 0 else "…"
+
+
+# ---------------------------------------------------------------------------
+# Custom MUA Chameleon Glass Modal Form Dialog
+# ---------------------------------------------------------------------------
+
+
+class MuaFormDialog(Gtk.Window):
+    """
+    Chameleon translucent glass modal dialog for structured forms
+    (Format Partition, Resize Partition, Create Partition, Edit Label).
+    """
+
+    def __init__(
+        self,
+        parent: MuaWindow,
+        title: str,
+        subtitle: str = "",
+        width: int = 490,
+        confirm_label: str = "Apply",
+        danger: bool = False,
+        on_confirm: Optional[Callable[[], None]] = None,
+    ):
+        super().__init__(type=Gtk.WindowType.TOPLEVEL, title=title)
+        self.chameleon = parent.chameleon
+        self._on_confirm = on_confirm
+        self.set_transient_for(parent)
+        self.set_modal(True)
+        self.set_decorated(False)
+        self.set_position(Gtk.WindowPosition.CENTER_ON_PARENT)
+        self.set_default_size(width, -1)
+        self.get_style_context().add_class("mua-dialog")
+        if self.chameleon.is_light:
+            self.get_style_context().add_class("mua-light")
+
+        screen = self.get_screen()
+        visual = screen.get_rgba_visual()
+        if visual is not None:
+            self.set_visual(visual)
+        self.set_app_paintable(True)
+
+        self.connect(
+            "realize",
+            lambda *_: _set_x11_mua_glass_property(
+                self.get_window(),
+                1 if getattr(self.chameleon, "glass_enabled", True) else 0,
+                radius=10,
+            ),
+        )
+        self.connect("draw", self._on_draw)
+        self.connect("key-press-event", self._on_key)
+        self._cham_hid = self.chameleon.connect("changed", lambda *_: self.queue_draw())
+        self.connect("destroy", lambda *_: self.chameleon.disconnect(self._cham_hid) if self._cham_hid else None)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        root.set_border_width(22)
+        self.add(root)
+
+        t_lbl = Gtk.Label(label=title, xalign=0)
+        t_lbl.get_style_context().add_class("mua-title")
+        root.pack_start(t_lbl, False, False, 0)
+
+        if subtitle:
+            s_lbl = Gtk.Label(label=subtitle, xalign=0)
+            s_lbl.set_line_wrap(True)
+            s_lbl.get_style_context().add_class("mua-subtitle")
+            root.pack_start(s_lbl, False, False, 0)
+
+        self.body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.body.set_margin_top(4)
+        self.body.set_margin_bottom(6)
+        root.pack_start(self.body, True, True, 0)
+
+        btn_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        btn_bar.set_halign(Gtk.Align.END)
+
+        self.cancel_btn = Gtk.Button(label="Cancel")
+        self.cancel_btn.get_style_context().add_class("mua-btn")
+        self.cancel_btn.connect("clicked", lambda *_: self.destroy())
+        btn_bar.pack_start(self.cancel_btn, False, False, 0)
+
+        self.confirm_btn = Gtk.Button(label=confirm_label)
+        self.confirm_btn.get_style_context().add_class("disks-btn-danger" if danger else "mua-btn-accent")
+        self.confirm_btn.connect("clicked", self._handle_confirm)
+        btn_bar.pack_start(self.confirm_btn, False, False, 0)
+
+        root.pack_end(btn_bar, False, False, 0)
+
+    def _handle_confirm(self, *_args):
+        if self._on_confirm:
+            self._on_confirm()
+
+    def _on_draw(self, widget, cr):
+        alloc = widget.get_allocation()
+        paint_mua_glass(cr, alloc.width, alloc.height, self.chameleon, radius=10.0, draw_border=True)
+        return False
+
+    def _on_key(self, _w, ev):
+        if ev.keyval == Gdk.KEY_Escape:
+            self.destroy()
+            return True
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Main Application Window
+# ---------------------------------------------------------------------------
+
+
+class UnityDisksApp(MuaApplication):
+    def __init__(self):
+        super().__init__("org.unity78.Disks")
+        self.backend = DiskBackend()
+        self.win: Optional[MuaWindow] = None
+        self._drives: List[DriveInfo] = []
+        self._filtered_drives: List[DriveInfo] = []
+        self._active_lens: str = "drives"
+        self._selected_drive_path: Optional[str] = None
+        self._selected_segment_key: Optional[str] = None
+        self._busy: bool = False
+
+    def do_activate(self):
+        if self.win is not None:
+            self.win.present()
+            return
+
+        self._install_app_css()
+        self.win = MuaWindow(self, title="Disks", width=1020, height=650)
+        self._build_menus()
+        self._build_header_controls()
+        self._build_ui()
+        self.win.show_all()
+        self.refresh_drives(initial=True)
+
+    def _install_app_css(self):
+        prov = Gtk.CssProvider()
+        prov.load_from_data(DISKS_CSS.encode("utf-8"))
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(),
+            prov,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+        )
+
+    def _build_menus(self):
+        self.win.add_menu(
+            "_File",
+            [
+                ("_Attach ISO Image…", self.on_attach_iso, "<Ctrl>O"),
+                ("_Refresh Drives", lambda: self.refresh_drives(), "<Ctrl>R"),
+                None,
+                ("_Quit", self.win.close, "<Ctrl>Q"),
+            ],
+        )
+        self.win.add_menu(
+            "_Partition",
+            [
+                ("_Mount / Unmount", self.on_toggle_mount, "<Ctrl>M"),
+                ("Edit _Label…", self.on_edit_label, "<Ctrl>L"),
+                ("_Resize Partition…", self.on_resize_partition),
+                ("_Format Partition…", self.on_format_partition),
+                ("_Create Partition…", self.on_create_partition),
+                None,
+                ("_Delete Partition…", self.on_delete_partition),
+            ],
+        )
+        self.win.add_menu(
+            "_View",
+            [
+                ("_Drives & ISOs", lambda: self.lens_bar.select("drives")),
+                ("_Loop & ISO Images", lambda: self.lens_bar.select("loops")),
+                ("_All Block Devices", lambda: self.lens_bar.select("all")),
+            ],
+        )
+
+    def _build_header_controls(self):
+        self.busy_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.busy_box.get_style_context().add_class("disks-busy-pill")
+        self.busy_spinner = Gtk.Spinner()
+        self.busy_lbl = Gtk.Label(label="Working…")
+        self.busy_box.pack_start(self.busy_spinner, False, False, 0)
+        self.busy_box.pack_start(self.busy_lbl, False, False, 0)
+        self.busy_box.set_no_show_all(True)
+        self.win.header_right.pack_start(self.busy_box, False, False, 4)
+
+        btn_iso = Gtk.Button()
+        btn_iso.get_style_context().add_class("mua-icon-btn")
+        btn_iso.set_tooltip_text("Attach ISO Image… (Ctrl+O)")
+        btn_iso.add(Gtk.Image.new_from_icon_name("media-optical-symbolic", Gtk.IconSize.MENU))
+        btn_iso.connect("clicked", lambda *_: self.on_attach_iso())
+        self.win.header_right.pack_start(btn_iso, False, False, 0)
+
+        btn_ref = Gtk.Button()
+        btn_ref.get_style_context().add_class("mua-icon-btn")
+        btn_ref.set_tooltip_text("Refresh Drives (Ctrl+R)")
+        btn_ref.add(Gtk.Image.new_from_icon_name("view-refresh-symbolic", Gtk.IconSize.MENU))
+        btn_ref.connect("clicked", lambda *_: self.refresh_drives())
+        self.win.header_right.pack_start(btn_ref, False, False, 0)
+
+    def _build_ui(self):
+        paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+        paned.set_position(272)
+        paned.set_wide_handle(False)
+        self.win.content_area.pack_start(paned, True, True, 0)
+
+        # ---- Left Sidebar ----
+        sidebar_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        sidebar_box.get_style_context().add_class("mua-sidebar")
+        sidebar_box.set_size_request(240, -1)
+        sidebar_box.set_border_width(8)
+
+        sb_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        sb_hdr.set_margin_start(6)
+        sb_hdr.set_margin_end(6)
+        sb_hdr.set_margin_bottom(2)
+        sb_title = Gtk.Label(label="Storage Devices", xalign=0)
+        sb_title.get_style_context().add_class("mua-section-title")
+        sb_hdr.pack_start(sb_title, True, True, 0)
+        self.drive_count_lbl = Gtk.Label(label="0", xalign=1)
+        self.drive_count_lbl.get_style_context().add_class("disks-pill")
+        sb_hdr.pack_end(self.drive_count_lbl, False, False, 0)
+        sidebar_box.pack_start(sb_hdr, False, False, 0)
+
+        sb_scroll = Gtk.ScrolledWindow()
+        sb_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.drive_listbox = Gtk.ListBox()
+        self.drive_listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.drive_listbox.get_style_context().add_class("disks-sidebar-list")
+        self.drive_listbox.connect("row-selected", self._on_drive_row_selected)
+        sb_scroll.add(self.drive_listbox)
+        sidebar_box.pack_start(sb_scroll, True, True, 0)
+
+        paned.pack1(sidebar_box, False, False)
+
+        # ---- Right Main Panel ----
+        right_scroll = Gtk.ScrolledWindow()
+        right_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        right_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        right_box.set_border_width(14)
+        right_scroll.add(right_box)
+        paned.pack2(right_scroll, True, True)
+
+        # 1. Drive Header Card
+        self.drive_card = MuaGlassCard(spacing=10)
+        self._build_drive_header_card(self.drive_card)
+        right_box.pack_start(self.drive_card, False, False, 0)
+
+        # 2. Interactive Cairo Proportional Partition Map Card
+        map_card = MuaGlassCard(spacing=8)
+        map_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        map_lbl = Gtk.Label(label="Volumes & Partition Map", xalign=0)
+        map_lbl.get_style_context().add_class("mua-section-title")
+        map_hdr.pack_start(map_lbl, True, True, 0)
+        self.map_summary_lbl = Gtk.Label(label="", xalign=1)
+        self.map_summary_lbl.get_style_context().add_class("mua-dim")
+        map_hdr.pack_end(self.map_summary_lbl, False, False, 0)
+        map_card.pack_start(map_hdr, False, False, 0)
+
+        self.partition_map = PartitionMapWidget(self.chameleon, self._on_segment_selected)
+        map_card.pack_start(self.partition_map, False, False, 0)
+        right_box.pack_start(map_card, False, False, 0)
+
+        # 3. Selected Partition Details & Actions Card
+        self.details_card = MuaGlassCard(spacing=10)
+        self._build_details_card(self.details_card)
+        right_box.pack_start(self.details_card, True, True, 0)
+
+        # ---- Bottom Lens Bar ----
+        self.lens_bar = MuaLensBar(
+            [
+                ("drives", "Drives & ISOs", "drive-harddisk-symbolic"),
+                ("loops", "Loop Images", "media-optical-symbolic"),
+                ("all", "All Devices", "computer-symbolic"),
+            ],
+            on_select=self._on_lens_changed,
+            show_labels=True,
+        )
+        self.win.set_lens_bar(self.lens_bar)
+        self.lens_bar.select("drives")
+
+    def _build_drive_header_card(self, card: MuaGlassCard):
+        top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+
+        self.drv_icon = Gtk.Image.new_from_icon_name("drive-harddisk-symbolic", Gtk.IconSize.DIALOG)
+        self.drv_icon.set_pixel_size(40)
+        top_row.pack_start(self.drv_icon, False, False, 0)
+
+        title_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        self.drv_model_lbl = Gtk.Label(label="Select a drive", xalign=0)
+        self.drv_model_lbl.get_style_context().add_class("mua-title")
+        self.drv_model_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        title_col.pack_start(self.drv_model_lbl, False, False, 0)
+
+        self.drv_sub_lbl = Gtk.Label(label="", xalign=0)
+        self.drv_sub_lbl.get_style_context().add_class("mua-subtitle")
+        self.drv_sub_lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+        title_col.pack_start(self.drv_sub_lbl, False, False, 0)
+        top_row.pack_start(title_col, True, True, 0)
+
+        # Action buttons
+        btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        btn_box.set_valign(Gtk.Align.CENTER)
+
+        self.btn_attach_iso = Gtk.Button(label="Attach ISO Image…")
+        self.btn_attach_iso.get_style_context().add_class("mua-btn")
+        self.btn_attach_iso.connect("clicked", lambda *_: self.on_attach_iso())
+        btn_box.pack_start(self.btn_attach_iso, False, False, 0)
+
+        self.btn_refresh = Gtk.Button(label="Refresh")
+        self.btn_refresh.get_style_context().add_class("mua-btn")
+        self.btn_refresh.connect("clicked", lambda *_: self.refresh_drives())
+        btn_box.pack_start(self.btn_refresh, False, False, 0)
+
+        self.btn_eject = Gtk.Button(label="Eject / Power Off")
+        self.btn_eject.get_style_context().add_class("mua-btn")
+        self.btn_eject.set_no_show_all(True)
+        self.btn_eject.connect("clicked", lambda *_: self.on_eject_drive())
+        btn_box.pack_start(self.btn_eject, False, False, 0)
+
+        top_row.pack_end(btn_box, False, False, 0)
+        card.pack_start(top_row, False, False, 0)
+
+        # Metadata spec strip
+        self.spec_flow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        card.pack_start(self.spec_flow, False, False, 0)
+
+    def _build_details_card(self, card: MuaGlassCard):
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.det_title_lbl = Gtk.Label(label="Volume Details", xalign=0)
+        self.det_title_lbl.get_style_context().add_class("mua-section-title")
+        hdr.pack_start(self.det_title_lbl, True, True, 0)
+
+        self.det_status_pill = Gtk.Label(label="")
+        self.det_status_pill.get_style_context().add_class("disks-pill")
+        self.det_status_pill.set_no_show_all(True)
+        hdr.pack_end(self.det_status_pill, False, False, 0)
+        card.pack_start(hdr, False, False, 0)
+
+        # Used / Available visual bar
+        self.usage_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        usage_top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.usage_left_lbl = Gtk.Label(label="", xalign=0)
+        self.usage_left_lbl.get_style_context().add_class("mua-dim")
+        self.usage_right_lbl = Gtk.Label(label="", xalign=1)
+        self.usage_right_lbl.get_style_context().add_class("mua-dim")
+        usage_top.pack_start(self.usage_left_lbl, True, True, 0)
+        usage_top.pack_end(self.usage_right_lbl, False, False, 0)
+        self.usage_box.pack_start(usage_top, False, False, 0)
+
+        self.usage_bar = Gtk.ProgressBar()
+        self.usage_bar.get_style_context().add_class("disks-usage")
+        self.usage_box.pack_start(self.usage_bar, False, False, 0)
+        self.usage_box.set_no_show_all(True)
+        card.pack_start(self.usage_box, False, False, 0)
+
+        # Key-value detail grid (2 columns of pairs)
+        self.kv_grid = Gtk.Grid()
+        self.kv_grid.set_row_spacing(6)
+        self.kv_grid.set_column_spacing(18)
+        self.kv_grid.set_margin_top(4)
+        self.kv_grid.set_margin_bottom(4)
+        card.pack_start(self.kv_grid, False, False, 0)
+
+        self._kv_labels: Dict[str, Gtk.Label] = {}
+        fields_layout = [
+            ("path", "Device Path", 0, 0),
+            ("size", "Size", 0, 2),
+            ("label", "Label", 1, 0),
+            ("fstype", "Filesystem", 1, 2),
+            ("mountpoint", "Mountpoint", 2, 0),
+            ("parttype", "Partition Type", 2, 2),
+            ("uuid", "UUID", 3, 0),
+        ]
+        for key, caption, row, col in fields_layout:
+            k_lbl = Gtk.Label(label=caption, xalign=0)
+            k_lbl.get_style_context().add_class("disks-kv-key")
+            v_lbl = Gtk.Label(label="—", xalign=0)
+            v_lbl.get_style_context().add_class("disks-kv-val")
+            if key in ("path", "uuid", "mountpoint"):
+                v_lbl.get_style_context().add_class("disks-mono")
+            v_lbl.set_selectable(True)
+            v_lbl.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+            v_lbl.set_hexpand(True)
+            self.kv_grid.attach(k_lbl, col, row, 1, 1)
+            span = 3 if key == "uuid" else 1
+            self.kv_grid.attach(v_lbl, col + 1, row, span, 1)
+            self._kv_labels[key] = v_lbl
+
+        sep = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+        sep.get_style_context().add_class("mua-sep")
+        card.pack_start(sep, False, False, 2)
+
+        # Partition Action Buttons
+        act_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        act_bar.set_margin_top(2)
+
+        self.btn_mount = Gtk.Button(label="Mount")
+        self.btn_mount.get_style_context().add_class("mua-btn-accent")
+        self.btn_mount.connect("clicked", lambda *_: self.on_toggle_mount())
+        act_bar.pack_start(self.btn_mount, False, False, 0)
+
+        self.btn_create = Gtk.Button(label="Create Partition…")
+        self.btn_create.get_style_context().add_class("mua-btn-accent")
+        self.btn_create.connect("clicked", lambda *_: self.on_create_partition())
+        act_bar.pack_start(self.btn_create, False, False, 0)
+
+        self.btn_label = Gtk.Button(label="Edit Label…")
+        self.btn_label.get_style_context().add_class("mua-btn")
+        self.btn_label.connect("clicked", lambda *_: self.on_edit_label())
+        act_bar.pack_start(self.btn_label, False, False, 0)
+
+        self.btn_resize = Gtk.Button(label="Resize…")
+        self.btn_resize.get_style_context().add_class("mua-btn")
+        self.btn_resize.connect("clicked", lambda *_: self.on_resize_partition())
+        act_bar.pack_start(self.btn_resize, False, False, 0)
+
+        self.btn_format = Gtk.Button(label="Format…")
+        self.btn_format.get_style_context().add_class("mua-btn")
+        self.btn_format.connect("clicked", lambda *_: self.on_format_partition())
+        act_bar.pack_start(self.btn_format, False, False, 0)
+
+        self.btn_delete = Gtk.Button(label="Delete…")
+        self.btn_delete.get_style_context().add_class("disks-btn-danger")
+        self.btn_delete.connect("clicked", lambda *_: self.on_delete_partition())
+        act_bar.pack_end(self.btn_delete, False, False, 0)
+
+        card.pack_end(act_bar, False, False, 0)
+
+    # ---- State Accessors ----
+
+    def _current_drive(self) -> Optional[DriveInfo]:
+        for d in self._filtered_drives:
+            if d.path == self._selected_drive_path:
+                return d
+        return self._filtered_drives[0] if self._filtered_drives else None
+
+    def _current_segment(self) -> Optional[SegmentInfo]:
+        drv = self._current_drive()
+        if not drv or not drv.segments:
+            return None
+        for s in drv.segments:
+            if s.segment_key == self._selected_segment_key:
+                return s
+        return drv.segments[0]
+
+    # ---- Async Execution & Refresh ----
+
+    def _set_busy(self, busy: bool, message: str = "Working…"):
+        self._busy = busy
+        if busy:
+            self.busy_lbl.set_text(message)
+            self.busy_spinner.start()
+            self.busy_box.show_all()
+        else:
+            self.busy_spinner.stop()
+            self.busy_box.hide()
+        self._update_action_sensitivity()
+
+    def _run_async(self, status_msg: str, fn: Callable[[], str], on_done: Optional[Callable[[], None]] = None):
+        if self._busy:
+            self.win.show_toast("Another disk operation is already in progress.")
+            return
+        self._set_busy(True, status_msg)
+
+        def _worker():
+            try:
+                result = fn()
+                GLib.idle_add(self._on_async_success, result, on_done)
+            except Exception as exc:
+                GLib.idle_add(self._on_async_error, str(exc))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_async_success(self, msg: str, on_done: Optional[Callable[[], None]]):
+        self._set_busy(False)
+        if msg:
+            self.win.show_toast(msg, duration_ms=3200)
+        if on_done:
+            on_done()
+        self.refresh_drives()
+        return False
+
+    def _on_async_error(self, err: str):
+        self._set_busy(False)
+        clean = err.strip().splitlines()[-1] if err.strip() else "Operation failed."
+        self.win.show_toast(f"Error: {clean}", duration_ms=4800)
+        return False
+
+    def refresh_drives(self, initial: bool = False):
+        def _worker():
+            drives = self.backend.discover_drives()
+            GLib.idle_add(self._apply_drives, drives, initial)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _apply_drives(self, drives: List[DriveInfo], initial: bool = False):
+        self._drives = drives
+        self._rebuild_sidebar()
+        if not initial and not self._busy:
+            pass
+        return False
+
+    def _on_lens_changed(self, lid: str):
+        self._active_lens = lid
+        self._rebuild_sidebar()
+
+    def _rebuild_sidebar(self):
+        if self._active_lens == "drives":
+            filtered = [d for d in self._drives if not d.is_snap_loop]
+        elif self._active_lens == "loops":
+            filtered = [d for d in self._drives if d.is_loop]
+        else:
+            filtered = list(self._drives)
+
+        self._filtered_drives = filtered
+        self.drive_count_lbl.set_text(str(len(filtered)))
+
+        for child in self.drive_listbox.get_children():
+            self.drive_listbox.remove(child)
+
+        target_row = None
+        for drv in filtered:
+            row = Gtk.ListBoxRow()
+            row.drive_path = drv.path
+
+            hb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            ico = Gtk.Image.new_from_icon_name(drv.icon_name, Gtk.IconSize.LARGE_TOOLBAR)
+            ico.set_pixel_size(26)
+            ico.set_valign(Gtk.Align.CENTER)
+            hb.pack_start(ico, False, False, 0)
+
+            vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            name_lbl = Gtk.Label(label=drv.display_name, xalign=0)
+            name_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            name_lbl.set_max_width_chars(20)
+            vb.pack_start(name_lbl, False, False, 0)
+
+            sub_parts = [format_bytes_si(drv.size), drv.interface_label]
+            if drv.smart_temp_c is not None:
+                sub_parts.append(f"{drv.smart_temp_c}°C")
+            sub_lbl = Gtk.Label(xalign=0)
+            sub_lbl.get_style_context().add_class("mua-dim")
+            sub_lbl.set_markup(f"<small>{GLib.markup_escape_text(' • '.join(sub_parts))}</small>")
+            sub_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            vb.pack_start(sub_lbl, False, False, 0)
+
+            hb.pack_start(vb, True, True, 0)
+            row.add(hb)
+            self.drive_listbox.add(row)
+
+            if drv.path == self._selected_drive_path:
+                target_row = row
+
+        self.drive_listbox.show_all()
+
+        if target_row is not None:
+            self.drive_listbox.select_row(target_row)
+        elif filtered:
+            first = self.drive_listbox.get_row_at_index(0)
+            if first is not None:
+                self.drive_listbox.select_row(first)
+        else:
+            self._selected_drive_path = None
+            self._selected_segment_key = None
+            self._render_selected_drive()
+
+    def _on_drive_row_selected(self, _lb, row):
+        if row is None:
+            return
+        new_path = getattr(row, "drive_path", None)
+        if new_path != self._selected_drive_path:
+            self._selected_drive_path = new_path
+            self._selected_segment_key = None
+        self._render_selected_drive()
+
+    def _on_segment_selected(self, seg: SegmentInfo):
+        self._selected_segment_key = seg.segment_key
+        self._render_selected_segment()
+
+    def _render_selected_drive(self):
+        drv = self._current_drive()
+        for child in self.spec_flow.get_children():
+            self.spec_flow.remove(child)
+
+        if drv is None:
+            self.drv_model_lbl.set_text("No Storage Devices")
+            self.drv_sub_lbl.set_text("Attach a drive or ISO image to manage partitions.")
+            self.btn_eject.hide()
+            self.map_summary_lbl.set_text("")
+            self.partition_map.set_segments([], None)
+            self._render_selected_segment()
+            return
+
+        self.drv_icon.set_from_icon_name(drv.icon_name, Gtk.IconSize.DIALOG)
+        self.drv_icon.set_pixel_size(40)
+        self.drv_model_lbl.set_text(drv.display_name)
+
+        sub_info = drv.path
+        if drv.is_loop and drv.backing_file:
+            sub_info = f"{drv.path}  ←  {drv.backing_file}"
+        elif drv.serial:
+            sub_info = f"{drv.path}  •  S/N: {drv.serial}"
+        self.drv_sub_lbl.set_text(sub_info)
+
+        # Spec pills
+        self._add_pill(f"{format_bytes(drv.size)} ({format_bytes_si(drv.size)})")
+        self._add_pill(drv.interface_label)
+        self._add_pill(f"Table: {drv.pttype_label}")
+        if drv.smart_status:
+            smart_txt = f"SMART: {drv.smart_status}"
+            if drv.smart_temp_c is not None:
+                smart_txt += f" • {drv.smart_temp_c}°C"
+            cls = "disks-pill-danger" if drv.smart_failing else "disks-pill-ok"
+            self._add_pill(smart_txt, cls)
+        elif drv.removable:
+            self._add_pill("Removable", "disks-pill-ok")
+        self.spec_flow.show_all()
+
+        # Eject / Power Off / Detach Loop visibility
+        if drv.is_loop and not drv.is_snap_loop:
+            self.btn_eject.set_label("Detach ISO")
+            self.btn_eject.show()
+        elif drv.removable or drv.ejectable or drv.can_power_off:
+            self.btn_eject.set_label("Eject" if drv.ejectable else "Power Off")
+            self.btn_eject.show()
+        else:
+            self.btn_eject.hide()
+
+        # Partition map summary
+        n_parts = sum(1 for s in drv.segments if s.kind != "free")
+        free_bytes = sum(s.size for s in drv.segments if s.kind == "free")
+        summary = f"{n_parts} volume{'s' if n_parts != 1 else ''}"
+        if free_bytes >= MIN_FREE_GAP_BYTES:
+            summary += f"  •  {format_bytes(free_bytes)} unallocated"
+        self.map_summary_lbl.set_text(summary)
+
+        # Preserve or pick default segment
+        seg = self._current_segment()
+        self._selected_segment_key = seg.segment_key if seg else None
+        self.partition_map.set_segments(drv.segments, self._selected_segment_key)
+        self._render_selected_segment()
+
+    def _add_pill(self, text: str, css_class: str = "disks-pill"):
+        lbl = Gtk.Label(label=text)
+        lbl.get_style_context().add_class(css_class)
+        self.spec_flow.pack_start(lbl, False, False, 0)
+
+    def _render_selected_segment(self):
+        seg = self._current_segment()
+        drv = self._current_drive()
+
+        if seg is None or drv is None:
+            self.det_title_lbl.set_text("Volume Details")
+            self.det_status_pill.hide()
+            self.usage_box.hide()
+            for lbl in self._kv_labels.values():
+                lbl.set_text("—")
+            self._update_action_sensitivity()
+            return
+
+        if seg.kind == "free":
+            self.det_title_lbl.set_text("Unallocated Free Space")
+            self._set_status_pill("Available", "disks-pill")
+            self.usage_box.hide()
+            self._kv_labels["path"].set_text(f"{drv.path} (offset {format_bytes(seg.offset)})")
+            self._kv_labels["size"].set_text(f"{format_bytes(seg.size)} ({format_bytes_si(seg.size)})")
+            self._kv_labels["label"].set_text("—")
+            self._kv_labels["fstype"].set_text("Unallocated")
+            self._kv_labels["mountpoint"].set_text("Not formatted")
+            self._kv_labels["parttype"].set_text("Free Space Region")
+            self._kv_labels["uuid"].set_text("—")
+        else:
+            self.det_title_lbl.set_text(f"{seg.display_title} — Volume Details")
+            if is_protected_mount(seg.mountpoints or seg.mountpoint):
+                self._set_status_pill("System Mounted", "disks-pill-warn")
+            elif seg.is_mounted:
+                self._set_status_pill("Mounted", "disks-pill-ok")
+            else:
+                self._set_status_pill("Unmounted", "disks-pill")
+
+            if seg.fsuse_pct is not None and seg.fsused is not None:
+                self.usage_bar.set_fraction(max(0.0, min(1.0, seg.fsuse_pct / 100.0)))
+                self.usage_left_lbl.set_text(
+                    f"Used: {format_bytes(seg.fsused)} ({seg.fsuse_pct:.0f}%)"
+                )
+                avail_str = format_bytes(seg.fsavail) if seg.fsavail is not None else "—"
+                self.usage_right_lbl.set_text(f"Available: {avail_str} of {format_bytes(seg.size)}")
+                self.usage_box.show_all()
+            else:
+                self.usage_box.hide()
+
+            self._kv_labels["path"].set_text(seg.path or "—")
+            self._kv_labels["size"].set_text(f"{format_bytes(seg.size)} ({format_bytes_si(seg.size)})")
+            self._kv_labels["label"].set_text(seg.label or "(No label)")
+            self._kv_labels["fstype"].set_text(seg.fstype.upper() if seg.fstype else "None / Raw")
+            self._kv_labels["mountpoint"].set_text(
+                ", ".join(seg.mountpoints) if seg.mountpoints else (seg.mountpoint or "Not mounted")
+            )
+            self._kv_labels["parttype"].set_text(seg.parttypename or ("Whole Disk" if seg.kind == "whole" else "Partition"))
+            self._kv_labels["uuid"].set_text(seg.uuid or "—")
+
+        self._update_action_sensitivity()
+
+    def _set_status_pill(self, text: str, css_class: str):
+        sc = self.det_status_pill.get_style_context()
+        for cls in ("disks-pill", "disks-pill-ok", "disks-pill-warn", "disks-pill-danger"):
+            sc.remove_class(cls)
+        sc.add_class(css_class)
+        self.det_status_pill.set_text(text)
+        self.det_status_pill.show()
+
+    def _update_action_sensitivity(self):
+        drv = self._current_drive()
+        seg = self._current_segment()
+        if self._busy or drv is None or seg is None:
+            for b in (self.btn_mount, self.btn_create, self.btn_label, self.btn_resize, self.btn_format, self.btn_delete, self.btn_eject):
+                b.set_sensitive(False)
+            return
+
+        self.btn_eject.set_sensitive(True)
+        is_free = seg.kind == "free"
+        is_ro_loop = drv.is_loop and (drv.is_snap_loop or seg.read_only)
+
+        # Mount / Unmount
+        self.btn_mount.set_visible(not is_free)
+        if not is_free:
+            self.btn_mount.set_label("Unmount" if seg.is_mounted else "Mount")
+            can_toggle = seg.has_filesystem and not (seg.is_mounted and is_root_mount(seg.mountpoints or seg.mountpoint))
+            self.btn_mount.set_sensitive(can_toggle)
+
+        # Create Partition (for unallocated space or unpartitioned whole non-loop disk)
+        can_create = (is_free and not drv.is_loop) or (seg.kind == "whole" and not drv.is_loop and not drv.has_partition_table)
+        self.btn_create.set_visible(can_create)
+        self.btn_create.set_sensitive(can_create)
+
+        # Edit Label
+        self.btn_label.set_visible(not is_free)
+        self.btn_label.set_sensitive((not is_free) and seg.has_filesystem and not is_ro_loop)
+
+        # Resize
+        self.btn_resize.set_visible(not is_free)
+        self.btn_resize.set_sensitive((not is_free) and seg.is_partition and not drv.is_loop)
+
+        # Format
+        self.btn_format.set_visible(not is_free)
+        self.btn_format.set_sensitive((not is_free) and not is_ro_loop)
+
+        # Delete
+        self.btn_delete.set_visible(not is_free and seg.is_partition)
+        self.btn_delete.set_sensitive((not is_free) and seg.is_partition and not drv.is_loop)
+
+    # -----------------------------------------------------------------------
+    # User Actions & Modal Dialogs
+    # -----------------------------------------------------------------------
+
+    def on_attach_iso(self):
+        chooser = Gtk.FileChooserDialog(
+            title="Attach ISO Disk Image",
+            parent=self.win,
+            action=Gtk.FileChooserAction.OPEN,
+        )
+        chooser.add_buttons(
+            Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
+            "Attach", Gtk.ResponseType.OK,
+        )
+        flt = Gtk.FileFilter()
+        flt.set_name("Disk Images (*.iso, *.img)")
+        flt.add_pattern("*.iso")
+        flt.add_pattern("*.ISO")
+        flt.add_pattern("*.img")
+        flt.add_pattern("*.IMG")
+        chooser.add_filter(flt)
+
+        flt_all = Gtk.FileFilter()
+        flt_all.set_name("All Files")
+        flt_all.add_pattern("*")
+        chooser.add_filter(flt_all)
+
+        resp = chooser.run()
+        iso_path = chooser.get_filename() if resp == Gtk.ResponseType.OK else None
+        chooser.destroy()
+
+        if iso_path:
+            self._run_async(
+                f"Attaching {os.path.basename(iso_path)}…",
+                lambda: self.backend.attach_iso(iso_path),
+            )
+
+    def on_eject_drive(self):
+        drv = self._current_drive()
+        if drv is None:
+            return
+        if drv.is_loop:
+            self._run_async(
+                f"Detaching {drv.display_name}…",
+                lambda: self.backend.eject_or_power_off(drv),
+            )
+            return
+
+        action_name = "Eject" if drv.ejectable else "Power Off"
+        MuaDialog(
+            self.win,
+            self.chameleon,
+            f"{action_name} {drv.display_name}?",
+            f"All mounted volumes on {drv.path} will be unmounted before safely stopping the device.",
+            [
+                ("Cancel", "window-close-symbolic", None),
+                (
+                    action_name,
+                    "media-eject-symbolic",
+                    lambda: self._run_async(
+                        f"Stopping {drv.display_name}…",
+                        lambda: self.backend.eject_or_power_off(drv),
+                    ),
+                ),
+            ],
+        )
+
+    def on_toggle_mount(self):
+        seg = self._current_segment()
+        if seg is None or seg.kind == "free":
+            return
+        if seg.is_mounted:
+            if is_root_mount(seg.mountpoints or seg.mountpoint):
+                self.win.show_toast("Cannot unmount the active root (/) filesystem.", duration_ms=3500)
+                return
+            self._run_async(f"Unmounting {seg.path}…", lambda: self.backend.unmount_device(seg.path))
+        else:
+            self._run_async(f"Mounting {seg.path}…", lambda: self.backend.mount_device(seg.path))
+
+    def on_edit_label(self):
+        seg = self._current_segment()
+        if seg is None or seg.kind == "free" or not seg.has_filesystem:
+            return
+
+        entry = Gtk.Entry()
+        entry.set_text(seg.label or "")
+        entry.set_placeholder_text("Enter new volume label…")
+        entry.get_style_context().add_class("disks-entry")
+
+        def _apply():
+            new_lbl = entry.get_text().strip()
+            dlg.destroy()
+            self._run_async(
+                f"Updating label on {seg.path}…",
+                lambda: self.backend.set_label(seg, new_lbl),
+            )
+
+        dlg = MuaFormDialog(
+            self.win,
+            title="Edit Filesystem Label",
+            subtitle=f"Change the volume label for {seg.path} ({seg.fstype.upper()}).",
+            width=440,
+            confirm_label="Save Label",
+            on_confirm=_apply,
+        )
+        lbl = Gtk.Label(label="Volume Label", xalign=0)
+        lbl.get_style_context().add_class("disks-kv-key")
+        dlg.body.pack_start(lbl, False, False, 0)
+        dlg.body.pack_start(entry, False, False, 0)
+        entry.connect("activate", lambda *_: _apply())
+        dlg.show_all()
+        entry.grab_focus()
+
+    def on_format_partition(self):
+        seg = self._current_segment()
+        if seg is None or seg.kind == "free":
+            return
+
+        if is_protected_mount(seg.mountpoints or seg.mountpoint):
+            MuaDialog(
+                self.win,
+                self.chameleon,
+                "Format Blocked — System Volume",
+                f"{seg.path} is currently mounted at {seg.mountpoint}.\n"
+                "Formatting an active system partition is blocked to prevent data loss.",
+                [("Close", "window-close-symbolic", None)],
+            )
+            return
+
+        label_entry = Gtk.Entry()
+        label_entry.set_text(seg.label or "")
+        label_entry.set_placeholder_text("Optional volume name")
+        label_entry.get_style_context().add_class("disks-entry")
+
+        fs_combo = Gtk.ComboBoxText()
+        for fsid, fslabel in FILESYSTEM_CHOICES:
+            fs_combo.append(fsid, fslabel)
+        fs_combo.set_active_id(seg.fstype if any(f[0] == seg.fstype for f in FILESYSTEM_CHOICES) else "ext4")
+
+        quick_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        q_vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        q_vb.pack_start(Gtk.Label(label="Quick Erase", xalign=0), False, False, 0)
+        q_sub = Gtk.Label(xalign=0)
+        q_sub.get_style_context().add_class("mua-dim")
+        q_sub.set_markup("<small>Disable to overwrite existing data with zeros (slower)</small>")
+        q_vb.pack_start(q_sub, False, False, 0)
+        quick_row.pack_start(q_vb, True, True, 0)
+        quick_sw = Gtk.Switch()
+        quick_sw.set_active(True)
+        quick_sw.set_valign(Gtk.Align.CENTER)
+        quick_sw.get_style_context().add_class("mua-switch")
+        quick_row.pack_end(quick_sw, False, False, 0)
+
+        confirm_chk = Gtk.CheckButton(
+            label=f"I understand all data on {seg.path} ({format_bytes(seg.size)}) will be permanently erased."
+        )
+
+        def _apply():
+            if not confirm_chk.get_active():
+                self.win.show_toast("Please check the safety confirmation box first.")
+                return
+            fstype = fs_combo.get_active_id() or "ext4"
+            new_lbl = label_entry.get_text().strip()
+            quick = quick_sw.get_active()
+            dlg.destroy()
+            self._run_async(
+                f"Formatting {seg.path} as {fstype.upper()}…",
+                lambda: self.backend.format_partition(seg, fstype, new_lbl, quick_erase=quick),
+            )
+
+        dlg = MuaFormDialog(
+            self.win,
+            title="Format Partition",
+            subtitle=f"Prepare a new filesystem on {seg.path} ({format_bytes(seg.size)}).",
+            width=500,
+            confirm_label="Format Volume",
+            danger=True,
+            on_confirm=_apply,
+        )
+
+        warn = Gtk.Label(xalign=0)
+        warn.set_line_wrap(True)
+        warn.get_style_context().add_class("disks-warning-box")
+        warn.set_markup(
+            f"<b>Warning:</b> Formatting <b>{GLib.markup_escape_text(seg.path)}</b> destroys all files on this volume."
+        )
+        dlg.body.pack_start(warn, False, False, 0)
+
+        l1 = Gtk.Label(label="Volume Label", xalign=0)
+        l1.get_style_context().add_class("disks-kv-key")
+        dlg.body.pack_start(l1, False, False, 0)
+        dlg.body.pack_start(label_entry, False, False, 0)
+
+        l2 = Gtk.Label(label="Filesystem Type", xalign=0)
+        l2.get_style_context().add_class("disks-kv-key")
+        dlg.body.pack_start(l2, False, False, 0)
+        dlg.body.pack_start(fs_combo, False, False, 0)
+
+        dlg.body.pack_start(quick_row, False, False, 4)
+        dlg.body.pack_start(confirm_chk, False, False, 4)
+
+        dlg.confirm_btn.set_sensitive(False)
+        confirm_chk.connect("toggled", lambda cb: dlg.confirm_btn.set_sensitive(cb.get_active()))
+        dlg.show_all()
+
+    def on_create_partition(self):
+        drv = self._current_drive()
+        seg = self._current_segment()
+        if drv is None or seg is None:
+            return
+        if drv.is_loop:
+            self.win.show_toast("Cannot create partitions on a loop image.")
+            return
+
+        if seg.kind == "free":
+            region_offset = seg.offset
+            region_size = seg.size
+        elif seg.kind == "whole" and not drv.has_partition_table:
+            region_offset = MIB
+            region_size = max(MIB, drv.size - 2 * MIB)
+        else:
+            self.win.show_toast("Select an unallocated free space region on the partition map first.")
+            return
+
+        max_mib = max(1, region_size // MIB)
+        min_mib = min(16, max_mib)
+
+        size_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, min_mib, max_mib, 1)
+        size_scale.set_draw_value(False)
+        size_scale.set_value(max_mib)
+        size_scale.get_style_context().add_class("mua-slider")
+
+        size_spin = Gtk.SpinButton.new_with_range(min_mib, max_mib, 16)
+        size_spin.set_value(max_mib)
+
+        size_preview = Gtk.Label(label=f"{format_bytes(max_mib * MIB)}", xalign=1)
+        size_preview.get_style_context().add_class("mua-dim")
+
+        syncing = [False]
+
+        def _from_scale(sc):
+            if syncing[0]:
+                return
+            syncing[0] = True
+            v = int(round(sc.get_value()))
+            size_spin.set_value(v)
+            size_preview.set_text(format_bytes(v * MIB))
+            syncing[0] = False
+
+        def _from_spin(sp):
+            if syncing[0]:
+                return
+            syncing[0] = True
+            v = int(round(sp.get_value()))
+            size_scale.set_value(v)
+            size_preview.set_text(format_bytes(v * MIB))
+            syncing[0] = False
+
+        size_scale.connect("value-changed", _from_scale)
+        size_spin.connect("value-changed", _from_spin)
+
+        label_entry = Gtk.Entry()
+        label_entry.set_placeholder_text("Optional volume label")
+        label_entry.get_style_context().add_class("disks-entry")
+
+        fs_combo = Gtk.ComboBoxText()
+        for fsid, fslabel in FILESYSTEM_CHOICES:
+            fs_combo.append(fsid, fslabel)
+        fs_combo.set_active_id("ext4")
+
+        def _apply():
+            chosen_bytes = int(round(size_spin.get_value())) * MIB
+            fstype = fs_combo.get_active_id() or "ext4"
+            lbl_txt = label_entry.get_text().strip()
+            dlg.destroy()
+            self._run_async(
+                f"Creating {format_bytes(chosen_bytes)} {fstype.upper()} partition…",
+                lambda: self.backend.create_partition(drv, region_offset, chosen_bytes, fstype, lbl_txt),
+            )
+
+        dlg = MuaFormDialog(
+            self.win,
+            title="Create Partition",
+            subtitle=f"Allocate a new partition on {drv.path} (available: {format_bytes(region_size)}).",
+            width=500,
+            confirm_label="Create Partition",
+            on_confirm=_apply,
+        )
+
+        sz_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        l_sz = Gtk.Label(label="Partition Size (MiB)", xalign=0)
+        l_sz.get_style_context().add_class("disks-kv-key")
+        sz_hdr.pack_start(l_sz, True, True, 0)
+        sz_hdr.pack_end(size_preview, False, False, 0)
+        dlg.body.pack_start(sz_hdr, False, False, 0)
+
+        sz_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        sz_row.pack_start(size_scale, True, True, 0)
+        sz_row.pack_end(size_spin, False, False, 0)
+        dlg.body.pack_start(sz_row, False, False, 0)
+
+        l1 = Gtk.Label(label="Volume Label", xalign=0)
+        l1.get_style_context().add_class("disks-kv-key")
+        dlg.body.pack_start(l1, False, False, 0)
+        dlg.body.pack_start(label_entry, False, False, 0)
+
+        l2 = Gtk.Label(label="Filesystem Type", xalign=0)
+        l2.get_style_context().add_class("disks-kv-key")
+        dlg.body.pack_start(l2, False, False, 0)
+        dlg.body.pack_start(fs_combo, False, False, 0)
+
+        dlg.show_all()
+
+    def on_resize_partition(self):
+        drv = self._current_drive()
+        seg = self._current_segment()
+        if drv is None or seg is None or not seg.is_partition:
+            return
+
+        if is_root_mount(seg.mountpoints or seg.mountpoint):
+            MuaDialog(
+                self.win,
+                self.chameleon,
+                "Resize Blocked — Active Root Partition",
+                f"{seg.path} is currently mounted as the active root (/) filesystem.\n"
+                "Boot from a live USB environment to resize your root partition safely.",
+                [("Close", "window-close-symbolic", None)],
+            )
+            return
+
+        # Compute maximum available size (current size + immediately following unallocated gap)
+        following_free = 0
+        for idx, s in enumerate(drv.segments):
+            if s.segment_key == seg.segment_key:
+                if idx + 1 < len(drv.segments) and drv.segments[idx + 1].kind == "free":
+                    following_free = drv.segments[idx + 1].size
+                break
+
+        cur_mib = max(1, seg.size // MIB)
+        max_mib = max(cur_mib, (seg.size + following_free) // MIB)
+        if seg.fsused is not None and seg.fsused > 0:
+            # Used space + 64 MiB safety headroom
+            min_mib = min(cur_mib, max(16, (seg.fsused // MIB) + 64))
+        else:
+            min_mib = min(cur_mib, 16)
+
+        if max_mib <= min_mib:
+            self.win.show_toast("This partition cannot be shrunk or expanded further.", duration_ms=3500)
+            return
+
+        size_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, min_mib, max_mib, 1)
+        size_scale.set_draw_value(False)
+        size_scale.set_value(cur_mib)
+        size_scale.get_style_context().add_class("mua-slider")
+
+        size_spin = Gtk.SpinButton.new_with_range(min_mib, max_mib, 16)
+        size_spin.set_value(cur_mib)
+
+        unit_combo = Gtk.ComboBoxText()
+        unit_combo.append("mib", "MiB")
+        unit_combo.append("gib", "GiB")
+        unit_combo.set_active_id("mib")
+
+        delta_lbl = Gtk.Label(label=f"New size: {format_bytes(cur_mib * MIB)} (no change)", xalign=0)
+        delta_lbl.get_style_context().add_class("mua-dim")
+
+        syncing = [False]
+
+        def _update_preview(mib_val: int):
+            diff = (mib_val - cur_mib) * MIB
+            if diff > 0:
+                delta_lbl.set_text(f"New size: {format_bytes(mib_val * MIB)} (+{format_bytes(diff)} expand)")
+            elif diff < 0:
+                delta_lbl.set_text(f"New size: {format_bytes(mib_val * MIB)} (-{format_bytes(abs(diff))} shrink)")
+            else:
+                delta_lbl.set_text(f"New size: {format_bytes(mib_val * MIB)} (no change)")
+
+        def _from_scale(sc):
+            if syncing[0]:
+                return
+            syncing[0] = True
+            mib_v = int(round(sc.get_value()))
+            if unit_combo.get_active_id() == "gib":
+                size_spin.set_value(round(mib_v / 1024.0, 2))
+            else:
+                size_spin.set_value(mib_v)
+            _update_preview(mib_v)
+            syncing[0] = False
+
+        def _from_spin(sp):
+            if syncing[0]:
+                return
+            syncing[0] = True
+            if unit_combo.get_active_id() == "gib":
+                mib_v = int(round(sp.get_value() * 1024.0))
+            else:
+                mib_v = int(round(sp.get_value()))
+            mib_v = max(min_mib, min(max_mib, mib_v))
+            size_scale.set_value(mib_v)
+            _update_preview(mib_v)
+            syncing[0] = False
+
+        def _on_unit_changed(_cb):
+            syncing[0] = True
+            mib_v = int(round(size_scale.get_value()))
+            if unit_combo.get_active_id() == "gib":
+                size_spin.set_digits(2)
+                size_spin.set_range(round(min_mib / 1024.0, 2), round(max_mib / 1024.0, 2))
+                size_spin.set_increments(0.25, 1.0)
+                size_spin.set_value(round(mib_v / 1024.0, 2))
+            else:
+                size_spin.set_digits(0)
+                size_spin.set_range(min_mib, max_mib)
+                size_spin.set_increments(16, 256)
+                size_spin.set_value(mib_v)
+            syncing[0] = False
+
+        size_scale.connect("value-changed", _from_scale)
+        size_spin.connect("value-changed", _from_spin)
+        unit_combo.connect("changed", _on_unit_changed)
+
+        def _apply():
+            target_mib = int(round(size_scale.get_value()))
+            target_bytes = target_mib * MIB
+            dlg.destroy()
+            self._run_async(
+                f"Resizing {seg.path} to {format_bytes(target_bytes)}…",
+                lambda: self.backend.resize_partition(drv, seg, target_bytes),
+            )
+
+        dlg = MuaFormDialog(
+            self.win,
+            title="Resize Partition",
+            subtitle=f"Adjust the size of {seg.path} ({seg.fstype.upper() or 'Raw'}).",
+            width=520,
+            confirm_label="Resize",
+            on_confirm=_apply,
+        )
+
+        # Stats summary row
+        stats = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        for cap, val in (
+            ("Current", format_bytes(seg.size)),
+            ("Minimum", format_bytes(min_mib * MIB)),
+            ("Maximum", format_bytes(max_mib * MIB)),
+        ):
+            pill = Gtk.Label(label=f"{cap}: {val}")
+            pill.get_style_context().add_class("disks-pill")
+            stats.pack_start(pill, False, False, 0)
+        dlg.body.pack_start(stats, False, False, 2)
+
+        sz_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        sz_row.pack_start(size_scale, True, True, 0)
+        sz_row.pack_start(size_spin, False, False, 0)
+        sz_row.pack_start(unit_combo, False, False, 0)
+        dlg.body.pack_start(sz_row, False, False, 4)
+
+        dlg.body.pack_start(delta_lbl, False, False, 0)
+
+        note = Gtk.Label(xalign=0)
+        note.set_line_wrap(True)
+        note.get_style_context().add_class("mua-dim")
+        note.set_markup(
+            "<small>Back up important data before resizing. The partition may be unmounted automatically during resize.</small>"
+        )
+        dlg.body.pack_start(note, False, False, 2)
+        dlg.show_all()
+
+    def on_delete_partition(self):
+        seg = self._current_segment()
+        if seg is None or not seg.is_partition:
+            return
+
+        if is_delete_blocked_mount(seg.mountpoints or seg.mountpoint):
+            MuaDialog(
+                self.win,
+                self.chameleon,
+                "Delete Blocked — Protected System Volume",
+                f"{seg.path} is currently mounted at {seg.mountpoint}.\n"
+                "Deleting /, /boot, /boot/efi, or /home while mounted is blocked for safety.",
+                [("Close", "window-close-symbolic", None)],
+            )
+            return
+
+        MuaDialog(
+            self.win,
+            self.chameleon,
+            f"Delete Partition {seg.path}?",
+            f"This will permanently remove {seg.display_title} ({seg.path}, {format_bytes(seg.size)}) "
+            f"and destroy all data stored on it. This action cannot be undone.",
+            [
+                ("Cancel", "window-close-symbolic", None),
+                (
+                    "Delete Partition",
+                    "user-trash-symbolic",
+                    lambda: self._run_async(
+                        f"Deleting {seg.path}…",
+                        lambda: self.backend.delete_partition(seg),
+                    ),
+                ),
+            ],
+        )
+
+
+def main():
+    app = UnityDisksApp()
+    sys.exit(app.run(sys.argv))
+
+
+if __name__ == "__main__":
+    main()

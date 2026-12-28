@@ -1,0 +1,2245 @@
+#!/usr/bin/env python3
+"""
+Network & Bluetooth — Modern Unity App (MUA)
+GPU Chameleon Blurred Glass Network & Bluetooth Manager:
+  - Lens 1 (Wi-Fi & Network): Wi-Fi radio switch, rescan, live Wi-Fi list with
+    signal/security/connected badges, password connect modal, hidden network
+    connect, saved connections manager (forget/connect), wired/tether/VPN
+    active interfaces panel (IPv4, Gateway, DNS, MAC, Link Speed), and
+    Wi-Fi Hotspot toggle.
+  - Lens 2 (Bluetooth Devices): Native system D-Bus BlueZ 5 integration with
+    Adapter Power, Discoverable, Start/Stop Discovery, built-in org.bluez.Agent1
+    pairing confirmation/PIN GUI dialog, Paired & Nearby device lists with
+    device-type icons, RSSI, Battery % (BlueZ Battery1 / UPower), and
+    Pair / Trust / Connect / Disconnect / Forget actions.
+  - Lens 3 (Details & Status): Live interface table (IPs, MAC, Rx/Tx totals),
+    Route & DNS summary, and interactive Ping quick-check.
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+
+for _p in ("/opt/unity-7.8/lib/mua", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mua")):
+    if os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango
+
+from mua import (
+    MuaApplication,
+    MuaDialog,
+    MuaGlassCard,
+    MuaLensBar,
+    MuaSearchBar,
+    MuaSectionHeader,
+    MuaWindow,
+)
+
+BLUEZ_BUS = "org.bluez"
+AGENT_PATH = "/org/unity78/ConnectivityAgent"
+AGENT_CAPABILITY = "KeyboardDisplay"
+
+AGENT_INTROSPECTION_XML = """
+<node>
+  <interface name="org.bluez.Agent1">
+    <method name="Release"/>
+    <method name="RequestPinCode">
+      <arg type="o" name="device" direction="in"/>
+      <arg type="s" name="pincode" direction="out"/>
+    </method>
+    <method name="DisplayPinCode">
+      <arg type="o" name="device" direction="in"/>
+      <arg type="s" name="pincode" direction="in"/>
+    </method>
+    <method name="RequestPasskey">
+      <arg type="o" name="device" direction="in"/>
+      <arg type="u" name="passkey" direction="out"/>
+    </method>
+    <method name="DisplayPasskey">
+      <arg type="o" name="device" direction="in"/>
+      <arg type="u" name="passkey" direction="in"/>
+      <arg type="q" name="entered" direction="in"/>
+    </method>
+    <method name="RequestConfirmation">
+      <arg type="o" name="device" direction="in"/>
+      <arg type="u" name="passkey" direction="in"/>
+    </method>
+    <method name="RequestAuthorization">
+      <arg type="o" name="device" direction="in"/>
+    </method>
+    <method name="AuthorizeService">
+      <arg type="o" name="device" direction="in"/>
+      <arg type="s" name="uuid" direction="in"/>
+    </method>
+    <method name="Cancel"/>
+  </interface>
+</node>
+"""
+
+APP_CSS = b"""
+.conn-badge-green {
+    background-color: rgba(46, 184, 92, 0.28);
+    border: 1px solid rgba(72, 224, 122, 0.55);
+    border-radius: 10px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 600;
+    color: #B8FFD0;
+}
+.conn-badge-amber {
+    background-color: rgba(233, 148, 32, 0.28);
+    border: 1px solid rgba(255, 190, 90, 0.50);
+    border-radius: 10px;
+    padding: 2px 8px;
+    font-size: 11px;
+    color: #FFE4B5;
+}
+.conn-badge-dim {
+    background-color: rgba(255, 255, 255, 0.10);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    border-radius: 10px;
+    padding: 2px 8px;
+    font-size: 11px;
+    color: rgba(255, 255, 255, 0.85);
+}
+.conn-row-card {
+    background-color: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    border-radius: 6px;
+    padding: 8px 12px;
+}
+.conn-row-card:hover {
+    background-color: rgba(255, 255, 255, 0.10);
+    border-color: rgba(255, 255, 255, 0.24);
+}
+.conn-row-connected {
+    background-color: rgba(46, 184, 92, 0.12);
+    border-color: rgba(72, 224, 122, 0.36);
+}
+.conn-mono {
+    font-family: "Ubuntu Mono", monospace;
+    font-size: 12px;
+}
+.conn-passkey {
+    font-family: "Ubuntu Mono", monospace;
+    font-size: 28px;
+    font-weight: 700;
+    letter-spacing: 6px;
+    color: #FFFFFF;
+}
+.conn-btn-danger {
+    background-image: none;
+    background-color: rgba(205, 48, 48, 0.28);
+    border: 1px solid rgba(240, 100, 100, 0.48);
+    border-radius: 3px;
+    padding: 5px 11px;
+    color: #FFD6D6;
+}
+.conn-btn-danger:hover {
+    background-color: rgba(220, 56, 56, 0.56);
+    border-color: rgba(255, 140, 140, 0.78);
+    color: #FFFFFF;
+}
+"""
+
+
+def _install_app_css():
+    prov = Gtk.CssProvider()
+    prov.load_from_data(APP_CSS)
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 5
+    )
+
+
+def _run_cmd(args, timeout=12):
+    try:
+        p = subprocess.run(
+            args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return p.returncode, p.stdout.strip(), p.stderr.strip()
+    except FileNotFoundError:
+        return 127, "", f"Command not found: {args[0]}"
+    except subprocess.TimeoutExpired:
+        return 124, "", "Operation timed out"
+    except Exception as e:
+        return 1, "", str(e)
+
+
+def _split_nmcli_terse(line):
+    """Split nmcli -t line respecting backslash-escaped colons."""
+    parts = []
+    cur = []
+    esc = False
+    for ch in line:
+        if esc:
+            cur.append(ch)
+            esc = False
+        elif ch == "\\":
+            esc = True
+        elif ch == ":":
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    parts.append("".join(cur))
+    return parts
+
+
+def _fmt_bytes(n):
+    try:
+        val = float(n)
+    except Exception:
+        return "0 B"
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if val < 1024.0:
+            return f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B"
+        val /= 1024.0
+    return f"{val:.1f} PB"
+
+
+def _wifi_signal_icon(signal, secured=False):
+    if signal >= 75:
+        lvl = "excellent"
+    elif signal >= 50:
+        lvl = "good"
+    elif signal >= 25:
+        lvl = "ok"
+    elif signal > 0:
+        lvl = "weak"
+    else:
+        lvl = "none"
+    return f"network-wireless-signal-{lvl}-symbolic"
+
+
+def _bt_device_icon(icon_name, dev_class=0):
+    ic = (icon_name or "").lower()
+    if "headphone" in ic or "headset" in ic:
+        return "audio-headphones-symbolic"
+    if "audio" in ic or "speaker" in ic or "card" in ic:
+        return "audio-speakers-symbolic"
+    if "phone" in ic:
+        return "phone-symbolic"
+    if "keyboard" in ic:
+        return "input-keyboard-symbolic"
+    if "mouse" in ic:
+        return "input-mouse-symbolic"
+    if "gaming" in ic or "joystick" in ic or "gamepad" in ic:
+        return "input-gaming-symbolic"
+    if "computer" in ic:
+        return "computer-symbolic"
+    if "camera" in ic:
+        return "camera-photo-symbolic"
+    if "printer" in ic:
+        return "printer-symbolic"
+    # Fallback via Bluetooth Major Device Class bits (8..12)
+    major = (dev_class >> 8) & 0x1F
+    if major == 1:
+        return "computer-symbolic"
+    if major == 2:
+        return "phone-symbolic"
+    if major == 4:
+        return "audio-headphones-symbolic"
+    if major == 5:
+        minor = (dev_class >> 2) & 0x3F
+        if minor & 0x10:
+            return "input-keyboard-symbolic"
+        if minor & 0x20:
+            return "input-mouse-symbolic"
+        return "input-gaming-symbolic"
+    return "bluetooth-active-symbolic"
+
+
+def _make_badge(text, css_class="conn-badge-dim"):
+    lbl = Gtk.Label(label=text)
+    lbl.get_style_context().add_class(css_class)
+    lbl.set_valign(Gtk.Align.CENTER)
+    return lbl
+
+
+def _make_glass_modal(parent, chameleon, title, width=420, height=220):
+    """Create a frameless Chameleon glass modal dialog matching MUA aesthetics."""
+    dlg = Gtk.Window(type=Gtk.WindowType.TOPLEVEL, title=title)
+    dlg.set_transient_for(parent)
+    dlg.set_modal(True)
+    dlg.set_decorated(False)
+    dlg.set_position(Gtk.WindowPosition.CENTER_ON_PARENT)
+    dlg.set_default_size(width, height)
+    dlg.get_style_context().add_class("mua-window")
+    dlg.get_style_context().add_class("mua-dialog")
+
+    screen = dlg.get_screen()
+    vis = screen.get_rgba_visual()
+    if vis is not None:
+        dlg.set_visual(vis)
+    dlg.set_app_paintable(True)
+
+    from mua.theme import paint_mua_glass
+
+    def _on_draw(w, cr):
+        a = w.get_allocation()
+        paint_mua_glass(cr, a.width, a.height, chameleon, radius=10.0, draw_border=True)
+        return False
+
+    dlg.connect("draw", _on_draw)
+    return dlg
+
+
+# ---------------------------------------------------------------------------
+# BlueZ 5 D-Bus Agent1 (GUI PIN / Passkey / Confirmation)
+# ---------------------------------------------------------------------------
+class ConnectivityBluezAgent:
+    def __init__(self, bus, parent_win):
+        self.bus = bus
+        self.parent_win = parent_win
+        self.reg_id = 0
+        self._active_modal = None
+        self._node_info = Gio.DBusNodeInfo.new_for_xml(AGENT_INTROSPECTION_XML)
+        self._registered = False
+
+        try:
+            self.reg_id = self.bus.register_object(
+                AGENT_PATH,
+                self._node_info.interfaces[0],
+                self._on_method_call,
+                None,
+                None,
+            )
+            self._register()
+        except Exception as e:
+            sys.stderr.write(f"BlueZ agent init warning: {e}\n")
+
+    def _register(self):
+        try:
+            self.bus.call_sync(
+                BLUEZ_BUS,
+                "/org/bluez",
+                "org.bluez.AgentManager1",
+                "RegisterAgent",
+                GLib.Variant("(os)", (AGENT_PATH, AGENT_CAPABILITY)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                3000,
+                None,
+            )
+            self._registered = True
+        except GLib.Error as e:
+            if "AlreadyExists" in str(e):
+                self._registered = True
+        try:
+            self.bus.call_sync(
+                BLUEZ_BUS,
+                "/org/bluez",
+                "org.bluez.AgentManager1",
+                "RequestDefaultAgent",
+                GLib.Variant("(o)", (AGENT_PATH,)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                3000,
+                None,
+            )
+        except Exception:
+            pass
+
+    def unregister(self):
+        self._dismiss_modal()
+        if self._registered:
+            try:
+                self.bus.call_sync(
+                    BLUEZ_BUS,
+                    "/org/bluez",
+                    "org.bluez.AgentManager1",
+                    "UnregisterAgent",
+                    GLib.Variant("(o)", (AGENT_PATH,)),
+                    None,
+                    Gio.DBusCallFlags.NONE,
+                    2000,
+                    None,
+                )
+            except Exception:
+                pass
+            self._registered = False
+        if self.reg_id:
+            try:
+                self.bus.unregister_object(self.reg_id)
+            except Exception:
+                pass
+            self.reg_id = 0
+
+    def _dismiss_modal(self):
+        if self._active_modal is not None:
+            try:
+                self._active_modal.destroy()
+            except Exception:
+                pass
+            self._active_modal = None
+
+    def _device_label(self, dev_path):
+        try:
+            res = self.bus.call_sync(
+                BLUEZ_BUS,
+                dev_path,
+                "org.freedesktop.DBus.Properties",
+                "GetAll",
+                GLib.Variant("(s)", ("org.bluez.Device1",)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                1500,
+                None,
+            )
+            props = res.unpack()[0]
+            return props.get("Alias") or props.get("Name") or props.get("Address") or dev_path
+        except Exception:
+            return os.path.basename(dev_path)
+
+    def _on_method_call(self, _conn, _sender, _path, _iface, method, params, invocation):
+        if method == "Release":
+            self._dismiss_modal()
+            invocation.return_value(None)
+            return
+
+        if method == "Cancel":
+            self._dismiss_modal()
+            invocation.return_value(None)
+            return
+
+        if method == "AuthorizeService":
+            # Auto-authorize services for paired/trusted devices
+            invocation.return_value(None)
+            return
+
+        if method == "RequestAuthorization":
+            dev_path = params.unpack()[0]
+            name = self._device_label(dev_path)
+            self._show_confirm_dialog(
+                "Authorize Bluetooth Device",
+                f"Allow '{name}' to connect and pair with this computer?",
+                None,
+                invocation,
+            )
+            return
+
+        if method == "RequestConfirmation":
+            dev_path, passkey = params.unpack()
+            name = self._device_label(dev_path)
+            code = f"{int(passkey):06d}"
+            self._show_confirm_dialog(
+                "Confirm Bluetooth Pairing",
+                f"Confirm that this passkey is shown on '{name}':",
+                code,
+                invocation,
+            )
+            return
+
+        if method == "RequestPinCode":
+            dev_path = params.unpack()[0]
+            name = self._device_label(dev_path)
+            self._show_input_dialog(
+                "Enter Bluetooth PIN",
+                f"Enter the PIN code for '{name}':",
+                numeric_only=False,
+                invocation=invocation,
+            )
+            return
+
+        if method == "RequestPasskey":
+            dev_path = params.unpack()[0]
+            name = self._device_label(dev_path)
+            self._show_input_dialog(
+                "Enter Bluetooth Passkey",
+                f"Enter the 6-digit passkey for '{name}':",
+                numeric_only=True,
+                invocation=invocation,
+            )
+            return
+
+        if method in ("DisplayPasskey", "DisplayPinCode"):
+            unpacked = params.unpack()
+            dev_path = unpacked[0]
+            code = f"{int(unpacked[1]):06d}" if method == "DisplayPasskey" else str(unpacked[1])
+            name = self._device_label(dev_path)
+            self._show_display_dialog(name, code)
+            invocation.return_value(None)
+            return
+
+        invocation.return_dbus_error("org.bluez.Error.Rejected", f"Unsupported method {method}")
+
+    def _show_confirm_dialog(self, title, body, passkey_str, invocation):
+        self._dismiss_modal()
+        dlg = _make_glass_modal(self.parent_win, self.parent_win.chameleon, title, width=440, height=220)
+        self._active_modal = dlg
+        done = {"answered": False}
+
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        vb.set_margin_top(20)
+        vb.set_margin_bottom(18)
+        vb.set_margin_start(22)
+        vb.set_margin_end(22)
+
+        t = Gtk.Label(label=title, xalign=0)
+        t.get_style_context().add_class("mua-title")
+        vb.pack_start(t, False, False, 0)
+
+        msg = Gtk.Label(label=body, xalign=0)
+        msg.set_line_wrap(True)
+        vb.pack_start(msg, False, False, 0)
+
+        if passkey_str:
+            pk = Gtk.Label(label=passkey_str)
+            pk.get_style_context().add_class("conn-passkey")
+            pk.set_margin_top(6)
+            pk.set_margin_bottom(6)
+            vb.pack_start(pk, False, False, 0)
+
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        row.set_halign(Gtk.Align.END)
+
+        btn_reject = Gtk.Button(label="Cancel")
+        btn_reject.get_style_context().add_class("mua-btn")
+        btn_confirm = Gtk.Button(label="Pair & Confirm")
+        btn_confirm.get_style_context().add_class("mua-btn")
+        btn_confirm.get_style_context().add_class("mua-btn-accent")
+
+        def _finish(ok):
+            if done["answered"]:
+                return
+            done["answered"] = True
+            self._dismiss_modal()
+            if ok:
+                invocation.return_value(None)
+            else:
+                invocation.return_dbus_error("org.bluez.Error.Rejected", "User rejected pairing")
+
+        btn_reject.connect("clicked", lambda *_: _finish(False))
+        btn_confirm.connect("clicked", lambda *_: _finish(True))
+        dlg.connect("destroy", lambda *_: _finish(False))
+
+        row.pack_start(btn_reject, False, False, 0)
+        row.pack_start(btn_confirm, False, False, 0)
+        vb.pack_end(row, False, False, 0)
+
+        dlg.add(vb)
+        dlg.show_all()
+
+    def _show_input_dialog(self, title, body, numeric_only, invocation):
+        self._dismiss_modal()
+        dlg = _make_glass_modal(self.parent_win, self.parent_win.chameleon, title, width=430, height=210)
+        self._active_modal = dlg
+        done = {"answered": False}
+
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        vb.set_margin_top(20)
+        vb.set_margin_bottom(18)
+        vb.set_margin_start(22)
+        vb.set_margin_end(22)
+
+        t = Gtk.Label(label=title, xalign=0)
+        t.get_style_context().add_class("mua-title")
+        vb.pack_start(t, False, False, 0)
+
+        msg = Gtk.Label(label=body, xalign=0)
+        msg.set_line_wrap(True)
+        vb.pack_start(msg, False, False, 0)
+
+        entry = Gtk.Entry()
+        entry.set_placeholder_text("000000" if numeric_only else "PIN code")
+        vb.pack_start(entry, False, False, 0)
+
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        row.set_halign(Gtk.Align.END)
+
+        btn_cancel = Gtk.Button(label="Cancel")
+        btn_cancel.get_style_context().add_class("mua-btn")
+        btn_ok = Gtk.Button(label="Submit")
+        btn_ok.get_style_context().add_class("mua-btn")
+        btn_ok.get_style_context().add_class("mua-btn-accent")
+
+        def _finish(ok):
+            if done["answered"]:
+                return
+            done["answered"] = True
+            val = entry.get_text().strip()
+            self._dismiss_modal()
+            if ok and val:
+                if numeric_only:
+                    try:
+                        invocation.return_value(GLib.Variant("(u)", (int(val),)))
+                        return
+                    except ValueError:
+                        invocation.return_dbus_error("org.bluez.Error.Rejected", "Invalid passkey")
+                        return
+                invocation.return_value(GLib.Variant("(s)", (val,)))
+            else:
+                invocation.return_dbus_error("org.bluez.Error.Rejected", "User cancelled")
+
+        entry.connect("activate", lambda *_: _finish(True))
+        btn_cancel.connect("clicked", lambda *_: _finish(False))
+        btn_ok.connect("clicked", lambda *_: _finish(True))
+        dlg.connect("destroy", lambda *_: _finish(False))
+
+        row.pack_start(btn_cancel, False, False, 0)
+        row.pack_start(btn_ok, False, False, 0)
+        vb.pack_end(row, False, False, 0)
+
+        dlg.add(vb)
+        dlg.show_all()
+        entry.grab_focus()
+
+    def _show_display_dialog(self, name, code):
+        self._dismiss_modal()
+        dlg = _make_glass_modal(self.parent_win, self.parent_win.chameleon, "Bluetooth Pairing Code", width=420, height=200)
+        self._active_modal = dlg
+
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        vb.set_margin_top(20)
+        vb.set_margin_bottom(18)
+        vb.set_margin_start(22)
+        vb.set_margin_end(22)
+
+        t = Gtk.Label(label="Type Passkey on Device", xalign=0)
+        t.get_style_context().add_class("mua-title")
+        vb.pack_start(t, False, False, 0)
+
+        msg = Gtk.Label(label=f"Enter this code on '{name}' and press Enter:", xalign=0)
+        msg.set_line_wrap(True)
+        vb.pack_start(msg, False, False, 0)
+
+        pk = Gtk.Label(label=code)
+        pk.get_style_context().add_class("conn-passkey")
+        vb.pack_start(pk, False, False, 0)
+
+        btn_close = Gtk.Button(label="Dismiss")
+        btn_close.get_style_context().add_class("mua-btn")
+        btn_close.set_halign(Gtk.Align.END)
+        btn_close.connect("clicked", lambda *_: self._dismiss_modal())
+        vb.pack_end(btn_close, False, False, 0)
+
+        dlg.add(vb)
+        dlg.show_all()
+
+
+# ---------------------------------------------------------------------------
+# Main Window
+# ---------------------------------------------------------------------------
+class ConnectivityWindow(MuaWindow):
+    def __init__(self, app, initial_tab="wifi"):
+        super().__init__(app, title="Network & Bluetooth", width=980, height=640, frameless=True, radius=10.0)
+        self.set_icon_name("preferences-system-network")
+        _install_app_css()
+
+        self._initial_tab = initial_tab if initial_tab in ("wifi", "bluetooth", "diagnostics") else "wifi"
+        self._wifi_scanning = False
+        self._wifi_switch_guard = False
+        self._hotspot_guard = False
+        self._hotspot_active = False
+        self._wifi_filter = ""
+        self._wifi_networks = []
+        self._saved_conns = []
+        self._active_wifi_dev = None
+
+        # BlueZ state
+        self._sys_bus = None
+        self._bt_agent = None
+        self._bt_adapter_path = None
+        self._bt_adapter_props = {}
+        self._bt_devices = {}  # path -> {props, battery}
+        self._bt_sub_ids = []
+        self._bt_switch_guard = False
+        self._bt_disc_guard = False
+        self._bt_scanning = False
+        self._bt_refresh_pending = False
+
+        # Ping process
+        self._ping_proc = None
+
+        self._build_menus()
+        self._build_ui()
+        self._init_bluez()
+
+        self.lens_bar.select(self._initial_tab)
+        self.refresh_wifi_all(rescan=False)
+        self.refresh_diagnostics()
+
+        self._diag_timer = GLib.timeout_add_seconds(4, self._on_periodic_tick)
+        self.connect("destroy", self._on_destroy)
+
+    # ------------------------------------------------------------------
+    # Unity Global Menu / HUD
+    # ------------------------------------------------------------------
+    def _build_menus(self):
+        self.add_menu(
+            "_Network",
+            [
+                ("_Rescan Wi-Fi", lambda: self.refresh_wifi_all(rescan=True), "<Control>r"),
+                ("Connect to _Hidden Network…", self.open_hidden_network_dialog),
+                ("_Saved Connections…", self.open_saved_connections_dialog),
+                None,
+                ("Toggle Wi-Fi _Hotspot", self.toggle_hotspot_action),
+                None,
+                ("_Quit", self.close, "<Control>q"),
+            ],
+        )
+        self.add_menu(
+            "_Bluetooth",
+            [
+                ("_Scan / Stop Discovery", self.toggle_bt_discovery, "<Control>b"),
+                ("Toggle Bluetooth _Power", self.toggle_bt_power_menu),
+                ("Toggle _Discoverable", self.toggle_bt_discoverable_menu),
+                None,
+                ("_Refresh Devices", self.refresh_bluez_objects),
+            ],
+        )
+        self.add_menu(
+            "_View",
+            [
+                ("_Wi-Fi & Network", lambda: self.lens_bar.select("wifi"), "<Alt>1"),
+                ("_Bluetooth Devices", lambda: self.lens_bar.select("bluetooth"), "<Alt>2"),
+                ("_Details & Status", lambda: self.lens_bar.select("diagnostics"), "<Alt>3"),
+            ],
+        )
+
+    # ------------------------------------------------------------------
+    # Root UI & Lens Stack
+    # ------------------------------------------------------------------
+    def _build_ui(self):
+        self.stack = Gtk.Stack()
+        self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.stack.set_transition_duration(140)
+        self.content_area.pack_start(self.stack, True, True, 0)
+
+        self.stack.add_named(self._build_wifi_lens(), "wifi")
+        self.stack.add_named(self._build_bt_lens(), "bluetooth")
+        self.stack.add_named(self._build_diag_lens(), "diagnostics")
+
+        self.lens_bar = MuaLensBar(
+            [
+                ("wifi", "Wi-Fi & Network", "preferences-system-network-symbolic"),
+                ("bluetooth", "Bluetooth Devices", "bluetooth-active-symbolic"),
+                ("diagnostics", "Details & Status", "network-wired-symbolic"),
+            ],
+            on_select=self._on_lens_selected,
+            show_labels=True,
+        )
+        self.set_lens_bar(self.lens_bar)
+
+    def _on_lens_selected(self, lid):
+        self.stack.set_visible_child_name(lid)
+        if lid == "wifi":
+            self.refresh_wifi_all(rescan=False)
+        elif lid == "bluetooth":
+            self.refresh_bluez_objects()
+        elif lid == "diagnostics":
+            self.refresh_diagnostics()
+
+    def _on_periodic_tick(self):
+        vis = self.stack.get_visible_child_name()
+        if vis == "diagnostics":
+            self.refresh_diagnostics()
+        return True
+
+    # ==================================================================
+    # LENS 1: WI-FI & NETWORK
+    # ==================================================================
+    def _build_wifi_lens(self):
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        outer.set_margin_top(12)
+        outer.set_margin_bottom(10)
+        outer.set_margin_start(16)
+        outer.set_margin_end(16)
+
+        # Top Control Card
+        top_card = MuaGlassCard(spacing=8)
+        top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+
+        # Wi-Fi Radio Switch
+        wifi_ctl = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        wifi_ic = Gtk.Image.new_from_icon_name("network-wireless-symbolic", Gtk.IconSize.LARGE_TOOLBAR)
+        wifi_lbl = Gtk.Label(label="Wi-Fi")
+        wifi_lbl.get_style_context().add_class("mua-section-title")
+        self.wifi_switch = Gtk.Switch()
+        self.wifi_switch.set_valign(Gtk.Align.CENTER)
+        self.wifi_switch.get_style_context().add_class("mua-switch")
+        self.wifi_switch.connect("notify::active", self._on_wifi_radio_toggled)
+        wifi_ctl.pack_start(wifi_ic, False, False, 0)
+        wifi_ctl.pack_start(wifi_lbl, False, False, 0)
+        wifi_ctl.pack_start(self.wifi_switch, False, False, 4)
+        top_row.pack_start(wifi_ctl, False, False, 0)
+
+        # Hotspot Toggle
+        hs_ctl = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hs_ic = Gtk.Image.new_from_icon_name("network-wireless-hotspot-symbolic", Gtk.IconSize.BUTTON)
+        hs_lbl = Gtk.Label(label="Hotspot")
+        hs_lbl.get_style_context().add_class("mua-dim")
+        self.hotspot_switch = Gtk.Switch()
+        self.hotspot_switch.set_valign(Gtk.Align.CENTER)
+        self.hotspot_switch.get_style_context().add_class("mua-switch")
+        self.hotspot_switch.connect("notify::active", self._on_hotspot_toggled)
+        hs_ctl.pack_start(hs_ic, False, False, 0)
+        hs_ctl.pack_start(hs_lbl, False, False, 0)
+        hs_ctl.pack_start(self.hotspot_switch, False, False, 2)
+        top_row.pack_start(hs_ctl, False, False, 8)
+
+        # Right Action Buttons
+        btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.wifi_spinner = Gtk.Spinner()
+        btn_box.pack_start(self.wifi_spinner, False, False, 0)
+
+        self.btn_rescan = Gtk.Button(label="Rescan")
+        self.btn_rescan.get_style_context().add_class("mua-btn")
+        self.btn_rescan.connect("clicked", lambda *_: self.refresh_wifi_all(rescan=True))
+        btn_box.pack_start(self.btn_rescan, False, False, 0)
+
+        btn_hidden = Gtk.Button(label="Hidden Network…")
+        btn_hidden.get_style_context().add_class("mua-btn")
+        btn_hidden.connect("clicked", lambda *_: self.open_hidden_network_dialog())
+        btn_box.pack_start(btn_hidden, False, False, 0)
+
+        btn_saved = Gtk.Button(label="Saved Connections")
+        btn_saved.get_style_context().add_class("mua-btn")
+        btn_saved.connect("clicked", lambda *_: self.open_saved_connections_dialog())
+        btn_box.pack_start(btn_saved, False, False, 0)
+
+        top_row.pack_end(btn_box, False, False, 0)
+        top_card.pack_start(top_row, False, False, 0)
+
+        self.wifi_search = MuaSearchBar(
+            placeholder="Filter Wi-Fi networks by SSID…",
+            on_changed=self._on_wifi_filter_changed,
+        )
+        top_card.pack_start(self.wifi_search, False, False, 0)
+        outer.pack_start(top_card, False, False, 0)
+
+        # Main split: Left = Wi-Fi Networks, Right = Wired / Tether / VPN Active Interfaces
+        paned = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+
+        # Left column: Wi-Fi list
+        left_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.wifi_hdr = MuaSectionHeader("Available Wi-Fi Networks", icon="network-wireless-symbolic")
+        left_col.pack_start(self.wifi_hdr, False, False, 0)
+
+        sw_wifi = Gtk.ScrolledWindow()
+        sw_wifi.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.wifi_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        sw_wifi.add(self.wifi_list_box)
+        left_col.pack_start(sw_wifi, True, True, 0)
+        paned.pack_start(left_col, True, True, 0)
+
+        # Right column: Wired / Ethernet / USB & BT Tether / VPN
+        right_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        right_col.set_size_request(330, -1)
+        right_col.pack_start(
+            MuaSectionHeader("Wired, Tether & VPN", icon="network-wired-symbolic"),
+            False,
+            False,
+            0,
+        )
+
+        sw_if = Gtk.ScrolledWindow()
+        sw_if.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.wired_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        sw_if.add(self.wired_list_box)
+        right_col.pack_start(sw_if, True, True, 0)
+        paned.pack_start(right_col, False, False, 0)
+
+        outer.pack_start(paned, True, True, 0)
+        return outer
+
+    def _on_wifi_filter_changed(self, text):
+        self._wifi_filter = (text or "").strip().lower()
+        self._render_wifi_list()
+
+    def _on_wifi_radio_toggled(self, sw, _pspec):
+        if self._wifi_switch_guard:
+            return
+        state = "on" if sw.get_active() else "off"
+
+        def _worker():
+            rc, _out, err = _run_cmd(["nmcli", "radio", "wifi", state], timeout=8)
+            def _done():
+                if rc != 0:
+                    self.show_toast(f"Wi-Fi toggle failed: {err or 'nmcli error'}")
+                else:
+                    self.show_toast(f"Wi-Fi turned {state}")
+                self.refresh_wifi_all(rescan=(state == "on"))
+                return False
+            GLib.idle_add(_done)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def toggle_hotspot_action(self):
+        self.hotspot_switch.set_active(not self.hotspot_switch.get_active())
+
+    def _on_hotspot_toggled(self, sw, _pspec):
+        if self._hotspot_guard:
+            return
+        want_on = sw.get_active()
+
+        def _worker():
+            if want_on:
+                # Start hotspot on primary wifi device
+                cmd = ["nmcli", "dev", "wifi", "hotspot"]
+                if self._active_wifi_dev:
+                    cmd += ["ifname", self._active_wifi_dev]
+                rc, out, err = _run_cmd(cmd, timeout=15)
+                msg = "Wi-Fi Hotspot started" if rc == 0 else f"Hotspot error: {err or out}"
+            else:
+                rc, out, err = _run_cmd(["nmcli", "con", "down", "Hotspot"], timeout=10)
+                msg = "Wi-Fi Hotspot stopped" if rc == 0 else f"Hotspot stop: {err or out}"
+
+            def _done():
+                self.show_toast(msg, 3200)
+                self.refresh_wifi_all(rescan=False)
+                return False
+            GLib.idle_add(_done)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def refresh_wifi_all(self, rescan=False):
+        if self._wifi_scanning:
+            return
+        self._wifi_scanning = True
+        self.wifi_spinner.start()
+        self.btn_rescan.set_sensitive(False)
+
+        def _worker():
+            rc_r, radio_out, _ = _run_cmd(["nmcli", "radio", "wifi"], timeout=5)
+            wifi_enabled = (rc_r == 0 and "enabled" in radio_out.lower())
+
+            if rescan and wifi_enabled:
+                _run_cmd(["nmcli", "dev", "wifi", "rescan"], timeout=10)
+
+            # Active connections & saved connections
+            _, con_out, _ = _run_cmd(
+                ["nmcli", "-t", "-f", "NAME,UUID,TYPE,AUTOCONNECT,DEVICE", "con", "show"],
+                timeout=6,
+            )
+            saved = []
+            hotspot_on = False
+            for line in con_out.splitlines():
+                if not line.strip():
+                    continue
+                p = _split_nmcli_terse(line)
+                if len(p) >= 5:
+                    saved.append({
+                        "name": p[0],
+                        "uuid": p[1],
+                        "type": p[2],
+                        "autoconnect": p[3],
+                        "device": p[4],
+                    })
+                    if p[0] == "Hotspot" and p[4]:
+                        hotspot_on = True
+
+            # Wi-Fi networks
+            nets = {}
+            if wifi_enabled:
+                _, w_out, _ = _run_cmd(
+                    ["nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY,FREQ,BSSID", "dev", "wifi", "list"],
+                    timeout=8,
+                )
+                for line in w_out.splitlines():
+                    if not line.strip():
+                        continue
+                    p = _split_nmcli_terse(line)
+                    if len(p) < 4:
+                        continue
+                    in_use = p[0].strip() == "*"
+                    ssid = p[1].strip()
+                    if not ssid:
+                        continue
+                    try:
+                        sig = int(p[2])
+                    except ValueError:
+                        sig = 0
+                    sec = p[3].strip() or "Open"
+                    freq = p[4].strip() if len(p) > 4 else ""
+                    band = "5 GHz" if freq.startswith("5") else ("6 GHz" if freq.startswith("6") else ("2.4 GHz" if freq else ""))
+                    prev = nets.get(ssid)
+                    if prev is None or in_use or (not prev["in_use"] and sig > prev["signal"]):
+                        nets[ssid] = {
+                            "in_use": in_use,
+                            "ssid": ssid,
+                            "signal": sig,
+                            "security": sec if sec != "--" else "Open",
+                            "band": band,
+                        }
+
+            # Devices (Wired, Ethernet, Tether, VPN, Wi-Fi dev name)
+            _, dev_out, _ = _run_cmd(
+                ["nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "dev", "status"],
+                timeout=6,
+            )
+            wifi_dev = None
+            other_ifaces = []
+            for line in dev_out.splitlines():
+                if not line.strip():
+                    continue
+                p = _split_nmcli_terse(line)
+                if len(p) < 4:
+                    continue
+                dev, dtype, state, conn = p[0], p[1], p[2], p[3]
+                if dtype == "wifi" and wifi_dev is None:
+                    wifi_dev = dev
+                if dtype in ("loopback", "wifi-p2p"):
+                    continue
+                if dtype in ("ethernet", "bt", "vpn", "wireguard", "tun", "bridge", "gsm", "cdma", "wifi"):
+                    info = self._query_nm_device_details(dev, dtype, state, conn)
+                    if dtype != "wifi" or state.startswith("connected"):
+                        other_ifaces.append(info)
+
+            sorted_nets = sorted(
+                nets.values(),
+                key=lambda x: (0 if x["in_use"] else 1, -x["signal"], x["ssid"].lower()),
+            )
+
+            def _apply():
+                self._wifi_scanning = False
+                self.wifi_spinner.stop()
+                self.btn_rescan.set_sensitive(True)
+                self._active_wifi_dev = wifi_dev
+                self._saved_conns = saved
+                self._wifi_networks = sorted_nets
+                self._hotspot_active = hotspot_on
+
+                self._wifi_switch_guard = True
+                self.wifi_switch.set_active(wifi_enabled)
+                self._wifi_switch_guard = False
+
+                self._hotspot_guard = True
+                self.hotspot_switch.set_active(hotspot_on)
+                self._hotspot_guard = False
+
+                self._render_wifi_list(wifi_enabled=wifi_enabled)
+                self._render_wired_list(other_ifaces)
+                return False
+
+            GLib.idle_add(_apply)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _query_nm_device_details(self, dev, dtype, state, conn):
+        info = {
+            "device": dev,
+            "type": dtype,
+            "state": state,
+            "connection": conn,
+            "ip4": "—",
+            "gateway": "—",
+            "dns": "—",
+            "mac": "—",
+            "speed": "—",
+        }
+        rc, out, _ = _run_cmd(["nmcli", "-t", "-f", "ALL", "dev", "show", dev], timeout=5)
+        if rc == 0:
+            dns_list = []
+            for line in out.splitlines():
+                if ":" not in line:
+                    continue
+                k, v = line.split(":", 1)
+                v = v.strip()
+                if not v or v == "--":
+                    continue
+                if k.startswith("IP4.ADDRESS") and info["ip4"] == "—":
+                    info["ip4"] = v
+                elif k == "IP4.GATEWAY":
+                    info["gateway"] = v
+                elif k.startswith("IP4.DNS"):
+                    dns_list.append(v)
+                elif k == "GENERAL.HWADDR":
+                    info["mac"] = v
+                elif k == "WIRED-PROPERTIES.SPEED":
+                    info["speed"] = v
+            if dns_list:
+                info["dns"] = ", ".join(dns_list[:2])
+        if info["speed"] == "—":
+            sp_path = f"/sys/class/net/{dev}/speed"
+            if os.path.isfile(sp_path):
+                try:
+                    sp = open(sp_path, "r", encoding="utf-8").read().strip()
+                    if sp and int(sp) > 0:
+                        info["speed"] = f"{sp} Mb/s"
+                except Exception:
+                    pass
+        return info
+
+    def _render_wifi_list(self, wifi_enabled=None):
+        for ch in self.wifi_list_box.get_children():
+            self.wifi_list_box.remove(ch)
+
+        if wifi_enabled is False:
+            card = MuaGlassCard()
+            lbl = Gtk.Label(label="Wi-Fi is turned off. Toggle the Wi-Fi switch above to scan for networks.")
+            lbl.get_style_context().add_class("mua-dim")
+            lbl.set_margin_top(20)
+            lbl.set_margin_bottom(20)
+            card.pack_start(lbl, False, False, 0)
+            self.wifi_list_box.pack_start(card, False, False, 0)
+            self.wifi_list_box.show_all()
+            return
+
+        shown = 0
+        for net in self._wifi_networks:
+            if self._wifi_filter and self._wifi_filter not in net["ssid"].lower():
+                continue
+            shown += 1
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            row.get_style_context().add_class("conn-row-card")
+            if net["in_use"]:
+                row.get_style_context().add_class("conn-row-connected")
+
+            ic = Gtk.Image.new_from_icon_name(
+                _wifi_signal_icon(net["signal"], net["security"] != "Open"),
+                Gtk.IconSize.LARGE_TOOLBAR,
+            )
+            row.pack_start(ic, False, False, 0)
+
+            info_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            title_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            ssid_lbl = Gtk.Label(label=net["ssid"], xalign=0)
+            ssid_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            title_row.pack_start(ssid_lbl, False, False, 0)
+
+            if net["in_use"]:
+                title_row.pack_start(_make_badge("Connected", "conn-badge-green"), False, False, 0)
+            info_col.pack_start(title_row, False, False, 0)
+
+            meta_parts = [f"{net['signal']}%"]
+            if net["band"]:
+                meta_parts.append(net["band"])
+            meta_parts.append(net["security"])
+            meta_lbl = Gtk.Label(label=" • ".join(meta_parts), xalign=0)
+            meta_lbl.get_style_context().add_class("mua-dim")
+            meta_lbl.set_markup(f"<small>{GLib.markup_escape_text(' • '.join(meta_parts))}</small>")
+            info_col.pack_start(meta_lbl, False, False, 0)
+            row.pack_start(info_col, True, True, 0)
+
+            if net["security"] != "Open":
+                lock_ic = Gtk.Image.new_from_icon_name("network-wireless-encrypted-symbolic", Gtk.IconSize.MENU)
+                lock_ic.set_tooltip_text(net["security"])
+                row.pack_start(lock_ic, False, False, 2)
+
+            if net["in_use"]:
+                btn = Gtk.Button(label="Disconnect")
+                btn.get_style_context().add_class("mua-btn")
+                btn.connect("clicked", lambda _b, s=net["ssid"]: self._wifi_disconnect(s))
+            else:
+                btn = Gtk.Button(label="Connect")
+                btn.get_style_context().add_class("mua-btn")
+                btn.get_style_context().add_class("mua-btn-accent")
+                btn.connect("clicked", lambda _b, n=net: self._wifi_connect_clicked(n))
+            row.pack_end(btn, False, False, 0)
+
+            self.wifi_list_box.pack_start(row, False, False, 0)
+
+        if shown == 0:
+            card = MuaGlassCard()
+            lbl = Gtk.Label(label="No Wi-Fi networks found. Click Rescan to search again.")
+            lbl.get_style_context().add_class("mua-dim")
+            lbl.set_margin_top(16)
+            lbl.set_margin_bottom(16)
+            card.pack_start(lbl, False, False, 0)
+            self.wifi_list_box.pack_start(card, False, False, 0)
+
+        self.wifi_list_box.show_all()
+
+    def _render_wired_list(self, ifaces):
+        for ch in self.wired_list_box.get_children():
+            self.wired_list_box.remove(ch)
+
+        if not ifaces:
+            card = MuaGlassCard()
+            lbl = Gtk.Label(label="No active wired, tether, or VPN interfaces detected.")
+            lbl.set_line_wrap(True)
+            lbl.get_style_context().add_class("mua-dim")
+            card.pack_start(lbl, False, False, 0)
+            self.wired_list_box.pack_start(card, False, False, 0)
+            self.wired_list_box.show_all()
+            return
+
+        icon_map = {
+            "ethernet": "network-wired-symbolic",
+            "wifi": "network-wireless-symbolic",
+            "bt": "bluetooth-active-symbolic",
+            "vpn": "network-vpn-symbolic",
+            "wireguard": "network-vpn-symbolic",
+            "tun": "network-vpn-symbolic",
+            "gsm": "network-cellular-symbolic",
+        }
+        for info in ifaces:
+            card = MuaGlassCard(spacing=6)
+            hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            ic = Gtk.Image.new_from_icon_name(icon_map.get(info["type"], "network-wired-symbolic"), Gtk.IconSize.BUTTON)
+            hdr.pack_start(ic, False, False, 0)
+
+            title = f"{info['device']} ({info['type']})"
+            lbl = Gtk.Label(label=title, xalign=0)
+            lbl.get_style_context().add_class("mua-section-title")
+            hdr.pack_start(lbl, True, True, 0)
+
+            is_conn = info["state"].startswith("connected")
+            hdr.pack_end(
+                _make_badge("Active" if is_conn else info["state"], "conn-badge-green" if is_conn else "conn-badge-dim"),
+                False,
+                False,
+                0,
+            )
+            card.pack_start(hdr, False, False, 0)
+
+            grid = Gtk.Grid(column_spacing=10, row_spacing=3)
+            rows = [
+                ("IPv4", info["ip4"]),
+                ("Gateway", info["gateway"]),
+                ("DNS", info["dns"]),
+                ("MAC", info["mac"]),
+                ("Link Speed", info["speed"]),
+            ]
+            for r_idx, (k, v) in enumerate(rows):
+                kl = Gtk.Label(label=k, xalign=0)
+                kl.get_style_context().add_class("mua-dim")
+                vl = Gtk.Label(label=v, xalign=0)
+                vl.set_selectable(True)
+                vl.set_ellipsize(Pango.EllipsizeMode.END)
+                vl.get_style_context().add_class("conn-mono")
+                grid.attach(kl, 0, r_idx, 1, 1)
+                grid.attach(vl, 1, r_idx, 1, 1)
+            card.pack_start(grid, False, False, 0)
+
+            if info["type"] != "wifi":
+                act = Gtk.Button(label="Disconnect" if is_conn else "Connect")
+                act.get_style_context().add_class("mua-btn")
+                act.set_halign(Gtk.Align.END)
+                act.connect("clicked", lambda _b, d=info["device"], c=is_conn: self._toggle_device_conn(d, c))
+                card.pack_start(act, False, False, 2)
+
+            self.wired_list_box.pack_start(card, False, False, 0)
+
+        self.wired_list_box.show_all()
+
+    def _toggle_device_conn(self, dev, currently_connected):
+        def _worker():
+            cmd = ["nmcli", "dev", "disconnect" if currently_connected else "connect", dev]
+            rc, _out, err = _run_cmd(cmd, timeout=12)
+            def _done():
+                self.show_toast(
+                    f"{dev} {'disconnected' if currently_connected else 'connected'}"
+                    if rc == 0 else f"Failed: {err}"
+                )
+                self.refresh_wifi_all(rescan=False)
+                return False
+            GLib.idle_add(_done)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _wifi_disconnect(self, ssid):
+        def _worker():
+            rc, _out, err = _run_cmd(["nmcli", "con", "down", "id", ssid], timeout=10)
+            if rc != 0 and self._active_wifi_dev:
+                rc, _out, err = _run_cmd(["nmcli", "dev", "disconnect", self._active_wifi_dev], timeout=10)
+            def _done():
+                self.show_toast(f"Disconnected from {ssid}" if rc == 0 else f"Disconnect failed: {err}")
+                self.refresh_wifi_all(rescan=False)
+                return False
+            GLib.idle_add(_done)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _wifi_connect_clicked(self, net):
+        ssid = net["ssid"]
+        is_saved = any(c["name"] == ssid and "wireless" in c["type"] for c in self._saved_conns)
+        if is_saved:
+            self._run_wifi_connect(ssid, password=None, saved=True)
+        elif net["security"] == "Open":
+            self._run_wifi_connect(ssid, password=None, saved=False)
+        else:
+            self._open_wifi_password_dialog(ssid, net["security"])
+
+    def _run_wifi_connect(self, ssid, password=None, saved=False, hidden=False):
+        self.show_toast(f"Connecting to {ssid}…", 2600)
+
+        def _worker():
+            if saved and not hidden:
+                rc, _out, err = _run_cmd(["nmcli", "con", "up", "id", ssid], timeout=18)
+            else:
+                cmd = ["nmcli", "dev", "wifi", "connect", ssid]
+                if password:
+                    cmd += ["password", password]
+                if hidden:
+                    cmd += ["hidden", "yes"]
+                rc, _out, err = _run_cmd(cmd, timeout=22)
+
+            def _done():
+                if rc == 0:
+                    self.show_toast(f"Connected to {ssid}")
+                else:
+                    self.show_toast(f"Connection failed: {err or 'Check password'}", 3600)
+                self.refresh_wifi_all(rescan=False)
+                return False
+            GLib.idle_add(_done)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _open_wifi_password_dialog(self, ssid, security):
+        dlg = _make_glass_modal(self, self.chameleon, f"Connect to {ssid}", width=420, height=210)
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        vb.set_margin_top(18)
+        vb.set_margin_bottom(18)
+        vb.set_margin_start(22)
+        vb.set_margin_end(22)
+
+        t = Gtk.Label(label=f"Connect to “{ssid}”", xalign=0)
+        t.get_style_context().add_class("mua-title")
+        vb.pack_start(t, False, False, 0)
+
+        sub = Gtk.Label(label=f"Security: {security}", xalign=0)
+        sub.get_style_context().add_class("mua-dim")
+        vb.pack_start(sub, False, False, 0)
+
+        pw_entry = Gtk.Entry()
+        pw_entry.set_visibility(False)
+        pw_entry.set_placeholder_text("Enter Wi-Fi password…")
+        vb.pack_start(pw_entry, False, False, 0)
+
+        chk = Gtk.CheckButton(label="Show password")
+        chk.connect("toggled", lambda c: pw_entry.set_visibility(c.get_active()))
+        vb.pack_start(chk, False, False, 0)
+
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        row.set_halign(Gtk.Align.END)
+        btn_c = Gtk.Button(label="Cancel")
+        btn_c.get_style_context().add_class("mua-btn")
+        btn_c.connect("clicked", lambda *_: dlg.destroy())
+
+        btn_ok = Gtk.Button(label="Connect")
+        btn_ok.get_style_context().add_class("mua-btn")
+        btn_ok.get_style_context().add_class("mua-btn-accent")
+
+        def _submit(*_):
+            pw = pw_entry.get_text()
+            dlg.destroy()
+            self._run_wifi_connect(ssid, password=pw, saved=False)
+
+        pw_entry.connect("activate", _submit)
+        btn_ok.connect("clicked", _submit)
+
+        row.pack_start(btn_c, False, False, 0)
+        row.pack_start(btn_ok, False, False, 0)
+        vb.pack_end(row, False, False, 0)
+
+        dlg.add(vb)
+        dlg.show_all()
+        pw_entry.grab_focus()
+
+    def open_hidden_network_dialog(self):
+        dlg = _make_glass_modal(self, self.chameleon, "Connect to Hidden Network", width=440, height=265)
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        vb.set_margin_top(18)
+        vb.set_margin_bottom(18)
+        vb.set_margin_start(22)
+        vb.set_margin_end(22)
+
+        t = Gtk.Label(label="Connect to Hidden Wi-Fi", xalign=0)
+        t.get_style_context().add_class("mua-title")
+        vb.pack_start(t, False, False, 0)
+
+        ssid_e = Gtk.Entry()
+        ssid_e.set_placeholder_text("Network Name (SSID)")
+        vb.pack_start(ssid_e, False, False, 0)
+
+        sec_cb = Gtk.ComboBoxText()
+        sec_cb.append("wpa", "WPA / WPA2 / WPA3 Personal")
+        sec_cb.append("open", "None (Open)")
+        sec_cb.set_active(0)
+        vb.pack_start(sec_cb, False, False, 0)
+
+        pw_e = Gtk.Entry()
+        pw_e.set_visibility(False)
+        pw_e.set_placeholder_text("Password (leave empty for Open)")
+        vb.pack_start(pw_e, False, False, 0)
+
+        chk = Gtk.CheckButton(label="Show password")
+        chk.connect("toggled", lambda c: pw_e.set_visibility(c.get_active()))
+        vb.pack_start(chk, False, False, 0)
+
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        row.set_halign(Gtk.Align.END)
+        btn_c = Gtk.Button(label="Cancel")
+        btn_c.get_style_context().add_class("mua-btn")
+        btn_c.connect("clicked", lambda *_: dlg.destroy())
+
+        btn_ok = Gtk.Button(label="Connect")
+        btn_ok.get_style_context().add_class("mua-btn")
+        btn_ok.get_style_context().add_class("mua-btn-accent")
+
+        def _submit(*_):
+            s = ssid_e.get_text().strip()
+            if not s:
+                return
+            pw = pw_e.get_text() if sec_cb.get_active_id() != "open" else None
+            dlg.destroy()
+            self._run_wifi_connect(s, password=pw, saved=False, hidden=True)
+
+        pw_e.connect("activate", _submit)
+        btn_ok.connect("clicked", _submit)
+
+        row.pack_start(btn_c, False, False, 0)
+        row.pack_start(btn_ok, False, False, 0)
+        vb.pack_end(row, False, False, 0)
+
+        dlg.add(vb)
+        dlg.show_all()
+        ssid_e.grab_focus()
+
+    def open_saved_connections_dialog(self):
+        dlg = _make_glass_modal(self, self.chameleon, "Saved Connections", width=560, height=420)
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        vb.set_margin_top(16)
+        vb.set_margin_bottom(16)
+        vb.set_margin_start(18)
+        vb.set_margin_end(18)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        t = Gtk.Label(label="Saved Network Connections", xalign=0)
+        t.get_style_context().add_class("mua-title")
+        hdr.pack_start(t, True, True, 0)
+        btn_close = Gtk.Button(label="Close")
+        btn_close.get_style_context().add_class("mua-btn")
+        btn_close.connect("clicked", lambda *_: dlg.destroy())
+        hdr.pack_end(btn_close, False, False, 0)
+        vb.pack_start(hdr, False, False, 0)
+
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        list_vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        sw.add(list_vb)
+        vb.pack_start(sw, True, True, 0)
+
+        def _populate():
+            for ch in list_vb.get_children():
+                list_vb.remove(ch)
+            for c in self._saved_conns:
+                if c["type"] == "loopback":
+                    continue
+                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+                row.get_style_context().add_class("conn-row-card")
+                col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                nl = Gtk.Label(label=c["name"], xalign=0)
+                ml = Gtk.Label(xalign=0)
+                ml.get_style_context().add_class("mua-dim")
+                status_txt = f"Active on {c['device']}" if c["device"] else "Saved"
+                ml.set_markup(f"<small>{GLib.markup_escape_text(c['type'] + ' • ' + status_txt)}</small>")
+                col.pack_start(nl, False, False, 0)
+                col.pack_start(ml, False, False, 0)
+                row.pack_start(col, True, True, 0)
+
+                btn_f = Gtk.Button(label="Forget")
+                btn_f.get_style_context().add_class("conn-btn-danger")
+
+                def _forget(_b, uuid=c["uuid"], name=c["name"]):
+                    def _w():
+                        rc, _o, err = _run_cmd(["nmcli", "con", "delete", "uuid", uuid], timeout=8)
+                        def _d():
+                            self.show_toast(f"Forgot {name}" if rc == 0 else f"Delete failed: {err}")
+                            self._saved_conns = [x for x in self._saved_conns if x["uuid"] != uuid]
+                            _populate()
+                            self.refresh_wifi_all(rescan=False)
+                            return False
+                        GLib.idle_add(_d)
+                    threading.Thread(target=_w, daemon=True).start()
+
+                btn_f.connect("clicked", _forget)
+                row.pack_end(btn_f, False, False, 0)
+                list_vb.pack_start(row, False, False, 0)
+            list_vb.show_all()
+
+        _populate()
+        dlg.add(vb)
+        dlg.show_all()
+
+    # ==================================================================
+    # LENS 2: BLUETOOTH DEVICES (BlueZ 5 over System D-Bus)
+    # ==================================================================
+    def _build_bt_lens(self):
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        outer.set_margin_top(12)
+        outer.set_margin_bottom(10)
+        outer.set_margin_start(16)
+        outer.set_margin_end(16)
+
+        # Adapter control card
+        card = MuaGlassCard(spacing=8)
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+
+        bt_ic = Gtk.Image.new_from_icon_name("bluetooth-active-symbolic", Gtk.IconSize.LARGE_TOOLBAR)
+        row.pack_start(bt_ic, False, False, 0)
+
+        self.bt_adapter_lbl = Gtk.Label(label="Bluetooth Adapter", xalign=0)
+        self.bt_adapter_lbl.get_style_context().add_class("mua-section-title")
+        row.pack_start(self.bt_adapter_lbl, False, False, 0)
+
+        self.bt_power_sw = Gtk.Switch()
+        self.bt_power_sw.set_valign(Gtk.Align.CENTER)
+        self.bt_power_sw.get_style_context().add_class("mua-switch")
+        self.bt_power_sw.connect("notify::active", self._on_bt_power_toggled)
+        row.pack_start(self.bt_power_sw, False, False, 4)
+
+        disc_lbl = Gtk.Label(label="Discoverable")
+        disc_lbl.get_style_context().add_class("mua-dim")
+        self.bt_disc_sw = Gtk.Switch()
+        self.bt_disc_sw.set_valign(Gtk.Align.CENTER)
+        self.bt_disc_sw.get_style_context().add_class("mua-switch")
+        self.bt_disc_sw.connect("notify::active", self._on_bt_discoverable_toggled)
+        row.pack_start(disc_lbl, False, False, 6)
+        row.pack_start(self.bt_disc_sw, False, False, 0)
+
+        # Right side scan button + spinner
+        rbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.bt_spinner = Gtk.Spinner()
+        rbox.pack_start(self.bt_spinner, False, False, 0)
+
+        self.btn_bt_scan = Gtk.Button(label="Scan for Devices")
+        self.btn_bt_scan.get_style_context().add_class("mua-btn")
+        self.btn_bt_scan.get_style_context().add_class("mua-btn-accent")
+        self.btn_bt_scan.connect("clicked", lambda *_: self.toggle_bt_discovery())
+        rbox.pack_start(self.btn_bt_scan, False, False, 0)
+
+        row.pack_end(rbox, False, False, 0)
+        card.pack_start(row, False, False, 0)
+        outer.pack_start(card, False, False, 0)
+
+        # Scrollable lists: Paired Devices & Available Nearby Devices
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        lists_vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+
+        lists_vb.pack_start(
+            MuaSectionHeader("Paired Devices", icon="emblem-ok-symbolic"),
+            False,
+            False,
+            0,
+        )
+        self.bt_paired_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        lists_vb.pack_start(self.bt_paired_box, False, False, 0)
+
+        lists_vb.pack_start(
+            MuaSectionHeader("Available Nearby Devices", icon="bluetooth-active-symbolic"),
+            False,
+            False,
+            0,
+        )
+        self.bt_nearby_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        lists_vb.pack_start(self.bt_nearby_box, False, False, 0)
+
+        sw.add(lists_vb)
+        outer.pack_start(sw, True, True, 0)
+        return outer
+
+    def _init_bluez(self):
+        try:
+            self._sys_bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        except Exception as e:
+            sys.stderr.write(f"System D-Bus unavailable: {e}\n")
+            self._sys_bus = None
+            self._render_bt_lists()
+            return
+
+        # Register built-in pairing agent
+        self._bt_agent = ConnectivityBluezAgent(self._sys_bus, self)
+
+        # Subscribe to BlueZ ObjectManager & PropertiesChanged signals
+        def _schedule_refresh(*_args):
+            if not self._bt_refresh_pending:
+                self._bt_refresh_pending = True
+                GLib.timeout_add(180, self._do_deferred_bt_refresh)
+
+        self._bt_sub_ids.append(
+            self._sys_bus.signal_subscribe(
+                BLUEZ_BUS,
+                "org.freedesktop.DBus.ObjectManager",
+                "InterfacesAdded",
+                None,
+                None,
+                Gio.DBusSignalFlags.NONE,
+                _schedule_refresh,
+            )
+        )
+        self._bt_sub_ids.append(
+            self._sys_bus.signal_subscribe(
+                BLUEZ_BUS,
+                "org.freedesktop.DBus.ObjectManager",
+                "InterfacesRemoved",
+                None,
+                None,
+                Gio.DBusSignalFlags.NONE,
+                _schedule_refresh,
+            )
+        )
+        self._bt_sub_ids.append(
+            self._sys_bus.signal_subscribe(
+                BLUEZ_BUS,
+                "org.freedesktop.DBus.Properties",
+                "PropertiesChanged",
+                None,
+                None,
+                Gio.DBusSignalFlags.NONE,
+                _schedule_refresh,
+            )
+        )
+        self.refresh_bluez_objects()
+
+    def _do_deferred_bt_refresh(self):
+        self._bt_refresh_pending = False
+        self.refresh_bluez_objects()
+        return False
+
+    def _query_upower_batteries(self):
+        """Return dict mapping normalized MAC address -> battery percentage via UPower."""
+        bat_map = {}
+        if self._sys_bus is None:
+            return bat_map
+        try:
+            res = self._sys_bus.call_sync(
+                "org.freedesktop.UPower",
+                "/org/freedesktop/UPower",
+                "org.freedesktop.UPower",
+                "EnumerateDevices",
+                None,
+                None,
+                Gio.DBusCallFlags.NONE,
+                1500,
+                None,
+            )
+            paths = res.unpack()[0]
+            for p in paths:
+                pres = self._sys_bus.call_sync(
+                    "org.freedesktop.UPower",
+                    p,
+                    "org.freedesktop.DBus.Properties",
+                    "GetAll",
+                    GLib.Variant("(s)", ("org.freedesktop.UPower.Device",)),
+                    None,
+                    Gio.DBusCallFlags.NONE,
+                    1000,
+                    None,
+                )
+                props = pres.unpack()[0]
+                serial = str(props.get("Serial", "") or "").upper()
+                pct = props.get("Percentage", None)
+                if serial and pct is not None and re.match(r"^[0-9A-F]{2}(:[0-9A-F]{2}){5}$", serial):
+                    bat_map[serial] = int(round(float(pct)))
+        except Exception:
+            pass
+        return bat_map
+
+    def refresh_bluez_objects(self):
+        if self._sys_bus is None:
+            self._render_bt_lists()
+            return
+        try:
+            res = self._sys_bus.call_sync(
+                BLUEZ_BUS,
+                "/",
+                "org.freedesktop.DBus.ObjectManager",
+                "GetManagedObjects",
+                None,
+                None,
+                Gio.DBusCallFlags.NONE,
+                2500,
+                None,
+            )
+            objs = res.unpack()[0]
+        except Exception:
+            objs = {}
+
+        adapter_path = None
+        adapter_props = {}
+        devices = {}
+        upower_bats = self._query_upower_batteries()
+
+        for path, ifaces in sorted(objs.items()):
+            if "org.bluez.Adapter1" in ifaces and adapter_path is None:
+                adapter_path = path
+                adapter_props = ifaces["org.bluez.Adapter1"]
+
+        for path, ifaces in sorted(objs.items()):
+            if "org.bluez.Device1" in ifaces:
+                dprops = ifaces["org.bluez.Device1"]
+                if adapter_path and dprops.get("Adapter") != adapter_path:
+                    continue
+                battery = None
+                if "org.bluez.Battery1" in ifaces:
+                    battery = ifaces["org.bluez.Battery1"].get("Percentage", None)
+                if battery is None:
+                    addr = str(dprops.get("Address", "")).upper()
+                    if addr in upower_bats:
+                        battery = upower_bats[addr]
+                devices[path] = {"props": dprops, "battery": battery}
+
+        self._bt_adapter_path = adapter_path
+        self._bt_adapter_props = adapter_props
+        self._bt_devices = devices
+        self._render_bt_lists()
+
+    def _set_bluez_prop(self, path, iface, prop, variant_val):
+        if self._sys_bus is None or not path:
+            return False
+        try:
+            self._sys_bus.call_sync(
+                BLUEZ_BUS,
+                path,
+                "org.freedesktop.DBus.Properties",
+                "Set",
+                GLib.Variant("(ssv)", (iface, prop, variant_val)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                2500,
+                None,
+            )
+            return True
+        except Exception as e:
+            self.show_toast(f"Bluetooth error: {e}")
+            return False
+
+    def _on_bt_power_toggled(self, sw, _pspec):
+        if self._bt_switch_guard or not self._bt_adapter_path:
+            return
+        val = sw.get_active()
+        ok = self._set_bluez_prop(self._bt_adapter_path, "org.bluez.Adapter1", "Powered", GLib.Variant("b", val))
+        if ok:
+            self.show_toast(f"Bluetooth {'enabled' if val else 'disabled'}")
+            if val:
+                self._set_bluez_prop(self._bt_adapter_path, "org.bluez.Adapter1", "Pairable", GLib.Variant("b", True))
+        self.refresh_bluez_objects()
+
+    def _on_bt_discoverable_toggled(self, sw, _pspec):
+        if self._bt_disc_guard or not self._bt_adapter_path:
+            return
+        val = sw.get_active()
+        ok = self._set_bluez_prop(self._bt_adapter_path, "org.bluez.Adapter1", "Discoverable", GLib.Variant("b", val))
+        if ok:
+            self.show_toast("Adapter is now discoverable" if val else "Adapter hidden from discovery")
+        self.refresh_bluez_objects()
+
+    def toggle_bt_power_menu(self):
+        self.bt_power_sw.set_active(not self.bt_power_sw.get_active())
+
+    def toggle_bt_discoverable_menu(self):
+        self.bt_disc_sw.set_active(not self.bt_disc_sw.get_active())
+
+    def toggle_bt_discovery(self):
+        if self._sys_bus is None or not self._bt_adapter_path:
+            self.show_toast("No Bluetooth adapter available")
+            return
+        discovering = bool(self._bt_adapter_props.get("Discovering", False))
+        if not discovering and not self._bt_adapter_props.get("Powered", False):
+            self.show_toast("Turn on Bluetooth Power first")
+            return
+        method = "StopDiscovery" if discovering else "StartDiscovery"
+        try:
+            self._sys_bus.call_sync(
+                BLUEZ_BUS,
+                self._bt_adapter_path,
+                "org.bluez.Adapter1",
+                method,
+                None,
+                None,
+                Gio.DBusCallFlags.NONE,
+                3000,
+                None,
+            )
+            self.show_toast("Stopped Bluetooth scan" if discovering else "Scanning for nearby Bluetooth devices…")
+        except Exception as e:
+            self.show_toast(f"Discovery failed: {e}")
+        self.refresh_bluez_objects()
+
+    def _stop_discovery_if_active(self):
+        if self._sys_bus and self._bt_adapter_path and self._bt_adapter_props.get("Discovering", False):
+            try:
+                self._sys_bus.call_sync(
+                    BLUEZ_BUS,
+                    self._bt_adapter_path,
+                    "org.bluez.Adapter1",
+                    "StopDiscovery",
+                    None,
+                    None,
+                    Gio.DBusCallFlags.NONE,
+                    2000,
+                    None,
+                )
+            except Exception:
+                pass
+
+    def _render_bt_lists(self):
+        for ch in self.bt_paired_box.get_children():
+            self.bt_paired_box.remove(ch)
+        for ch in self.bt_nearby_box.get_children():
+            self.bt_nearby_box.remove(ch)
+
+        if not self._bt_adapter_path:
+            self.bt_adapter_lbl.set_text("No Bluetooth Adapter Detected")
+            self.bt_power_sw.set_sensitive(False)
+            self.bt_disc_sw.set_sensitive(False)
+            self.btn_bt_scan.set_sensitive(False)
+            self.bt_spinner.stop()
+            card = MuaGlassCard()
+            lbl = Gtk.Label(label="No Bluetooth controller found on this system.")
+            lbl.get_style_context().add_class("mua-dim")
+            card.pack_start(lbl, False, False, 8)
+            self.bt_paired_box.pack_start(card, False, False, 0)
+            self.bt_paired_box.show_all()
+            return
+
+        powered = bool(self._bt_adapter_props.get("Powered", False))
+        discoverable = bool(self._bt_adapter_props.get("Discoverable", False))
+        discovering = bool(self._bt_adapter_props.get("Discovering", False))
+        alias = self._bt_adapter_props.get("Alias") or self._bt_adapter_props.get("Name") or "Bluetooth"
+        addr = self._bt_adapter_props.get("Address", "")
+
+        self.bt_adapter_lbl.set_text(f"{alias} ({addr})" if addr else alias)
+        self.bt_power_sw.set_sensitive(True)
+        self.bt_disc_sw.set_sensitive(powered)
+        self.btn_bt_scan.set_sensitive(powered)
+
+        self._bt_switch_guard = True
+        self.bt_power_sw.set_active(powered)
+        self._bt_switch_guard = False
+
+        self._bt_disc_guard = True
+        self.bt_disc_sw.set_active(discoverable)
+        self._bt_disc_guard = False
+
+        if discovering:
+            self.bt_spinner.start()
+            self.btn_bt_scan.set_label("Stop Scan")
+        else:
+            self.bt_spinner.stop()
+            self.btn_bt_scan.set_label("Scan for Devices")
+
+        paired_list = []
+        nearby_list = []
+        for path, entry in self._bt_devices.items():
+            p = entry["props"]
+            if p.get("Paired", False):
+                paired_list.append((path, entry))
+            else:
+                nearby_list.append((path, entry))
+
+        paired_list.sort(key=lambda x: (0 if x[1]["props"].get("Connected") else 1, (x[1]["props"].get("Alias") or "").lower()))
+        nearby_list.sort(key=lambda x: (-(x[1]["props"].get("RSSI", -120)), (x[1]["props"].get("Alias") or "").lower()))
+
+        if not paired_list:
+            c = MuaGlassCard()
+            l = Gtk.Label(label="No paired devices yet. Click Scan for Devices to discover nearby Bluetooth hardware.")
+            l.get_style_context().add_class("mua-dim")
+            c.pack_start(l, False, False, 6)
+            self.bt_paired_box.pack_start(c, False, False, 0)
+        else:
+            for path, entry in paired_list:
+                self.bt_paired_box.pack_start(self._build_bt_device_row(path, entry, paired=True), False, False, 0)
+
+        if not nearby_list:
+            c = MuaGlassCard()
+            msg = "Scanning for nearby Bluetooth devices…" if discovering else "No unpaired devices visible. Click Scan for Devices."
+            l = Gtk.Label(label=msg)
+            l.get_style_context().add_class("mua-dim")
+            c.pack_start(l, False, False, 6)
+            self.bt_nearby_box.pack_start(c, False, False, 0)
+        else:
+            for path, entry in nearby_list:
+                self.bt_nearby_box.pack_start(self._build_bt_device_row(path, entry, paired=False), False, False, 0)
+
+        self.bt_paired_box.show_all()
+        self.bt_nearby_box.show_all()
+
+    def _build_bt_device_row(self, path, entry, paired):
+        p = entry["props"]
+        bat = entry["battery"]
+        name = p.get("Alias") or p.get("Name") or p.get("Address") or "Unknown Device"
+        addr = p.get("Address", "")
+        connected = bool(p.get("Connected", False))
+        trusted = bool(p.get("Trusted", False))
+        rssi = p.get("RSSI", None)
+        icon_name = _bt_device_icon(p.get("Icon", ""), int(p.get("Class", 0) or 0))
+
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        row.get_style_context().add_class("conn-row-card")
+        if connected:
+            row.get_style_context().add_class("conn-row-connected")
+
+        ic = Gtk.Image.new_from_icon_name(icon_name, Gtk.IconSize.LARGE_TOOLBAR)
+        row.pack_start(ic, False, False, 0)
+
+        col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        trow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        nl = Gtk.Label(label=name, xalign=0)
+        nl.set_ellipsize(Pango.EllipsizeMode.END)
+        trow.pack_start(nl, False, False, 0)
+
+        if connected:
+            trow.pack_start(_make_badge("Connected", "conn-badge-green"), False, False, 0)
+        if trusted:
+            trow.pack_start(_make_badge("Trusted", "conn-badge-dim"), False, False, 0)
+        if bat is not None:
+            trow.pack_start(_make_badge(f"🔋 {int(bat)}%", "conn-badge-amber"), False, False, 0)
+        col.pack_start(trow, False, False, 0)
+
+        meta = [addr]
+        if rssi is not None:
+            meta.append(f"RSSI {rssi} dBm")
+        ml = Gtk.Label(xalign=0)
+        ml.get_style_context().add_class("mua-dim")
+        ml.set_markup(f"<small>{GLib.markup_escape_text(' • '.join(meta))}</small>")
+        col.pack_start(ml, False, False, 0)
+        row.pack_start(col, True, True, 0)
+
+        # Action buttons
+        acts = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        if paired:
+            btn_conn = Gtk.Button(label="Disconnect" if connected else "Connect")
+            btn_conn.get_style_context().add_class("mua-btn")
+            if not connected:
+                btn_conn.get_style_context().add_class("mua-btn-accent")
+            btn_conn.connect("clicked", lambda _b, dp=path, c=connected, nm=name: self._bt_toggle_connect(dp, c, nm))
+            acts.pack_start(btn_conn, False, False, 0)
+
+            btn_tr = Gtk.Button(label="Untrust" if trusted else "Trust")
+            btn_tr.get_style_context().add_class("mua-btn")
+            btn_tr.connect("clicked", lambda _b, dp=path, tr=trusted, nm=name: self._bt_toggle_trust(dp, tr, nm))
+            acts.pack_start(btn_tr, False, False, 0)
+
+            btn_rm = Gtk.Button(label="Forget")
+            btn_rm.get_style_context().add_class("conn-btn-danger")
+            btn_rm.connect("clicked", lambda _b, dp=path, nm=name: self._bt_remove_device(dp, nm))
+            acts.pack_start(btn_rm, False, False, 0)
+        else:
+            btn_pair = Gtk.Button(label="Pair")
+            btn_pair.get_style_context().add_class("mua-btn")
+            btn_pair.get_style_context().add_class("mua-btn-accent")
+            btn_pair.connect("clicked", lambda _b, dp=path, nm=name: self._bt_pair_device(dp, nm))
+            acts.pack_start(btn_pair, False, False, 0)
+
+        row.pack_end(acts, False, False, 0)
+        return row
+
+    def _bt_pair_device(self, dev_path, name):
+        self._stop_discovery_if_active()
+        self.show_toast(f"Pairing with {name}…", 3000)
+
+        def _on_paired(bus, res):
+            try:
+                bus.call_finish(res)
+                self._set_bluez_prop(dev_path, "org.bluez.Device1", "Trusted", GLib.Variant("b", True))
+                self.show_toast(f"Paired with {name}! Connecting…")
+                self._bt_toggle_connect(dev_path, False, name)
+            except GLib.Error as e:
+                self.show_toast(f"Pairing failed: {e.message}", 3500)
+            self.refresh_bluez_objects()
+
+        self._sys_bus.call(
+            BLUEZ_BUS,
+            dev_path,
+            "org.bluez.Device1",
+            "Pair",
+            None,
+            None,
+            Gio.DBusCallFlags.NONE,
+            35000,
+            None,
+            _on_paired,
+        )
+
+    def _bt_toggle_connect(self, dev_path, currently_connected, name):
+        method = "Disconnect" if currently_connected else "Connect"
+        self.show_toast(f"{'Disconnecting' if currently_connected else 'Connecting'} {name}…")
+
+        def _on_done(bus, res):
+            try:
+                bus.call_finish(res)
+                self.show_toast(f"{name} {'disconnected' if currently_connected else 'connected'}")
+            except GLib.Error as e:
+                self.show_toast(f"{method} failed: {e.message}", 3500)
+            self.refresh_bluez_objects()
+
+        self._sys_bus.call(
+            BLUEZ_BUS,
+            dev_path,
+            "org.bluez.Device1",
+            method,
+            None,
+            None,
+            Gio.DBusCallFlags.NONE,
+            20000,
+            None,
+            _on_done,
+        )
+
+    def _bt_toggle_trust(self, dev_path, currently_trusted, name):
+        new_val = not currently_trusted
+        if self._set_bluez_prop(dev_path, "org.bluez.Device1", "Trusted", GLib.Variant("b", new_val)):
+            self.show_toast(f"{name} {'trusted' if new_val else 'untrusted'}")
+            self.refresh_bluez_objects()
+
+    def _bt_remove_device(self, dev_path, name):
+        if not self._bt_adapter_path:
+            return
+        try:
+            self._sys_bus.call_sync(
+                BLUEZ_BUS,
+                self._bt_adapter_path,
+                "org.bluez.Adapter1",
+                "RemoveDevice",
+                GLib.Variant("(o)", (dev_path,)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                3000,
+                None,
+            )
+            self.show_toast(f"Removed {name}")
+        except Exception as e:
+            self.show_toast(f"Remove failed: {e}")
+        self.refresh_bluez_objects()
+
+    # ==================================================================
+    # LENS 3: DETAILS & STATUS (DIAGNOSTICS)
+    # ==================================================================
+    def _build_diag_lens(self):
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        outer.set_margin_top(12)
+        outer.set_margin_bottom(10)
+        outer.set_margin_start(16)
+        outer.set_margin_end(16)
+
+        # Live Interface Table
+        hdr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hdr_row.pack_start(MuaSectionHeader("Network Interfaces", icon="network-wired-symbolic"), True, True, 0)
+        btn_ref = Gtk.Button(label="Refresh")
+        btn_ref.get_style_context().add_class("mua-btn")
+        btn_ref.connect("clicked", lambda *_: self.refresh_diagnostics())
+        hdr_row.pack_end(btn_ref, False, False, 0)
+        outer.pack_start(hdr_row, False, False, 0)
+
+        self.if_store = Gtk.ListStore(str, str, str, str, str, str)
+        tv = Gtk.TreeView(model=self.if_store)
+        tv.set_headers_visible(True)
+        for idx, col_title in enumerate(("Interface", "State", "IPv4 / IPv6", "MAC Address", "Rx Total", "Tx Total")):
+            r = Gtk.CellRendererText()
+            col = Gtk.TreeViewColumn(col_title, r, text=idx)
+            col.set_resizable(True)
+            col.set_expand(idx in (2, 3))
+            tv.append_column(col)
+
+        sw_tv = Gtk.ScrolledWindow()
+        sw_tv.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        sw_tv.set_size_request(-1, 170)
+        sw_tv.add(tv)
+
+        if_card = MuaGlassCard(spacing=0)
+        if_card.pack_start(sw_tv, True, True, 0)
+        outer.pack_start(if_card, False, False, 0)
+
+        # Bottom split: Route/DNS Summary + Ping Quick-Check
+        bottom = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+
+        # Route & DNS card
+        route_card = MuaGlassCard(spacing=6)
+        route_card.set_size_request(330, -1)
+        route_card.pack_start(MuaSectionHeader("Route & DNS Summary", icon="network-server-symbolic"), False, False, 0)
+        self.route_lbl = Gtk.Label(label="Loading…", xalign=0, yalign=0)
+        self.route_lbl.set_selectable(True)
+        self.route_lbl.set_line_wrap(True)
+        self.route_lbl.get_style_context().add_class("conn-mono")
+        route_card.pack_start(self.route_lbl, True, True, 0)
+        bottom.pack_start(route_card, False, False, 0)
+
+        # Ping Quick-Check card
+        ping_card = MuaGlassCard(spacing=8)
+        ping_card.pack_start(MuaSectionHeader("Ping Quick-Check", icon="utilities-terminal-symbolic"), False, False, 0)
+
+        prow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.ping_entry = Gtk.Entry()
+        self.ping_entry.set_text("1.1.1.1")
+        self.ping_entry.set_placeholder_text("Host or IP (e.g. 1.1.1.1, google.com)")
+        self.ping_entry.connect("activate", lambda *_: self._start_ping())
+        prow.pack_start(self.ping_entry, True, True, 0)
+
+        self.btn_ping = Gtk.Button(label="Ping (4)")
+        self.btn_ping.get_style_context().add_class("mua-btn")
+        self.btn_ping.get_style_context().add_class("mua-btn-accent")
+        self.btn_ping.connect("clicked", lambda *_: self._start_ping())
+        prow.pack_start(self.btn_ping, False, False, 0)
+        ping_card.pack_start(prow, False, False, 0)
+
+        self.ping_buf = Gtk.TextBuffer()
+        self.ping_buf.set_text("Ready. Enter a host or IP and click Ping.\n")
+        ping_tv = Gtk.TextView(buffer=self.ping_buf)
+        ping_tv.set_editable(False)
+        ping_tv.set_monospace(True)
+        ping_tv.get_style_context().add_class("mua-code")
+        sw_p = Gtk.ScrolledWindow()
+        sw_p.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        sw_p.add(ping_tv)
+        ping_card.pack_start(sw_p, True, True, 0)
+
+        bottom.pack_start(ping_card, True, True, 0)
+        outer.pack_start(bottom, True, True, 0)
+        return outer
+
+    def refresh_diagnostics(self):
+        def _worker():
+            rows = []
+            rc, ip_out, _ = _run_cmd(["ip", "-j", "addr"], timeout=4)
+            if rc == 0 and ip_out:
+                try:
+                    data = json.loads(ip_out)
+                    for item in data:
+                        ifname = item.get("ifname", "?")
+                        state = item.get("operstate", "UNKNOWN")
+                        mac = item.get("address", "—")
+                        ips = []
+                        for ai in item.get("addr_info", []):
+                            loc = ai.get("local")
+                            pref = ai.get("prefixlen")
+                            if loc:
+                                ips.append(f"{loc}/{pref}" if pref is not None else loc)
+                        rx_b, tx_b = 0, 0
+                        try:
+                            rx_b = int(open(f"/sys/class/net/{ifname}/statistics/rx_bytes").read().strip())
+                            tx_b = int(open(f"/sys/class/net/{ifname}/statistics/tx_bytes").read().strip())
+                        except Exception:
+                            pass
+                        rows.append((ifname, state, ", ".join(ips[:2]) or "—", mac, _fmt_bytes(rx_b), _fmt_bytes(tx_b)))
+                except Exception:
+                    pass
+
+            # Route & DNS
+            _, rt_out, _ = _run_cmd(["ip", "route", "show", "default"], timeout=3)
+            dns_servers = []
+            if os.path.isfile("/etc/resolv.conf"):
+                try:
+                    for ln in open("/etc/resolv.conf", "r", encoding="utf-8"):
+                        ln = ln.strip()
+                        if ln.startswith("nameserver"):
+                            parts = ln.split()
+                            if len(parts) >= 2:
+                                dns_servers.append(parts[1])
+                except Exception:
+                    pass
+            hostname = os.uname().nodename
+            summary = (
+                f"Hostname: {hostname}\n\n"
+                f"Default Route:\n{rt_out or 'No default gateway'}\n\n"
+                f"DNS Servers:\n{', '.join(dns_servers) if dns_servers else 'None configured'}"
+            )
+
+            def _apply():
+                self.if_store.clear()
+                for r in rows:
+                    self.if_store.append(list(r))
+                self.route_lbl.set_text(summary)
+                return False
+
+            GLib.idle_add(_apply)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _start_ping(self):
+        if self._ping_proc is not None:
+            try:
+                self._ping_proc.terminate()
+            except Exception:
+                pass
+            self._ping_proc = None
+            self.btn_ping.set_label("Ping (4)")
+            return
+
+        target = self.ping_entry.get_text().strip()
+        if not target:
+            return
+        self.ping_buf.set_text(f"$ ping -c 4 {target}\n")
+        self.btn_ping.set_label("Stop")
+
+        def _worker():
+            try:
+                proc = subprocess.Popen(
+                    ["ping", "-c", "4", "-W", "2", target],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                )
+                self._ping_proc = proc
+                for line in proc.stdout:
+                    GLib.idle_add(self._append_ping_line, line)
+                proc.wait()
+            except Exception as e:
+                GLib.idle_add(self._append_ping_line, f"Error: {e}\n")
+            finally:
+                self._ping_proc = None
+                GLib.idle_add(lambda: (self.btn_ping.set_label("Ping (4)"), False)[1])
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _append_ping_line(self, line):
+        end_it = self.ping_buf.get_end_iter()
+        self.ping_buf.insert(end_it, line)
+        return False
+
+    # ------------------------------------------------------------------
+    # Cleanup
+    # ------------------------------------------------------------------
+    def _on_destroy(self, *_args):
+        if getattr(self, "_diag_timer", 0):
+            GLib.source_remove(self._diag_timer)
+            self._diag_timer = 0
+        if self._ping_proc is not None:
+            try:
+                self._ping_proc.terminate()
+            except Exception:
+                pass
+        self._stop_discovery_if_active()
+        if self._sys_bus is not None:
+            for sid in self._bt_sub_ids:
+                try:
+                    self._sys_bus.signal_unsubscribe(sid)
+                except Exception:
+                    pass
+            self._bt_sub_ids.clear()
+        if self._bt_agent is not None:
+            self._bt_agent.unregister()
+            self._bt_agent = None
+
+
+class ConnectivityApp(MuaApplication):
+    def __init__(self, initial_tab="wifi"):
+        super().__init__("org.unity78.Connectivity")
+        self._initial_tab = initial_tab
+        self._win = None
+
+    def do_activate(self):
+        if self._win is None:
+            self._win = ConnectivityWindow(self, initial_tab=self._initial_tab)
+        self._win.show_all()
+        self._win.present()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Unity 7.8 Network & Bluetooth Manager")
+    parser.add_argument("--tab", choices=("wifi", "bluetooth", "diagnostics"), default="wifi")
+    args, remaining = parser.parse_known_args()
+    app = ConnectivityApp(initial_tab=args.tab)
+    sys.exit(app.run([sys.argv[0]] + remaining))
+
+
+if __name__ == "__main__":
+    main()

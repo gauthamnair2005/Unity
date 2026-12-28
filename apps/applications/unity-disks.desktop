@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Disks
+GenericName=Disk Management Utility
+Comment=Manage drives, partitions, filesystems, and ISO disk images
+Exec=/opt/unity-7.8/bin/unity-disks
+Icon=unity-disks
+Terminal=false
+Categories=System;Utility;
+Keywords=Disks;Drive;Partition;Format;Resize;Mount;ISO;SMART;Storage;USB;NVMe;
+StartupNotify=true
+StartupWMClass=unity-disks
