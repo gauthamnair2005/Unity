@@ -18,7 +18,10 @@ if [ -d "$STAGE_DIR$PREFIX" ]; then
   rsync -a --delete "$STAGE_DIR$PREFIX/" "$PREFIX/"
 fi
 
-install -d "$PREFIX/bin" "$PREFIX/libexec" "$PREFIX/etc/compizconfig" "$PREFIX/etc/xdg/autostart" "$PREFIX/lib/compiz" "$PREFIX/share/compiz"
+install -d "$PREFIX/bin" "$PREFIX/libexec" "$PREFIX/share/mua" "$PREFIX/etc/compizconfig" "$PREFIX/etc/xdg/autostart" "$PREFIX/lib/compiz" "$PREFIX/share/compiz"
+if [ -f "$ROOT/themes/mua/mua.css" ]; then
+  install -m 644 "$ROOT/themes/mua/mua.css" "$PREFIX/share/mua/mua.css"
+fi
 install -m 755 "$ROOT/session/unity-7.8-session" "$PREFIX/bin/unity-7.8-session"
 install -m 755 "$ROOT/session/unity-7.8-compiz-launcher" "$PREFIX/libexec/unity-7.8-compiz-launcher"
 install -m 755 "$ROOT/session/unity-78-session-manager" "$PREFIX/libexec/unity-78-session-manager"

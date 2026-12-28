@@ -220,6 +220,8 @@ install -m 644 "$ROOT/scopes/applications/unity-dash-music.desktop" "$STAGE/shar
 
 echo "=== [5/6] Building & Installing Native Unity 7.8.1 MUA Suite, Theme, Icons & Standalone Daemons ==="
 install -m 644 "$ROOT/apps/mua/mua"/*.py "$STAGE/lib/mua/mua/"
+install -d "$STAGE/share/mua"
+install -m 644 "$ROOT/themes/mua/mua.css" "$STAGE/share/mua/mua.css"
 
 # Unity-Chameleon GTK3 theme & Unity-Mono-Flat monochrome Dash-style icon theme
 install -d "$STAGE/share/themes/Unity-Chameleon/gtk-3.0"

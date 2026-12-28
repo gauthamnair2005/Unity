@@ -1,0 +1,2149 @@
+/*
+ * ============================================================================
+ *  Unity 7.8 — Canonical MUA Runtime Stylesheet (mua.css)
+ * ============================================================================
+ *  Single source of truth for ALL Modern Unity Applications (MUA):
+ *    - Python MUA SDK (`apps/mua/mua/theme.py`)
+ *    - Rust MUA SDK (`rust/mua-rs/crates/mua-theme`)
+ *    - Vala Native Apps (`unity-calculator`, `unity-desktop`)
+ *    - Shell overlays (`unity-78-panel-shell`, `unity-78-osk`, `unity-run`,
+ *      `unity-auth`, `unity-clipboard-emoji`)
+ *
+ *  Installed to: /opt/unity-7.8/share/mua/mua.css
+ *  Runtime override env: $MUA_STYLESHEET
+ *  Optional user layer:  ~/.config/unity-7.8/mua-override.css
+ *
+ *  Live Hot-Reload:
+ *    Both the Python and Rust MUA runtimes watch this file with Gio.FileMonitor.
+ *    Editing or upgrading this single stylesheet (e.g. a MUA 2.0 redesign)
+ *    immediately updates EVERY MUA app — including running apps and compiled
+ *    Rust binaries — without recompiling or modifying individual apps.
+ * ============================================================================
+ */
+
+/* --------------------------------------------------------------------------
+ *  0. SEMANTIC DESIGN TOKENS (MUA 2.0 Theme API)
+ *     `@mua_accent`, `@mua_accent_hover`, and `@mua_accent_border` are
+ *     dynamically overridden at runtime (PRIORITY_USER + 10) by the active
+ *     Chameleon or Custom Accent Color.
+ * -------------------------------------------------------------------------- */
+@define-color mua_accent #DD4814;
+@define-color mua_accent_hover #E95420;
+@define-color mua_accent_border #F19A7C;
+
+@define-color mua_fg #FFFFFF;
+@define-color mua_fg_dim rgba(255, 255, 255, 0.80);
+@define-color mua_fg_muted rgba(255, 255, 255, 0.56);
+@define-color mua_light_fg #141414;
+@define-color mua_light_fg_dim rgba(20, 20, 20, 0.72);
+
+@define-color mua_surface rgba(8, 6, 12, 0.38);
+@define-color mua_surface_elevated rgba(8, 6, 12, 0.48);
+@define-color mua_surface_subtle rgba(255, 255, 255, 0.06);
+@define-color mua_surface_hover rgba(255, 255, 255, 0.14);
+@define-color mua_surface_input rgba(0, 0, 0, 0.34);
+
+@define-color mua_border rgba(255, 255, 255, 0.16);
+@define-color mua_border_strong rgba(255, 255, 255, 0.36);
+@define-color mua_border_subtle rgba(255, 255, 255, 0.11);
+
+@define-color mua_success #2ECC71;
+@define-color mua_warning #F39C12;
+@define-color mua_danger #E74C3C;
+@define-color mua_info #3584E4;
+
+
+/* ==========================================================================
+ *  1. CORE MUA GLASS CHROME & SHARED WIDGETS (Python + Rust SDK)
+ * ========================================================================== */
+
+window.mua-window,
+dialog.mua-dialog {
+    background-color: transparent;
+    color: @mua_fg;
+    font-family: "Ubuntu", "Cantarell", sans-serif;
+}
+
+window.mua-window label,
+dialog.mua-dialog label {
+    color: @mua_fg;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.94), 0 0 5px rgba(0, 0, 0, 0.58);
+}
+
+window.mua-window button,
+dialog.mua-dialog button {
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.90);
+}
+
+/* Adaptive Light-Surface Contrast (auto-toggled when Chameleon luminance > 0.50) */
+window.mua-window.mua-light,
+window.mua-window.mua-light label,
+dialog.mua-dialog.mua-light,
+dialog.mua-dialog.mua-light label {
+    color: @mua_light_fg;
+    text-shadow: 0 1px 2px rgba(255, 255, 255, 0.85);
+}
+window.mua-window.mua-light .mua-dim,
+window.mua-window.mua-light .mua-subtitle {
+    color: @mua_light_fg_dim;
+    text-shadow: 0 1px 2px rgba(255, 255, 255, 0.70);
+}
+window.mua-window.mua-light button,
+window.mua-window.mua-light button label {
+    color: @mua_light_fg;
+    text-shadow: 0 1px 2px rgba(255, 255, 255, 0.80);
+}
+window.mua-window.mua-light button.mua-btn-accent,
+window.mua-window.mua-light button.mua-btn-accent label,
+window.mua-window.mua-light button.suggested-action,
+window.mua-window.mua-light button.suggested-action label {
+    color: #FFFFFF;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.65);
+}
+window.mua-window.mua-light .mua-card {
+    background-color: rgba(0, 0, 0, 0.06);
+    border-color: rgba(0, 0, 0, 0.16);
+}
+
+.mua-subtitle,
+.mua-dim {
+    color: @mua_fg_dim;
+}
+
+.mua-title {
+    font-size: 20px;
+    font-weight: 300;
+    color: @mua_fg;
+    letter-spacing: 0.2px;
+}
+
+.mua-section-title,
+.mua-section-header {
+    font-size: 14px;
+    font-weight: 500;
+    color: rgba(255, 255, 255, 0.94);
+}
+
+/* Authentic Unity 7 Dash Top Control Strip */
+.mua-header {
+    background-color: rgba(0, 0, 0, 0.14);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+    padding: 4px 10px;
+    min-height: 24px;
+}
+
+.mua-header-max {
+    background-color: transparent;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+    padding: 4px 10px;
+    min-height: 24px;
+}
+
+.mua-header-title {
+    font-size: 13px;
+    font-weight: 500;
+    color: rgba(255, 255, 255, 0.92);
+}
+
+button.mua-win-btn {
+    background-image: none;
+    background-color: transparent;
+    border: none;
+    border-radius: 999px;
+    padding: 2px;
+    min-width: 22px;
+    min-height: 22px;
+    box-shadow: none;
+}
+button.mua-win-btn:hover {
+    background-color: @mua_surface_hover;
+}
+
+/* Authentic Unity 7 Dash Search Box */
+.mua-search-wrap {
+    background-color: rgba(0, 0, 0, 0.36);
+    border: 1px solid rgba(255, 255, 255, 0.50);
+    border-radius: 3px;
+    padding: 5px 10px;
+    box-shadow: inset 0 1px 4px rgba(0, 0, 0, 0.42);
+}
+.mua-search-wrap.mua-search-focused {
+    border-color: rgba(255, 255, 255, 0.85);
+    box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.22), inset 0 1px 4px rgba(0, 0, 0, 0.42);
+}
+entry.mua-search {
+    background-image: none;
+    background-color: transparent;
+    color: @mua_fg;
+    caret-color: @mua_fg;
+    border: none;
+    padding: 2px 4px;
+    font-size: 16px;
+    font-weight: 300;
+    box-shadow: none;
+}
+entry.mua-search:focus {
+    box-shadow: none;
+    border: none;
+}
+
+/* Glass Cards */
+.mua-card {
+    background-color: @mua_surface;
+    border: 1px solid @mua_border;
+    border-radius: 5px;
+    padding: 12px 14px;
+}
+
+/* Dash-style Glass Tiles */
+button.mua-tile,
+.mua-tile {
+    background-image: none;
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    padding: 10px 8px;
+    color: @mua_fg;
+    box-shadow: none;
+    transition: all 130ms ease-out;
+}
+button.mua-tile:hover,
+.mua-tile:hover {
+    background-color: @mua_surface_hover;
+    border-color: @mua_border_strong;
+    box-shadow: 0 0 14px rgba(255, 255, 255, 0.14);
+}
+button.mua-tile:active,
+.mua-tile:active {
+    background-color: alpha(@mua_accent, 0.34);
+    border-color: alpha(@mua_accent_hover, 0.85);
+}
+
+/* Unity Shutdown-Prompt Circular Action Buttons */
+button.mua-circle-btn {
+    background-image: none;
+    background-color: @mua_surface_subtle;
+    border: 1px solid rgba(255, 255, 255, 0.24);
+    border-radius: 999px;
+    min-width: 68px;
+    min-height: 68px;
+    padding: 0;
+    color: @mua_fg;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
+    transition: all 140ms ease-out;
+}
+button.mua-circle-btn:hover {
+    background-color: rgba(255, 255, 255, 0.20);
+    border-color: rgba(255, 255, 255, 0.75);
+    box-shadow: 0 0 18px rgba(255, 255, 255, 0.25);
+}
+button.mua-circle-btn:active {
+    background-color: alpha(@mua_accent, 0.55);
+    border-color: @mua_accent_hover;
+}
+
+/* Glass Pill Buttons */
+button.mua-btn {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.09);
+    border: 1px solid rgba(255, 255, 255, 0.26);
+    border-radius: 3px;
+    padding: 6px 14px;
+    color: @mua_fg;
+    box-shadow: none;
+}
+button.mua-btn:hover {
+    background-color: rgba(255, 255, 255, 0.20);
+    border-color: rgba(255, 255, 255, 0.56);
+}
+button.mua-btn:disabled {
+    opacity: 0.42;
+}
+button.mua-btn-accent,
+button.suggested-action {
+    background-image: none;
+    background-color: alpha(@mua_accent_hover, 0.90);
+    border-color: alpha(@mua_accent_border, 0.65);
+    color: #FFFFFF;
+}
+button.mua-btn-accent:hover,
+button.suggested-action:hover {
+    background-color: @mua_accent_hover;
+    border-color: alpha(@mua_accent_border, 0.88);
+    color: #FFFFFF;
+}
+
+/* Authentic Unity 7 Dash Bottom Lens Navigation Bar */
+.mua-lens-bar {
+    background-color: rgba(0, 0, 0, 0.36);
+    border-top: 1px solid @mua_border_subtle;
+    padding: 0 12px 4px 12px;
+    min-height: 44px;
+}
+button.mua-lens-btn {
+    background-image: none;
+    background-color: transparent;
+    border: none;
+    border-radius: 0;
+    padding: 2px 14px 4px 14px;
+    color: rgba(255, 255, 255, 0.50);
+    opacity: 0.48;
+    box-shadow: none;
+    transition: opacity 120ms ease-out;
+}
+button.mua-lens-btn:hover {
+    background-color: transparent;
+    color: @mua_fg;
+    opacity: 0.85;
+}
+button.mua-lens-btn.mua-lens-active {
+    color: @mua_fg;
+    opacity: 1.0;
+    background-color: transparent;
+}
+
+/* Sleek Glass Controls (Switch, Scale, Progress, Checks, Code View, Scrollbars) */
+switch.mua-switch {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.16);
+    border: 1px solid rgba(255, 255, 255, 0.26);
+    border-radius: 14px;
+    color: transparent;
+}
+switch.mua-switch:checked,
+window.mua-window switch:checked {
+    background-color: @mua_accent;
+    border-color: alpha(@mua_accent_border, 0.60);
+}
+switch.mua-switch slider {
+    background-image: none;
+    background-color: #FFFFFF;
+    border-radius: 12px;
+}
+
+scale.mua-slider trough {
+    background-color: rgba(255, 255, 255, 0.18);
+    border: none;
+    border-radius: 4px;
+    min-height: 5px;
+}
+scale.mua-slider highlight,
+window.mua-window scale highlight {
+    background-color: @mua_accent_hover;
+    border-radius: 4px;
+}
+scale.mua-slider slider {
+    background-image: none;
+    background-color: #FFFFFF;
+    border: 1px solid rgba(0, 0, 0, 0.35);
+    border-radius: 999px;
+    min-width: 15px;
+    min-height: 15px;
+}
+scale.mua-slider slider:hover,
+window.mua-window scale slider:hover {
+    border-color: @mua_accent_hover;
+}
+
+window.mua-window progressbar progress {
+    background-color: @mua_accent;
+}
+
+window.mua-window checkbutton check:checked,
+window.mua-window radiobutton radio:checked {
+    background-color: @mua_accent;
+    border-color: alpha(@mua_accent_border, 0.70);
+}
+
+.mua-toast {
+    background-color: rgba(0, 0, 0, 0.62);
+    border: 1px solid rgba(255, 255, 255, 0.24);
+    border-radius: 18px;
+    padding: 5px 14px;
+    color: @mua_fg;
+}
+
+textview.mua-code,
+textview.mua-code text {
+    background-color: rgba(0, 0, 0, 0.34);
+    color: #F2F1F0;
+    font-family: "Ubuntu Mono", monospace;
+    font-size: 12px;
+}
+
+scrolledwindow,
+viewport {
+    background-color: transparent;
+}
+
+separator.mua-sep {
+    background-color: rgba(255, 255, 255, 0.14);
+    min-height: 1px;
+}
+
+/* Shared MUA Glass Chrome for Native Apps (Toolbars, Sidebars, Lists, Trees, Tabs, Inputs) */
+.mua-toolbar {
+    background-color: @mua_surface;
+    border-bottom: 1px solid @mua_border;
+    padding: 5px 10px;
+}
+.mua-statusbar {
+    background-color: @mua_surface_elevated;
+    border-top: 1px solid @mua_border;
+    padding: 4px 12px;
+    font-size: 12px;
+}
+.mua-sidebar {
+    background-color: rgba(8, 6, 12, 0.42);
+    border-right: 1px solid @mua_border;
+}
+window.mua-window paned > separator {
+    background-color: rgba(255, 255, 255, 0.12);
+    min-width: 1px;
+    min-height: 1px;
+}
+button.mua-icon-btn {
+    background-image: none;
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    padding: 4px 7px;
+    color: @mua_fg;
+    box-shadow: none;
+    transition: all 110ms ease-out;
+}
+button.mua-icon-btn:hover {
+    background-color: @mua_surface_hover;
+    border-color: rgba(255, 255, 255, 0.28);
+}
+button.mua-icon-btn:active,
+button.mua-icon-btn:checked {
+    background-color: alpha(@mua_accent, 0.80);
+    border-color: alpha(@mua_accent_border, 0.58);
+    color: #FFFFFF;
+}
+button.mua-icon-btn:disabled {
+    opacity: 0.42;
+}
+window.mua-window entry:not(.mua-search),
+window.mua-window spinbutton {
+    background-image: none;
+    background-color: @mua_surface_input;
+    color: @mua_fg;
+    caret-color: @mua_fg;
+    border: 1px solid rgba(255, 255, 255, 0.30);
+    border-radius: 4px;
+    padding: 4px 8px;
+    box-shadow: none;
+}
+window.mua-window entry:not(.mua-search):focus {
+    border-color: alpha(@mua_accent_hover, 0.92);
+}
+window.mua-window combobox button.combo {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.09);
+    color: @mua_fg;
+    border: 1px solid rgba(255, 255, 255, 0.24);
+    border-radius: 4px;
+    padding: 4px 10px;
+    box-shadow: none;
+}
+window.mua-window combobox button.combo:hover {
+    background-color: rgba(255, 255, 255, 0.18);
+    border-color: rgba(255, 255, 255, 0.44);
+}
+window.mua-window list {
+    background-color: transparent;
+    color: @mua_fg;
+}
+window.mua-window list row {
+    background-color: transparent;
+    border-radius: 5px;
+    margin: 1px 4px;
+    padding: 5px 8px;
+    color: @mua_fg;
+}
+window.mua-window list row:hover {
+    background-color: rgba(255, 255, 255, 0.12);
+}
+window.mua-window list row:selected {
+    background-color: alpha(@mua_accent, 0.80);
+    color: #FFFFFF;
+}
+window.mua-window treeview.view,
+window.mua-window iconview.view {
+    background-color: transparent;
+    color: @mua_fg;
+}
+window.mua-window treeview.view:selected,
+window.mua-window iconview.view:selected {
+    background-color: alpha(@mua_accent, 0.80);
+    color: #FFFFFF;
+    border-radius: 5px;
+}
+window.mua-window treeview header button {
+    background-image: none;
+    background-color: rgba(0, 0, 0, 0.24);
+    color: rgba(255, 255, 255, 0.85);
+    border: none;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.14);
+    border-right: 1px solid rgba(255, 255, 255, 0.08);
+    padding: 5px 8px;
+    box-shadow: none;
+}
+window.mua-window notebook,
+window.mua-window notebook stack {
+    background-color: transparent;
+    border: none;
+}
+window.mua-window notebook header {
+    background-color: rgba(0, 0, 0, 0.22);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+}
+window.mua-window notebook header tab {
+    background-image: none;
+    background-color: transparent;
+    border: none;
+    border-bottom: 2px solid transparent;
+    padding: 6px 12px;
+    color: rgba(255, 255, 255, 0.70);
+    box-shadow: none;
+}
+window.mua-window notebook header tab:hover {
+    background-color: rgba(255, 255, 255, 0.08);
+    color: @mua_fg;
+}
+window.mua-window notebook header tab:checked {
+    background-color: rgba(255, 255, 255, 0.10);
+    border-bottom-color: @mua_accent_hover;
+    color: @mua_fg;
+}
+window.mua-window textview.mua-editor,
+window.mua-window textview.mua-editor text {
+    background-color: rgba(0, 0, 0, 0.22);
+    color: @mua_fg;
+    caret-color: @mua_accent_hover;
+}
+window.mua-window scrollbar {
+    background-color: transparent;
+}
+window.mua-window scrollbar slider {
+    background-color: rgba(255, 255, 255, 0.28);
+    border-radius: 6px;
+    min-width: 6px;
+    min-height: 6px;
+}
+window.mua-window scrollbar slider:hover {
+    background-color: rgba(255, 255, 255, 0.48);
+}
+
+
+/* ==========================================================================
+ *  2. PANEL SHELL, CONTROL CENTER & NOTIFICATION CENTER (.cc-*)
+ * ========================================================================== */
+
+window.cc-popup {
+    background-color: transparent;
+    color: @mua_fg;
+    font-family: "Ubuntu", "Cantarell", sans-serif;
+}
+window.cc-popup label {
+    color: @mua_fg;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.94), 0 0 5px rgba(0, 0, 0, 0.58);
+}
+window.cc-popup button {
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.90);
+}
+.cc-dim {
+    color: rgba(255, 255, 255, 0.82);
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.90);
+}
+window.cc-popup.mua-light,
+window.cc-popup.mua-light label,
+window.cc-popup.mua-light button,
+window.cc-popup.mua-light button label {
+    color: @mua_light_fg;
+    text-shadow: 0 1px 2px rgba(255, 255, 255, 0.85);
+}
+window.cc-popup.mua-light .cc-dim {
+    color: @mua_light_fg_dim;
+    text-shadow: 0 1px 2px rgba(255, 255, 255, 0.72);
+}
+window.cc-popup.mua-light .cc-tile.cc-active,
+window.cc-popup.mua-light .cc-tile.cc-active label,
+window.cc-popup.mua-light .cc-cal-today,
+window.cc-popup.mua-light .cc-cal-today label {
+    color: #FFFFFF;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.65);
+}
+window.cc-popup.mua-light .cc-tile,
+window.cc-popup.mua-light .cc-row-btn,
+window.cc-popup.mua-light .cc-notif-card {
+    background-color: rgba(0, 0, 0, 0.06);
+    border-color: rgba(0, 0, 0, 0.16);
+}
+window.cc-popup.mua-light .cc-section,
+window.cc-popup.mua-light .cc-footer {
+    background-color: rgba(255, 255, 255, 0.20);
+    border-color: rgba(0, 0, 0, 0.14);
+}
+.cc-toast-close {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.10);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    border-radius: 999px;
+    min-width: 22px;
+    min-height: 22px;
+    padding: 0 5px;
+    color: @mua_fg;
+    font-weight: 700;
+    box-shadow: none;
+}
+.cc-toast-close:hover {
+    background-color: @mua_accent_hover;
+    border-color: alpha(@mua_accent_border, 0.88);
+    color: #FFFFFF;
+}
+.cc-toast-action {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.12);
+    border: 1px solid rgba(255, 255, 255, 0.24);
+    border-radius: 5px;
+    padding: 3px 10px;
+    color: @mua_fg;
+    font-size: 12px;
+    box-shadow: none;
+}
+.cc-toast-action:hover {
+    background-color: @mua_accent_hover;
+    border-color: alpha(@mua_accent_border, 0.88);
+    color: #FFFFFF;
+}
+.cc-tile {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 7px;
+    padding: 8px 8px;
+    color: @mua_fg;
+    box-shadow: none;
+    transition: all 120ms ease-out;
+}
+.cc-tile:hover {
+    background-color: rgba(255, 255, 255, 0.16);
+    border-color: rgba(255, 255, 255, 0.30);
+}
+.cc-tile.cc-active {
+    background-color: alpha(@mua_accent_hover, 0.90);
+    border-color: alpha(@mua_accent_border, 0.65);
+    color: #FFFFFF;
+}
+.cc-tile.cc-active:hover {
+    background-color: @mua_accent_hover;
+    border-color: alpha(@mua_accent_border, 0.88);
+    color: #FFFFFF;
+}
+.cc-split-main {
+    border-top-right-radius: 0;
+    border-bottom-right-radius: 0;
+    border-right: none;
+}
+.cc-split-arrow {
+    border-top-left-radius: 0;
+    border-bottom-left-radius: 0;
+    border-left: 1px solid rgba(255, 255, 255, 0.16);
+    padding: 8px 6px;
+    min-width: 24px;
+}
+.cc-section {
+    background-color: rgba(8, 6, 12, 0.42);
+    border: 1px solid @mua_border;
+    border-radius: 8px;
+    padding: 10px 12px;
+}
+.cc-icon-btn {
+    background-image: none;
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 4px 6px;
+    color: @mua_fg;
+    box-shadow: none;
+}
+.cc-icon-btn:hover {
+    background-color: @mua_surface_hover;
+    border-color: rgba(255, 255, 255, 0.22);
+}
+.cc-media-play {
+    background-image: none;
+    background-color: alpha(@mua_accent_hover, 0.90);
+    border: 1px solid alpha(@mua_accent_border, 0.65);
+    border-radius: 999px;
+    min-width: 30px;
+    min-height: 30px;
+    padding: 0;
+    color: #FFFFFF;
+    box-shadow: none;
+}
+.cc-media-play:hover {
+    background-color: @mua_accent_hover;
+    border-color: alpha(@mua_accent_border, 0.88);
+}
+progressbar.cc-media-prog trough {
+    min-height: 3px;
+    border-radius: 2px;
+    background-color: rgba(255, 255, 255, 0.18);
+    border: none;
+}
+progressbar.cc-media-prog progress {
+    min-height: 3px;
+    border-radius: 2px;
+    background-color: @mua_accent_hover;
+    border: none;
+}
+.cc-row-btn {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 6px;
+    padding: 7px 10px;
+    color: @mua_fg;
+    box-shadow: none;
+}
+.cc-row-btn:hover {
+    background-color: @mua_surface_hover;
+    border-color: rgba(255, 255, 255, 0.28);
+}
+.cc-row-btn.cc-connected {
+    background-color: alpha(@mua_accent_hover, 0.30);
+    border-color: alpha(@mua_accent_hover, 0.72);
+}
+.cc-footer {
+    background-color: @mua_surface_elevated;
+    border-top: 1px solid @mua_border;
+    padding: 8px 12px;
+}
+.cc-clock-big {
+    font-size: 28px;
+    font-weight: 300;
+    letter-spacing: 0.4px;
+}
+.cc-cal-day {
+    background-image: none;
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 999px;
+    min-width: 34px;
+    min-height: 32px;
+    padding: 0;
+    color: @mua_fg;
+    box-shadow: none;
+    font-size: 12px;
+}
+.cc-cal-day:hover {
+    background-color: rgba(255, 255, 255, 0.15);
+}
+.cc-cal-today {
+    background-color: alpha(@mua_accent_hover, 0.90);
+    border-color: alpha(@mua_accent_border, 0.65);
+    color: #FFFFFF;
+    font-weight: 700;
+}
+.cc-cal-today:hover {
+    background-color: @mua_accent_hover;
+}
+.cc-cal-selected {
+    border-color: rgba(255, 255, 255, 0.72);
+    background-color: rgba(255, 255, 255, 0.18);
+}
+.cc-cal-muted {
+    color: rgba(255, 255, 255, 0.34);
+}
+.cc-notif-card {
+    background-color: rgba(255, 255, 255, 0.07);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 7px;
+    padding: 8px 10px;
+}
+entry.cc-pass {
+    background-image: none;
+    background-color: rgba(0, 0, 0, 0.40);
+    color: @mua_fg;
+    caret-color: @mua_fg;
+    border: 1px solid rgba(255, 255, 255, 0.42);
+    border-radius: 4px;
+    padding: 5px 8px;
+}
+
+
+/* ==========================================================================
+ *  3. UNITY SOFTWARE CENTER (.sw-*)
+ * ========================================================================== */
+
+.sw-header-bar {
+    padding: 4px 2px 8px 2px;
+}
+.sw-backend-pill {
+    background-color: rgba(255, 255, 255, 0.12);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    border-radius: 10px;
+    padding: 2px 9px;
+    font-size: 8.5pt;
+    font-weight: 600;
+    color: rgba(255, 255, 255, 0.92);
+}
+.sw-backend-pill-default {
+    background-color: alpha(@mua_accent_hover, 0.85);
+    border: 1px solid alpha(@mua_accent_border, 0.65);
+    color: #FFFFFF;
+}
+.sw-spotlight {
+    border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.28);
+    padding: 18px 22px;
+    min-height: 150px;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.32);
+}
+.sw-spotlight-title {
+    font-size: 18pt;
+    font-weight: 700;
+    color: #FFFFFF;
+    text-shadow: 0 1px 4px rgba(0, 0, 0, 0.75);
+}
+.sw-spotlight-sub {
+    font-size: 10.5pt;
+    color: rgba(255, 255, 255, 0.92);
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.65);
+}
+.sw-spotlight-tag {
+    font-size: 8pt;
+    font-weight: 700;
+    letter-spacing: 1px;
+    color: rgba(255, 255, 255, 0.80);
+}
+.sw-dot {
+    min-width: 8px;
+    min-height: 8px;
+    padding: 0;
+    border-radius: 99px;
+    background-color: rgba(255, 255, 255, 0.32);
+    border: none;
+}
+.sw-dot-active {
+    min-width: 22px;
+    background-color: #FFFFFF;
+}
+.sw-app-card {
+    background-color: rgba(255, 255, 255, 0.08);
+    border: 1px solid @mua_border;
+    border-radius: 8px;
+    padding: 10px 12px;
+    transition: background-color 120ms ease, border-color 120ms ease;
+}
+.sw-app-card:hover {
+    background-color: rgba(255, 255, 255, 0.16);
+    border-color: @mua_border_strong;
+}
+.sw-cat-tile {
+    background-color: rgba(255, 255, 255, 0.08);
+    border: 1px solid @mua_border;
+    border-radius: 8px;
+    padding: 12px 14px;
+    transition: background-color 120ms ease, border-color 120ms ease;
+}
+.sw-cat-tile:hover {
+    background-color: rgba(255, 255, 255, 0.18);
+    border-color: rgba(255, 255, 255, 0.42);
+}
+.sw-badge-installed {
+    background-color: alpha(@mua_success, 0.28);
+    border: 1px solid alpha(@mua_success, 0.65);
+    border-radius: 8px;
+    padding: 1px 7px;
+    font-size: 8pt;
+    font-weight: 700;
+    color: #D4FCE4;
+}
+.sw-badge-source {
+    background-color: rgba(0, 0, 0, 0.36);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    border-radius: 8px;
+    padding: 1px 7px;
+    font-size: 8pt;
+    font-weight: 600;
+    color: rgba(255, 255, 255, 0.88);
+}
+.sw-filter-btn {
+    background-color: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 14px;
+    padding: 3px 12px;
+    color: rgba(255, 255, 255, 0.88);
+    font-size: 9pt;
+}
+.sw-filter-btn:checked,
+.sw-filter-btn:hover {
+    background-color: alpha(@mua_accent_hover, 0.90);
+    border-color: alpha(@mua_accent_border, 0.65);
+    color: #FFFFFF;
+}
+.sw-action-install {
+    background-image: none;
+    background-color: alpha(@mua_accent_hover, 0.90);
+    border: 1px solid alpha(@mua_accent_border, 0.65);
+    border-radius: 6px;
+    padding: 6px 18px;
+    color: #FFFFFF;
+    font-weight: 700;
+}
+.sw-action-install:hover {
+    background-color: @mua_accent_hover;
+    border-color: alpha(@mua_accent_border, 0.88);
+}
+.sw-action-remove {
+    background-color: rgba(192, 57, 43, 0.78);
+    border: 1px solid rgba(255, 140, 130, 0.50);
+    border-radius: 6px;
+    padding: 6px 14px;
+    color: #FFFFFF;
+    font-weight: 600;
+}
+.sw-action-remove:hover {
+    background-color: rgba(231, 76, 60, 0.92);
+}
+.sw-action-open {
+    background-color: rgba(255, 255, 255, 0.16);
+    border: 1px solid rgba(255, 255, 255, 0.34);
+    border-radius: 6px;
+    padding: 6px 16px;
+    color: @mua_fg;
+    font-weight: 600;
+}
+.sw-action-open:hover {
+    background-color: rgba(255, 255, 255, 0.26);
+}
+.sw-log-box {
+    background-color: rgba(0, 0, 0, 0.48);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 6px;
+    padding: 6px 10px;
+    font-family: monospace;
+    font-size: 8.5pt;
+    color: rgba(255, 255, 255, 0.88);
+}
+.sw-row {
+    background-color: @mua_surface_subtle;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 8px;
+    padding: 10px 14px;
+}
+.sw-row:hover {
+    background-color: rgba(255, 255, 255, 0.13);
+}
+
+
+/* ==========================================================================
+ *  4. POLKIT / SUDO AUTHENTICATION DIALOG (.mua-auth-*)
+ * ========================================================================== */
+
+window.mua-auth-dialog {
+    background-color: transparent;
+}
+.mua-auth-title {
+    font-size: 15px;
+    font-weight: 700;
+    color: @mua_fg;
+}
+.mua-auth-message {
+    font-size: 12.5px;
+    color: rgba(255, 255, 255, 0.88);
+}
+.mua-auth-user-pill {
+    background-color: rgba(255, 255, 255, 0.10);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 8px;
+    padding: 6px 12px;
+    color: @mua_fg;
+    font-weight: 600;
+    font-size: 12.5px;
+}
+.mua-auth-prompt-lbl {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: rgba(255, 255, 255, 0.80);
+}
+entry.mua-auth-entry {
+    background-color: @mua_surface_input;
+    color: @mua_fg;
+    caret-color: @mua_fg;
+    border: 1px solid rgba(255, 255, 255, 0.28);
+    border-radius: 8px;
+    padding: 9px 12px;
+    font-size: 13.5px;
+    min-height: 22px;
+}
+entry.mua-auth-entry:focus {
+    border-color: @mua_accent;
+    box-shadow: 0 0 0 2px alpha(@mua_accent, 0.35);
+}
+entry.mua-auth-entry.error {
+    border-color: #FF6B6B;
+    box-shadow: 0 0 0 2px rgba(255, 107, 107, 0.35);
+}
+.mua-auth-error {
+    background-color: rgba(224, 27, 36, 0.28);
+    border: 1px solid rgba(255, 107, 107, 0.55);
+    border-radius: 7px;
+    padding: 7px 11px;
+    color: #FFD6D6;
+    font-size: 12px;
+    font-weight: 600;
+}
+.mua-auth-info {
+    background-color: alpha(@mua_info, 0.24);
+    border: 1px solid rgba(114, 178, 255, 0.45);
+    border-radius: 7px;
+    padding: 7px 11px;
+    color: #E0F0FF;
+    font-size: 12px;
+}
+.mua-auth-caps {
+    color: #FBBF24;
+    font-size: 11.5px;
+    font-weight: 600;
+}
+.mua-auth-details-box {
+    background-color: rgba(0, 0, 0, 0.24);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 7px;
+    padding: 8px 10px;
+}
+.mua-auth-detail-key {
+    color: rgba(255, 255, 255, 0.62);
+    font-size: 11px;
+    font-weight: 600;
+}
+.mua-auth-detail-val {
+    color: rgba(255, 255, 255, 0.92);
+    font-size: 11px;
+    font-family: monospace;
+}
+button.mua-auth-cancel {
+    background-color: rgba(255, 255, 255, 0.12);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    border-radius: 8px;
+    color: @mua_fg;
+    padding: 8px 18px;
+    font-weight: 600;
+    font-size: 12.5px;
+}
+button.mua-auth-cancel:hover {
+    background-color: rgba(255, 255, 255, 0.20);
+}
+button.mua-auth-submit {
+    background-image: none;
+    background-color: @mua_accent;
+    border: 1px solid rgba(255, 255, 255, 0.28);
+    border-radius: 8px;
+    color: #FFFFFF;
+    padding: 8px 20px;
+    font-weight: 700;
+    font-size: 12.5px;
+}
+button.mua-auth-submit:hover {
+    background-color: @mua_accent_hover;
+}
+button.mua-auth-submit:disabled {
+    opacity: 0.55;
+}
+
+
+/* ==========================================================================
+ *  5. RUN APPLICATION DIALOG (.mua-run-*)
+ * ========================================================================== */
+
+window.mua-run-dialog {
+    background-color: transparent;
+}
+.mua-run-title {
+    font-size: 15px;
+    font-weight: 700;
+    color: @mua_fg;
+}
+.mua-run-subtitle {
+    font-size: 12px;
+    color: @mua_fg_dim;
+}
+entry.mua-run-entry {
+    background-image: none;
+    background-color: rgba(0, 0, 0, 0.36);
+    color: @mua_fg;
+    caret-color: @mua_fg;
+    border: 1px solid rgba(255, 255, 255, 0.30);
+    border-radius: 9px;
+    padding: 10px 13px;
+    font-size: 14px;
+    min-height: 24px;
+}
+entry.mua-run-entry:focus {
+    border-color: @mua_accent;
+    box-shadow: 0 0 0 2px alpha(@mua_accent, 0.38);
+}
+list.mua-run-list {
+    background-color: rgba(0, 0, 0, 0.22);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 9px;
+    padding: 4px;
+}
+list.mua-run-list row {
+    border-radius: 7px;
+    padding: 6px 9px;
+    color: @mua_fg;
+}
+list.mua-run-list row:hover {
+    background-color: rgba(255, 255, 255, 0.10);
+}
+list.mua-run-list row:selected {
+    background-color: @mua_accent;
+    color: #FFFFFF;
+}
+.mua-run-row-name {
+    font-size: 13px;
+    font-weight: 600;
+    color: @mua_fg;
+}
+.mua-run-row-sub {
+    font-size: 11px;
+    color: rgba(255, 255, 255, 0.70);
+}
+.mua-run-badge {
+    background-color: rgba(255, 255, 255, 0.14);
+    border-radius: 5px;
+    padding: 1px 6px;
+    font-size: 10px;
+    font-weight: 600;
+    color: rgba(255, 255, 255, 0.85);
+}
+.mua-run-error {
+    background-color: rgba(224, 27, 36, 0.30);
+    border: 1px solid rgba(255, 107, 107, 0.55);
+    border-radius: 7px;
+    padding: 6px 10px;
+    color: #FFD6D6;
+    font-size: 12px;
+    font-weight: 600;
+}
+checkbutton.mua-run-check {
+    color: rgba(255, 255, 255, 0.88);
+    font-size: 12px;
+}
+button.mua-run-secondary {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.12);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    border-radius: 8px;
+    color: @mua_fg;
+    padding: 7px 15px;
+    font-weight: 600;
+    font-size: 12.5px;
+}
+button.mua-run-secondary:hover {
+    background-color: rgba(255, 255, 255, 0.20);
+}
+button.mua-run-primary {
+    background-image: none;
+    background-color: @mua_accent;
+    border: 1px solid rgba(255, 255, 255, 0.28);
+    border-radius: 8px;
+    color: #FFFFFF;
+    padding: 7px 20px;
+    font-weight: 700;
+    font-size: 12.5px;
+}
+button.mua-run-primary:hover {
+    background-color: @mua_accent_hover;
+}
+
+
+/* ==========================================================================
+ *  6. ON-SCREEN KEYBOARD (.osk-*)
+ * ========================================================================== */
+
+window.osk-window {
+    background-color: transparent;
+    color: @mua_fg;
+}
+.osk-grip {
+    background-color: rgba(255, 255, 255, 0.08);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.14);
+    padding: 3px 10px;
+}
+.osk-pill {
+    background-color: rgba(255, 255, 255, 0.42);
+    border-radius: 999px;
+    min-width: 48px;
+    min-height: 4px;
+}
+button.osk-key {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.11);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 6px;
+    color: @mua_fg;
+    font-size: 14px;
+    font-weight: 500;
+    padding: 4px 6px;
+    min-width: 28px;
+    min-height: 30px;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.30);
+    transition: all 80ms ease-out;
+}
+button.osk-key:hover {
+    background-color: rgba(255, 255, 255, 0.22);
+    border-color: rgba(255, 255, 255, 0.42);
+}
+button.osk-key:active,
+button.osk-key.osk-active {
+    background-color: @mua_accent_hover;
+    border-color: rgba(255, 255, 255, 0.65);
+    color: #FFFFFF;
+}
+button.osk-key-fn {
+    background-color: rgba(0, 0, 0, 0.28);
+    font-size: 12px;
+}
+button.osk-mini {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.08);
+    border: 1px solid @mua_border;
+    border-radius: 4px;
+    color: @mua_fg;
+    font-size: 11px;
+    padding: 1px 7px;
+    min-height: 20px;
+}
+button.osk-mini:hover {
+    background-color: rgba(255, 255, 255, 0.22);
+}
+
+
+/* ==========================================================================
+ *  7. CLIPBOARD & EMOJI PICKER (.ce-*, .emoji-tile, .cat-btn*)
+ * ========================================================================== */
+
+window.ce-popup {
+    background-color: transparent;
+    color: @mua_fg;
+    font-family: "Ubuntu", "Cantarell", sans-serif;
+}
+window.ce-popup label {
+    color: @mua_fg;
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85), 0 0 5px rgba(0, 0, 0, 0.42);
+}
+window.ce-popup.mua-light label,
+window.ce-popup.mua-light button,
+window.ce-popup.mua-light list row {
+    color: @mua_light_fg;
+    text-shadow: 0 1px 2px rgba(255, 255, 255, 0.82);
+}
+window.ce-popup.mua-light list row:selected,
+window.ce-popup.mua-light list row:selected label {
+    color: #FFFFFF;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.65);
+}
+window.ce-popup .ce-dim {
+    color: rgba(255, 255, 255, 0.65);
+}
+window.ce-popup entry {
+    background-image: none;
+    background-color: rgba(0, 0, 0, 0.36);
+    color: @mua_fg;
+    border: 1px solid rgba(255, 255, 255, 0.45);
+    border-radius: 4px;
+    padding: 6px 10px;
+    caret-color: @mua_fg;
+    box-shadow: none;
+}
+window.ce-popup entry:focus {
+    border-color: rgba(255, 255, 255, 0.85);
+}
+window.ce-popup list {
+    background-color: transparent;
+    color: @mua_fg;
+}
+window.ce-popup list row {
+    background-color: @mua_surface_subtle;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 6px;
+    margin: 2px 0;
+    padding: 7px 10px;
+    color: @mua_fg;
+}
+window.ce-popup list row:hover {
+    background-color: rgba(255, 255, 255, 0.16);
+    border-color: rgba(255, 255, 255, 0.32);
+}
+window.ce-popup list row:selected {
+    background-color: alpha(@mua_accent, 0.80);
+    border-color: alpha(@mua_accent_border, 0.58);
+    color: #FFFFFF;
+}
+window.ce-popup button.ce-pill {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.09);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    border-radius: 5px;
+    padding: 4px 10px;
+    color: @mua_fg;
+    box-shadow: none;
+}
+window.ce-popup button.ce-pill:hover {
+    background-color: rgba(255, 255, 255, 0.18);
+    border-color: rgba(255, 255, 255, 0.45);
+}
+button.emoji-tile {
+    font-size: 20px;
+    padding: 4px;
+    min-width: 38px;
+    min-height: 38px;
+    background-image: none;
+    background-color: transparent;
+    border: 1px solid transparent;
+    box-shadow: none;
+    border-radius: 6px;
+}
+button.emoji-tile:hover {
+    background-color: rgba(255, 255, 255, 0.18);
+    border-color: rgba(255, 255, 255, 0.35);
+}
+button.cat-btn {
+    background-image: none;
+    background-color: @mua_surface_subtle;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 5px;
+    padding: 4px 6px;
+    min-width: 28px;
+    box-shadow: none;
+}
+button.cat-btn:hover {
+    background-color: rgba(255, 255, 255, 0.16);
+}
+button.cat-btn-active {
+    background-color: alpha(@mua_accent_hover, 0.88);
+    border-color: alpha(@mua_accent_border, 0.58);
+    color: #FFFFFF;
+}
+
+
+/* ==========================================================================
+ *  8. MEDIA PLAYER & MUSIC (.mua-mp-*)
+ * ========================================================================== */
+
+.mua-mp-stage {
+    background-color: rgba(6, 6, 10, 0.88);
+}
+
+
+/* ==========================================================================
+ *  9. DOCUMENT / PDF VIEWER (.doc-*)
+ * ========================================================================== */
+
+.doc-toolbar {
+    background-color: @mua_surface;
+    border-bottom: 1px solid @mua_border;
+    padding: 5px 10px;
+}
+.doc-sidebar {
+    background-color: rgba(8, 6, 12, 0.42);
+    border-right: 1px solid @mua_border;
+}
+.doc-tab-bar {
+    background-color: rgba(0, 0, 0, 0.22);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+    padding: 6px 8px;
+}
+button.doc-tab-btn {
+    background-image: none;
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    padding: 4px 10px;
+    color: rgba(255, 255, 255, 0.72);
+    box-shadow: none;
+    font-size: 12px;
+}
+button.doc-tab-btn:hover {
+    background-color: rgba(255, 255, 255, 0.12);
+    color: @mua_fg;
+}
+button.doc-tab-btn.doc-tab-active {
+    background-color: alpha(@mua_accent, 0.80);
+    border-color: alpha(@mua_accent_border, 0.55);
+    color: #FFFFFF;
+}
+.doc-thumb-row {
+    border-radius: 6px;
+    padding: 6px;
+    margin: 3px 6px;
+    background-color: rgba(255, 255, 255, 0.04);
+    border: 1px solid transparent;
+}
+.doc-thumb-row:hover {
+    background-color: rgba(255, 255, 255, 0.12);
+    border-color: rgba(255, 255, 255, 0.24);
+}
+.doc-thumb-row.doc-thumb-active {
+    background-color: alpha(@mua_accent, 0.34);
+    border-color: alpha(@mua_accent_hover, 0.85);
+}
+.doc-page-entry {
+    min-width: 44px;
+    padding: 2px 6px;
+    font-size: 13px;
+}
+.doc-canvas-wrap {
+    background-color: rgba(0, 0, 0, 0.22);
+}
+.doc-prop-key {
+    color: rgba(255, 255, 255, 0.65);
+    font-size: 12px;
+}
+.doc-prop-val {
+    color: @mua_fg;
+    font-size: 13px;
+}
+.doc-recent-row {
+    background-color: @mua_surface_subtle;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 6px;
+    padding: 8px 12px;
+    transition: all 120ms ease-out;
+}
+.doc-recent-row:hover {
+    background-color: rgba(255, 255, 255, 0.15);
+    border-color: rgba(255, 255, 255, 0.38);
+}
+
+
+/* ==========================================================================
+ *  10. NETWORK & BLUETOOTH CONNECTIVITY (.conn-*)
+ * ========================================================================== */
+
+.conn-badge-green {
+    background-color: alpha(@mua_success, 0.28);
+    border: 1px solid rgba(72, 224, 122, 0.55);
+    border-radius: 10px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 600;
+    color: #B8FFD0;
+}
+.conn-badge-amber {
+    background-color: alpha(@mua_warning, 0.28);
+    border: 1px solid rgba(255, 190, 90, 0.50);
+    border-radius: 10px;
+    padding: 2px 8px;
+    font-size: 11px;
+    color: #FFE4B5;
+}
+.conn-badge-dim {
+    background-color: rgba(255, 255, 255, 0.10);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    border-radius: 10px;
+    padding: 2px 8px;
+    font-size: 11px;
+    color: rgba(255, 255, 255, 0.85);
+}
+.conn-row-card {
+    background-color: rgba(255, 255, 255, 0.05);
+    border: 1px solid @mua_border_subtle;
+    border-radius: 6px;
+    padding: 8px 12px;
+}
+.conn-row-card:hover {
+    background-color: rgba(255, 255, 255, 0.10);
+    border-color: rgba(255, 255, 255, 0.24);
+}
+.conn-row-connected {
+    background-color: alpha(@mua_success, 0.12);
+    border-color: rgba(72, 224, 122, 0.36);
+}
+.conn-mono {
+    font-family: "Ubuntu Mono", monospace;
+    font-size: 12px;
+}
+.conn-passkey {
+    font-family: "Ubuntu Mono", monospace;
+    font-size: 28px;
+    font-weight: 700;
+    letter-spacing: 6px;
+    color: @mua_fg;
+}
+.conn-btn-danger {
+    background-image: none;
+    background-color: rgba(205, 48, 48, 0.28);
+    border: 1px solid rgba(240, 100, 100, 0.48);
+    border-radius: 3px;
+    padding: 5px 11px;
+    color: #FFD6D6;
+}
+.conn-btn-danger:hover {
+    background-color: rgba(220, 56, 56, 0.56);
+    border-color: rgba(255, 140, 140, 0.78);
+    color: #FFFFFF;
+}
+
+
+/* ==========================================================================
+ *  11. TASK MANAGER (.tm-*)
+ * ========================================================================== */
+
+.tm-metric-big {
+    font-size: 26px;
+    font-weight: 300;
+    color: @mua_fg;
+}
+.tm-metric-med {
+    font-size: 17px;
+    font-weight: 500;
+    color: @mua_fg;
+}
+.tm-metric-label {
+    font-size: 11px;
+    color: rgba(255, 255, 255, 0.72);
+    letter-spacing: 0.4px;
+}
+.tm-mono {
+    font-family: "Ubuntu Mono", "DejaVu Sans Mono", monospace;
+}
+.tm-card-title {
+    font-size: 14px;
+    font-weight: 600;
+    color: @mua_fg;
+}
+.tm-badge {
+    background-color: rgba(255, 255, 255, 0.14);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    border-radius: 10px;
+    padding: 1px 8px;
+    font-size: 11px;
+    font-weight: 500;
+}
+.tm-badge-ok {
+    background-color: alpha(@mua_success, 0.30);
+    border-color: alpha(@mua_success, 0.55);
+}
+.tm-badge-warn {
+    background-color: alpha(@mua_warning, 0.30);
+    border-color: alpha(@mua_warning, 0.55);
+}
+.tm-badge-dim {
+    background-color: rgba(255, 255, 255, 0.08);
+    border-color: @mua_border;
+    color: rgba(255, 255, 255, 0.72);
+}
+button.tm-danger-btn {
+    background-image: none;
+    background-color: rgba(192, 57, 43, 0.42);
+    border: 1px solid rgba(231, 76, 60, 0.65);
+    border-radius: 3px;
+    padding: 6px 14px;
+    color: #FFFFFF;
+    box-shadow: none;
+}
+button.tm-danger-btn:hover {
+    background-color: rgba(231, 76, 60, 0.78);
+    border-color: rgba(255, 160, 150, 0.85);
+}
+button.tm-danger-btn:disabled {
+    opacity: 0.42;
+}
+.tm-perf-sidebar {
+    background-color: rgba(8, 6, 12, 0.32);
+    border-right: 1px solid rgba(255, 255, 255, 0.12);
+}
+.tm-perf-row {
+    padding: 6px 8px;
+}
+.tm-proc-footer {
+    background-color: rgba(8, 6, 12, 0.42);
+    border-top: 1px solid rgba(255, 255, 255, 0.14);
+    padding: 7px 14px;
+}
+progressbar.tm-bar trough {
+    background-color: rgba(255, 255, 255, 0.14);
+    border-radius: 4px;
+    min-height: 7px;
+    border: none;
+}
+progressbar.tm-bar progress {
+    border-radius: 4px;
+    min-height: 7px;
+}
+button.tm-summary-btn {
+    background-image: none;
+    background-color: @mua_surface;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 6px;
+    padding: 12px 14px;
+    color: @mua_fg;
+    box-shadow: none;
+    transition: all 120ms ease-out;
+}
+button.tm-summary-btn:hover {
+    background-color: rgba(255, 255, 255, 0.11);
+    border-color: rgba(255, 255, 255, 0.38);
+}
+window.mua-window.mua-light .tm-metric-big,
+window.mua-window.mua-light .tm-metric-med,
+window.mua-window.mua-light .tm-card-title {
+    color: @mua_light_fg;
+}
+window.mua-window.mua-light .tm-metric-label {
+    color: @mua_light_fg_dim;
+}
+window.mua-window.mua-light button.tm-summary-btn {
+    background-color: rgba(0, 0, 0, 0.06);
+    border-color: rgba(0, 0, 0, 0.16);
+    color: @mua_light_fg;
+}
+
+
+/* ==========================================================================
+ *  12. DISK MANAGEMENT (.disks-*)
+ * ========================================================================== */
+
+.disks-sidebar-list {
+    background-color: transparent;
+}
+.disks-sidebar-list row {
+    background-color: transparent;
+    border-radius: 8px;
+    margin: 2px 4px;
+    padding: 8px 10px;
+    border: 1px solid transparent;
+    transition: background-color 140ms ease, border-color 140ms ease;
+}
+.disks-sidebar-list row:hover {
+    background-color: rgba(255, 255, 255, 0.08);
+    border-color: rgba(255, 255, 255, 0.14);
+}
+.disks-sidebar-list row:selected {
+    background-color: rgba(255, 255, 255, 0.16);
+    border-color: rgba(255, 255, 255, 0.34);
+}
+window.mua-window.mua-light .disks-sidebar-list row:hover {
+    background-color: rgba(0, 0, 0, 0.06);
+    border-color: rgba(0, 0, 0, 0.12);
+}
+window.mua-window.mua-light .disks-sidebar-list row:selected {
+    background-color: rgba(0, 0, 0, 0.12);
+    border-color: rgba(0, 0, 0, 0.24);
+}
+.disks-pill {
+    background-color: rgba(255, 255, 255, 0.12);
+    border: 1px solid rgba(255, 255, 255, 0.20);
+    border-radius: 10px;
+    padding: 2px 9px;
+    font-size: 8.5pt;
+    font-weight: 600;
+}
+window.mua-window.mua-light .disks-pill {
+    background-color: rgba(0, 0, 0, 0.07);
+    border-color: rgba(0, 0, 0, 0.16);
+}
+.disks-pill-ok {
+    background-color: alpha(@mua_success, 0.22);
+    border: 1px solid alpha(@mua_success, 0.45);
+    border-radius: 10px;
+    padding: 2px 9px;
+    font-size: 8.5pt;
+    font-weight: 600;
+}
+.disks-pill-warn {
+    background-color: alpha(@mua_warning, 0.24);
+    border: 1px solid alpha(@mua_warning, 0.50);
+    border-radius: 10px;
+    padding: 2px 9px;
+    font-size: 8.5pt;
+    font-weight: 600;
+}
+.disks-pill-danger {
+    background-color: alpha(@mua_danger, 0.26);
+    border: 1px solid alpha(@mua_danger, 0.55);
+    border-radius: 10px;
+    padding: 2px 9px;
+    font-size: 8.5pt;
+    font-weight: 600;
+}
+button.disks-btn-danger {
+    background-color: rgba(214, 54, 54, 0.30);
+    border: 1px solid rgba(235, 86, 86, 0.55);
+    border-radius: 6px;
+    padding: 6px 14px;
+    font-weight: 600;
+    color: #FFFFFF;
+}
+button.disks-btn-danger:hover {
+    background-color: rgba(224, 64, 64, 0.48);
+    border-color: rgba(255, 110, 110, 0.80);
+}
+button.disks-btn-danger:disabled {
+    opacity: 0.42;
+}
+.disks-kv-key {
+    font-size: 9pt;
+    opacity: 0.68;
+}
+.disks-kv-val {
+    font-size: 9.5pt;
+    font-weight: 500;
+}
+.disks-mono {
+    font-family: monospace;
+    font-size: 9pt;
+}
+progressbar.disks-usage trough {
+    min-height: 10px;
+    border-radius: 5px;
+    background-color: rgba(255, 255, 255, 0.12);
+    border: 1px solid @mua_border;
+}
+progressbar.disks-usage progress {
+    min-height: 10px;
+    border-radius: 5px;
+    background-color: alpha(@mua_accent_hover, 0.88);
+}
+window.mua-window.mua-light progressbar.disks-usage trough {
+    background-color: rgba(0, 0, 0, 0.10);
+    border-color: rgba(0, 0, 0, 0.14);
+}
+.disks-warning-box {
+    background-color: alpha(@mua_danger, 0.18);
+    border: 1px solid rgba(235, 90, 90, 0.45);
+    border-radius: 8px;
+    padding: 10px 12px;
+}
+.disks-entry {
+    background-color: rgba(255, 255, 255, 0.10);
+    border: 1px solid rgba(255, 255, 255, 0.24);
+    border-radius: 6px;
+    padding: 6px 10px;
+    color: @mua_fg;
+}
+window.mua-dialog.mua-light .disks-entry {
+    background-color: rgba(0, 0, 0, 0.06);
+    border-color: rgba(0, 0, 0, 0.20);
+    color: #1C1C1E;
+}
+.disks-busy-pill {
+    background-color: rgba(255, 255, 255, 0.14);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    border-radius: 12px;
+    padding: 2px 10px;
+    font-size: 8.5pt;
+}
+
+
+/* ==========================================================================
+ *  13. PHOTOS & GALLERY (.photos-*)
+ * ========================================================================== */
+
+.photos-toolbar {
+    background-color: @mua_surface;
+    border-bottom: 1px solid @mua_border;
+    padding: 6px 10px;
+}
+.photos-drawer {
+    background-color: @mua_surface_elevated;
+    border-left: 1px solid @mua_border;
+    padding: 12px 14px;
+}
+.photos-canvas-bg {
+    background-color: rgba(0, 0, 0, 0.24);
+}
+button.photos-thumb-card {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 8px;
+    padding: 6px;
+    color: @mua_fg;
+    box-shadow: none;
+    transition: all 130ms ease-out;
+}
+button.photos-thumb-card:hover {
+    background-color: rgba(255, 255, 255, 0.15);
+    border-color: rgba(255, 255, 255, 0.42);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.28);
+}
+button.photos-thumb-card:active {
+    background-color: alpha(@mua_accent, 0.34);
+    border-color: alpha(@mua_accent_hover, 0.85);
+}
+.photos-info-key {
+    color: rgba(255, 255, 255, 0.62);
+    font-size: 11px;
+}
+.photos-info-val {
+    color: @mua_fg;
+    font-size: 12px;
+}
+.photos-badge {
+    background-color: alpha(@mua_accent, 0.84);
+    border-radius: 12px;
+    padding: 2px 10px;
+    font-size: 11px;
+    color: #FFFFFF;
+}
+
+
+/* ==========================================================================
+ *  14. SOUND RECORDER (.sr-*)
+ * ========================================================================== */
+
+.sr-timer {
+    font-family: "Ubuntu Mono", monospace;
+    font-size: 32px;
+    font-weight: 600;
+    letter-spacing: 1px;
+    color: @mua_fg;
+}
+.sr-db-lbl {
+    font-family: "Ubuntu Mono", monospace;
+    font-size: 12px;
+    color: rgba(255, 255, 255, 0.85);
+}
+button.sr-rec-btn {
+    background-image: none;
+    background-color: rgba(224, 52, 42, 0.90);
+    border: 2px solid rgba(255, 180, 175, 0.72);
+    border-radius: 999px;
+    min-width: 62px;
+    min-height: 62px;
+    padding: 0;
+    color: #FFFFFF;
+    box-shadow: 0 3px 14px rgba(224, 52, 42, 0.45);
+    transition: all 140ms ease-out;
+}
+button.sr-rec-btn:hover {
+    background-color: #F03E33;
+    border-color: #FFFFFF;
+    box-shadow: 0 0 20px rgba(240, 62, 51, 0.68);
+}
+button.sr-rec-btn.sr-recording {
+    background-color: rgba(255, 58, 48, 0.98);
+    border-color: #FFFFFF;
+}
+button.sr-ctrl-circle {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.10);
+    border: 1px solid rgba(255, 255, 255, 0.28);
+    border-radius: 999px;
+    min-width: 46px;
+    min-height: 46px;
+    padding: 0;
+    color: @mua_fg;
+}
+button.sr-ctrl-circle:hover {
+    background-color: rgba(255, 255, 255, 0.22);
+    border-color: rgba(255, 255, 255, 0.65);
+}
+button.sr-ctrl-circle:disabled {
+    opacity: 0.36;
+}
+.sr-lib-row {
+    background-color: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 6px;
+    padding: 7px 10px;
+}
+.sr-lib-row:hover {
+    background-color: rgba(255, 255, 255, 0.11);
+    border-color: rgba(255, 255, 255, 0.24);
+}
+.sr-lib-row-playing {
+    background-color: alpha(@mua_accent, 0.24);
+    border-color: alpha(@mua_accent_hover, 0.62);
+}
+.sr-fmt-pill {
+    background-color: rgba(255, 255, 255, 0.12);
+    border: 1px solid rgba(255, 255, 255, 0.24);
+    border-radius: 8px;
+    padding: 1px 7px;
+    font-size: 10px;
+    font-weight: 600;
+}
+.sr-status-dot {
+    font-size: 12px;
+    font-weight: 600;
+    color: #FF7B72;
+}
+
+
+/* ==========================================================================
+ *  15. CAMERA & VIDEO RECORDER (.cam-*)
+ * ========================================================================== */
+
+button.cam-shutter {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.94);
+    border: 4px solid rgba(255, 255, 255, 0.42);
+    border-radius: 999px;
+    min-width: 64px;
+    min-height: 64px;
+    padding: 0;
+    color: #1A1A1A;
+    box-shadow: 0 3px 16px rgba(0, 0, 0, 0.45);
+    transition: all 120ms ease-out;
+}
+button.cam-shutter:hover {
+    background-color: #FFFFFF;
+    border-color: rgba(255, 255, 255, 0.85);
+}
+button.cam-shutter:active {
+    background-color: rgba(220, 220, 220, 0.95);
+}
+button.cam-shutter-video {
+    background-color: rgba(226, 48, 40, 0.94);
+    border-color: rgba(255, 195, 190, 0.68);
+    color: #FFFFFF;
+}
+button.cam-shutter-video:hover {
+    background-color: #F23A30;
+    border-color: #FFFFFF;
+}
+button.cam-shutter-recording {
+    background-color: #FF2E24;
+    border-color: #FFFFFF;
+    border-radius: 16px;
+}
+button.cam-mode-btn {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.20);
+    border-radius: 16px;
+    padding: 5px 14px;
+    color: rgba(255, 255, 255, 0.82);
+}
+button.cam-mode-btn.cam-mode-active {
+    background-color: alpha(@mua_accent, 0.88);
+    border-color: alpha(@mua_accent_border, 0.65);
+    color: #FFFFFF;
+}
+button.cam-thumb-btn {
+    background-image: none;
+    background-color: rgba(0, 0, 0, 0.36);
+    border: 1px solid rgba(255, 255, 255, 0.20);
+    border-radius: 6px;
+    padding: 2px;
+}
+button.cam-thumb-btn:hover {
+    border-color: rgba(255, 255, 255, 0.82);
+    background-color: @mua_surface_hover;
+}
+.cam-filmstrip {
+    background-color: rgba(8, 6, 12, 0.42);
+    border-top: 1px solid rgba(255, 255, 255, 0.12);
+    padding: 6px 12px;
+}
+
+
+/* ==========================================================================
+ *  16. MUA STUDIO SDK / IDE (.ide-*)
+ * ========================================================================== */
+
+.ide-toolbar {
+    background-color: rgba(0, 0, 0, 0.22);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+    padding: 5px 10px;
+}
+.ide-console,
+.ide-console text {
+    background-color: rgba(8, 10, 14, 0.72);
+    color: #E2E8F0;
+    font-family: "Ubuntu Mono", "JetBrains Mono", monospace;
+    font-size: 11px;
+}
+.ide-code-preview,
+.ide-code-preview text {
+    background-color: rgba(8, 10, 14, 0.65);
+    color: #E2E8F0;
+    font-family: "Ubuntu Mono", "JetBrains Mono", monospace;
+    font-size: 11px;
+}
+.ide-badge-rust {
+    background-color: alpha(@mua_accent, 0.88);
+    color: #FFFFFF;
+    border-radius: 10px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 600;
+}
+.ide-badge-py {
+    background-color: alpha(@mua_info, 0.82);
+    color: #FFFFFF;
+    border-radius: 10px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 600;
+}
+.ide-badge-ok {
+    background-color: alpha(@mua_success, 0.82);
+    color: #FFFFFF;
+    border-radius: 10px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+
+/* ==========================================================================
+ *  17. NATIVE MUA CALENDAR (.cal-*)
+ * ========================================================================== */
+
+.cal-day-cell {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.045);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 7px;
+    padding: 5px 6px;
+    color: @mua_fg;
+}
+.cal-day-cell:hover {
+    background-color: rgba(255, 255, 255, 0.11);
+    border-color: rgba(255, 255, 255, 0.24);
+}
+.cal-day-other {
+    opacity: 0.42;
+}
+.cal-day-selected {
+    background-color: @mua_surface_hover;
+    border-color: rgba(255, 255, 255, 0.55);
+}
+.cal-day-today {
+    border: 1.5px solid @mua_accent;
+    background-color: alpha(@mua_accent, 0.20);
+}
+.cal-today-num {
+    background-color: @mua_accent;
+    color: #FFFFFF;
+    border-radius: 10px;
+    padding: 1px 6px;
+    font-weight: 700;
+}
+.cal-dow-hdr {
+    color: rgba(255, 255, 255, 0.65);
+    font-weight: 600;
+    font-size: 11px;
+    padding: 2px 4px;
+}
+.cal-chip {
+    border-radius: 4px;
+    padding: 1px 5px;
+    font-size: 10px;
+    color: #FFFFFF;
+    font-weight: 500;
+}
+.cal-event-row {
+    background-color: @mua_surface_subtle;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 7px;
+    padding: 8px 10px;
+}
+
+
+/* ==========================================================================
+ *  18. NATIVE MUA MAIL (.mail-*)
+ * ========================================================================== */
+
+.mail-banner {
+    background-color: alpha(@mua_accent, 0.22);
+    border: 1px solid alpha(@mua_accent, 0.55);
+    border-radius: 7px;
+    padding: 8px 12px;
+}
+.mail-unread-dot {
+    color: @mua_accent;
+    font-weight: 700;
+}
+.mail-row-card {
+    padding: 6px 4px;
+}
+.mail-body-view,
+.mail-body-view text {
+    background-color: rgba(0, 0, 0, 0.16);
+    color: #F8FAFC;
+    font-size: 13px;
+}
+.mail-badge {
+    background-color: rgba(255, 255, 255, 0.14);
+    border-radius: 10px;
+    padding: 1px 7px;
+    font-size: 11px;
+}
+
+
+/* ==========================================================================
+ *  19. VALA NATIVE APPS — CALCULATOR & DESKTOP (.calc-*, .unity-desktop-*)
+ * ========================================================================== */
+
+.calc-entry {
+    font-size: 24px;
+    font-family: monospace;
+    padding: 8px 10px;
+}
+.calc-result {
+    font-size: 16px;
+    font-family: monospace;
+    opacity: 0.78;
+}
+.calc-btn {
+    font-size: 15px;
+    font-weight: 500;
+    min-height: 40px;
+}
+.calc-eq {
+    background-color: @mua_accent_hover;
+    background-image: none;
+    color: #FFFFFF;
+    font-weight: 700;
+}
+.prog-readout {
+    font-family: monospace;
+    font-size: 13px;
+}
+
+window.unity-desktop-root,
+scrolledwindow.unity-desktop-scroll,
+scrolledwindow.unity-desktop-scroll viewport,
+iconview.unity-desktop-icons {
+    background-color: transparent;
+    background-image: none;
+    border: none;
+}
+iconview.unity-desktop-icons {
+    color: #FFFFFF;
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.94), 0 0 6px rgba(0, 0, 0, 0.72);
+    font-size: 9.5pt;
+    font-weight: 500;
+}
+iconview.unity-desktop-icons:selected {
+    background-color: alpha(@mua_accent_hover, 0.58);
+    border-radius: 6px;
+    color: #FFFFFF;
+}
+.unity-corner-tile {
+    padding: 4px 6px;
+    border-radius: 6px;
+    transition: background-color 140ms ease;
+}
+.unity-corner-hover {
+    background-color: alpha(@mua_accent_hover, 0.42);
+}
+.unity-corner-label {
+    color: #FFFFFF;
+    font-size: 9.5pt;
+    font-weight: 500;
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.94), 0 0 6px rgba(0, 0, 0, 0.72);
+}

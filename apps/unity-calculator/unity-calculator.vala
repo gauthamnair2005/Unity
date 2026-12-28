@@ -222,38 +222,49 @@ namespace UnityCalc {
             if (start_mode != null) keypad_stack.set_visible_child_name (start_mode);
         }
 
-        private void build_ui () {
-            var css = new Gtk.CssProvider ();
+        private Gtk.CssProvider? mua_css = null;
+        private FileMonitor? mua_css_mon = null;
+
+        private string resolve_mua_stylesheet () {
+            string? env_p = Environment.get_variable ("MUA_STYLESHEET");
+            if (env_p != null && env_p.strip () != "" && FileUtils.test (env_p, FileTest.IS_REGULAR)) {
+                return env_p;
+            }
+            string[] cands = { "/opt/unity-7.8/share/mua/mua.css", "/usr/share/mua/mua.css" };
+            foreach (var c in cands) {
+                if (FileUtils.test (c, FileTest.IS_REGULAR)) return c;
+            }
+            return "/opt/unity-7.8/share/mua/mua.css";
+        }
+
+        private void reload_mua_stylesheet () {
+            if (mua_css == null) return;
+            string p = resolve_mua_stylesheet ();
             try {
-                css.load_from_data ("""
-                    .calc-entry {
-                        font-size: 24px;
-                        font-family: monospace;
-                        padding: 8px 10px;
-                    }
-                    .calc-result {
-                        font-size: 16px;
-                        font-family: monospace;
-                        opacity: 0.78;
-                    }
-                    .calc-btn {
-                        font-size: 15px;
-                        font-weight: 500;
-                        min-height: 40px;
-                    }
-                    .calc-eq {
-                        background-color: #e95420;
-                        background-image: none;
-                        color: #ffffff;
-                        font-weight: 700;
-                    }
-                    .prog-readout {
-                        font-family: monospace;
-                        font-size: 13px;
-                    }
-                """);
-                Gtk.StyleContext.add_provider_for_screen (
-                    Gdk.Screen.get_default (), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
+                if (FileUtils.test (p, FileTest.IS_REGULAR)) {
+                    mua_css.load_from_path (p);
+                }
+            } catch (Error e) {}
+        }
+
+        private void build_ui () {
+            mua_css = new Gtk.CssProvider ();
+            Gtk.StyleContext.add_provider_for_screen (
+                Gdk.Screen.get_default (), mua_css, Gtk.STYLE_PROVIDER_PRIORITY_USER);
+            reload_mua_stylesheet ();
+            try {
+                string sheet_path = resolve_mua_stylesheet ();
+                string dir_path = GLib.Path.get_dirname (sheet_path);
+                string base_name = GLib.Path.get_basename (sheet_path);
+                if (FileUtils.test (dir_path, FileTest.IS_DIR)) {
+                    mua_css_mon = File.new_for_path (dir_path).monitor_directory (FileMonitorFlags.WATCH_MOVES, null);
+                    mua_css_mon.changed.connect ((f, other, ev) => {
+                        if ((f != null && f.get_basename () == base_name) ||
+                            (other != null && other.get_basename () == base_name)) {
+                            Timeout.add (60, () => { reload_mua_stylesheet (); return false; });
+                        }
+                    });
+                }
             } catch (Error e) {}
 
             var root = new Gtk.Box (Gtk.Orientation.VERTICAL, 0);

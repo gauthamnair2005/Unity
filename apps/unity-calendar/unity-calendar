@@ -59,59 +59,6 @@ EVENT_COLORS = [
     ("Teal", "#16A085"),
 ]
 
-CAL_CSS = b"""
-.cal-day-cell {
-    background-image: none;
-    background-color: rgba(255, 255, 255, 0.045);
-    border: 1px solid rgba(255, 255, 255, 0.10);
-    border-radius: 7px;
-    padding: 5px 6px;
-    color: #FFFFFF;
-}
-.cal-day-cell:hover {
-    background-color: rgba(255, 255, 255, 0.11);
-    border-color: rgba(255, 255, 255, 0.24);
-}
-.cal-day-other {
-    opacity: 0.42;
-}
-.cal-day-selected {
-    background-color: rgba(255, 255, 255, 0.14);
-    border-color: rgba(255, 255, 255, 0.55);
-}
-.cal-day-today {
-    border: 1.5px solid @mua_accent;
-    background-color: alpha(@mua_accent, 0.20);
-}
-.cal-today-num {
-    background-color: @mua_accent;
-    color: #FFFFFF;
-    border-radius: 10px;
-    padding: 1px 6px;
-    font-weight: 700;
-}
-.cal-dow-hdr {
-    color: rgba(255, 255, 255, 0.65);
-    font-weight: 600;
-    font-size: 11px;
-    padding: 2px 4px;
-}
-.cal-chip {
-    border-radius: 4px;
-    padding: 1px 5px;
-    font-size: 10px;
-    color: #FFFFFF;
-    font-weight: 500;
-}
-.cal-event-row {
-    background-color: rgba(255, 255, 255, 0.06);
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    border-radius: 7px;
-    padding: 8px 10px;
-}
-"""
-
-
 def _load_json(path, default):
     if os.path.isfile(path):
         try:
@@ -241,9 +188,6 @@ class CalendarWindow(MuaWindow):
         super().__init__(app, title="Calendar", width=1080, height=680, frameless=True, radius=10.0)
         self.set_icon_name("unity-calendar")
 
-        prov = Gtk.CssProvider()
-        prov.load_from_data(CAL_CSS)
-        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_USER + 3)
 
         today = datetime.date.today()
         self.view_year = today.year

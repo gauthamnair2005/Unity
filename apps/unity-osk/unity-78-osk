@@ -52,65 +52,6 @@ INTROSPECTION_XML = f"""
 </node>
 """
 
-OSK_CSS = b"""
-window.osk-window {
-    background-color: transparent;
-    color: #FFFFFF;
-}
-.osk-grip {
-    background-color: rgba(255, 255, 255, 0.08);
-    border-bottom: 1px solid rgba(255, 255, 255, 0.14);
-    padding: 3px 10px;
-}
-.osk-pill {
-    background-color: rgba(255, 255, 255, 0.42);
-    border-radius: 999px;
-    min-width: 48px;
-    min-height: 4px;
-}
-button.osk-key {
-    background-image: none;
-    background-color: rgba(255, 255, 255, 0.11);
-    border: 1px solid rgba(255, 255, 255, 0.18);
-    border-radius: 6px;
-    color: #FFFFFF;
-    font-size: 14px;
-    font-weight: 500;
-    padding: 4px 6px;
-    min-width: 28px;
-    min-height: 30px;
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.30);
-    transition: all 80ms ease-out;
-}
-button.osk-key:hover {
-    background-color: rgba(255, 255, 255, 0.22);
-    border-color: rgba(255, 255, 255, 0.42);
-}
-button.osk-key:active,
-button.osk-key.osk-active {
-    background-color: @mua_accent_hover;
-    border-color: rgba(255, 255, 255, 0.65);
-    color: #FFFFFF;
-}
-button.osk-key-fn {
-    background-color: rgba(0, 0, 0, 0.28);
-    font-size: 12px;
-}
-button.osk-mini {
-    background-image: none;
-    background-color: rgba(255, 255, 255, 0.08);
-    border: 1px solid rgba(255, 255, 255, 0.16);
-    border-radius: 4px;
-    color: #FFFFFF;
-    font-size: 11px;
-    padding: 1px 7px;
-    min-height: 20px;
-}
-button.osk-mini:hover {
-    background-color: rgba(255, 255, 255, 0.22);
-}
-"""
-
 SHIFTED_CHARS = {
     "!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6", "&": "7", "*": "8",
     "(": "9", ")": "0", "_": "minus", "+": "equal", "{": "bracketleft", "}": "bracketright",
@@ -220,11 +161,6 @@ class MuaOskWindow(Gtk.Window):
         self.chameleon = ChameleonEngine()
         self.typer = _XTestTyper()
         install_mua_css(self.chameleon.accent_hex)
-        prov = Gtk.CssProvider()
-        prov.load_from_data(OSK_CSS)
-        Gtk.StyleContext.add_provider_for_screen(
-            Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_USER + 4
-        )
         self.chameleon.connect("changed", self._on_chameleon_changed)
 
         self._mode = "abc"

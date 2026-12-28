@@ -47,93 +47,9 @@ FORMATS = [
     ("flac", "FLAC (Lossless Compressed)", ".flac"),
 ]
 
-APP_CSS = b"""
-.sr-timer {
-    font-family: "Ubuntu Mono", monospace;
-    font-size: 32px;
-    font-weight: 600;
-    letter-spacing: 1px;
-    color: #FFFFFF;
-}
-.sr-db-lbl {
-    font-family: "Ubuntu Mono", monospace;
-    font-size: 12px;
-    color: rgba(255, 255, 255, 0.85);
-}
-button.sr-rec-btn {
-    background-image: none;
-    background-color: rgba(224, 52, 42, 0.90);
-    border: 2px solid rgba(255, 180, 175, 0.72);
-    border-radius: 999px;
-    min-width: 62px;
-    min-height: 62px;
-    padding: 0;
-    color: #FFFFFF;
-    box-shadow: 0 3px 14px rgba(224, 52, 42, 0.45);
-    transition: all 140ms ease-out;
-}
-button.sr-rec-btn:hover {
-    background-color: #F03E33;
-    border-color: #FFFFFF;
-    box-shadow: 0 0 20px rgba(240, 62, 51, 0.68);
-}
-button.sr-rec-btn.sr-recording {
-    background-color: rgba(255, 58, 48, 0.98);
-    border-color: #FFFFFF;
-}
-button.sr-ctrl-circle {
-    background-image: none;
-    background-color: rgba(255, 255, 255, 0.10);
-    border: 1px solid rgba(255, 255, 255, 0.28);
-    border-radius: 999px;
-    min-width: 46px;
-    min-height: 46px;
-    padding: 0;
-    color: #FFFFFF;
-}
-button.sr-ctrl-circle:hover {
-    background-color: rgba(255, 255, 255, 0.22);
-    border-color: rgba(255, 255, 255, 0.65);
-}
-button.sr-ctrl-circle:disabled {
-    opacity: 0.36;
-}
-.sr-lib-row {
-    background-color: rgba(255, 255, 255, 0.05);
-    border: 1px solid rgba(255, 255, 255, 0.10);
-    border-radius: 6px;
-    padding: 7px 10px;
-}
-.sr-lib-row:hover {
-    background-color: rgba(255, 255, 255, 0.11);
-    border-color: rgba(255, 255, 255, 0.24);
-}
-.sr-lib-row-playing {
-    background-color: rgba(221, 72, 20, 0.24);
-    border-color: rgba(233, 84, 32, 0.62);
-}
-.sr-fmt-pill {
-    background-color: rgba(255, 255, 255, 0.12);
-    border: 1px solid rgba(255, 255, 255, 0.24);
-    border-radius: 8px;
-    padding: 1px 7px;
-    font-size: 10px;
-    font-weight: 600;
-}
-.sr-status-dot {
-    font-size: 12px;
-    font-weight: 600;
-    color: #FF7B72;
-}
-"""
-
-
 def _install_app_css():
-    prov = Gtk.CssProvider()
-    prov.load_from_data(APP_CSS)
-    Gtk.StyleContext.add_provider_for_screen(
-        Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 5
-    )
+    from mua.theme import install_mua_css
+    install_mua_css()
 
 
 def _get_recordings_dir():

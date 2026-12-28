@@ -61,34 +61,6 @@ TOKENS_PATH = os.path.join(CFG_DIR, "oauth-tokens.json")
 MAIL_ACCOUNTS_PATH = os.path.join(CFG_DIR, "mail-accounts.json")
 MAIL_CACHE_PATH = os.path.join(DATA_DIR, "mail-cache.json")
 
-MAIL_CSS = b"""
-.mail-banner {
-    background-color: alpha(@mua_accent, 0.22);
-    border: 1px solid alpha(@mua_accent, 0.55);
-    border-radius: 7px;
-    padding: 8px 12px;
-}
-.mail-unread-dot {
-    color: @mua_accent;
-    font-weight: 700;
-}
-.mail-row-card {
-    padding: 6px 4px;
-}
-.mail-body-view, .mail-body-view text {
-    background-color: rgba(0, 0, 0, 0.16);
-    color: #F8FAFC;
-    font-size: 13px;
-}
-.mail-badge {
-    background-color: rgba(255, 255, 255, 0.14);
-    border-radius: 10px;
-    padding: 1px 7px;
-    font-size: 11px;
-}
-"""
-
-
 def _load_json(path, default):
     if os.path.isfile(path):
         try:
@@ -398,9 +370,6 @@ class MailWindow(MuaWindow):
         super().__init__(app, title="Mail", width=1160, height=700, frameless=True, radius=10.0)
         self.set_icon_name("unity-mail")
 
-        prov = Gtk.CssProvider()
-        prov.load_from_data(MAIL_CSS)
-        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_USER + 3)
 
         self.accounts = discover_all_mail_accounts()
         self.messages = _load_json(MAIL_CACHE_PATH, [])

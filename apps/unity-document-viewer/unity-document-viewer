@@ -53,93 +53,9 @@ RECENT_PATH = os.path.join(
     "document-viewer-recent.json",
 )
 
-DOC_CSS = b"""
-.doc-toolbar {
-    background-color: rgba(8, 6, 12, 0.36);
-    border-bottom: 1px solid rgba(255, 255, 255, 0.14);
-    padding: 5px 10px;
-}
-.doc-sidebar {
-    background-color: rgba(8, 6, 12, 0.42);
-    border-right: 1px solid rgba(255, 255, 255, 0.14);
-}
-.doc-tab-bar {
-    background-color: rgba(0, 0, 0, 0.22);
-    border-bottom: 1px solid rgba(255, 255, 255, 0.10);
-    padding: 6px 8px;
-}
-button.doc-tab-btn {
-    background-image: none;
-    background-color: transparent;
-    border: 1px solid transparent;
-    border-radius: 4px;
-    padding: 4px 10px;
-    color: rgba(255, 255, 255, 0.72);
-    box-shadow: none;
-    font-size: 12px;
-}
-button.doc-tab-btn:hover {
-    background-color: rgba(255, 255, 255, 0.12);
-    color: #FFFFFF;
-}
-button.doc-tab-btn.doc-tab-active {
-    background-color: rgba(221, 72, 20, 0.78);
-    border-color: rgba(255, 185, 155, 0.50);
-    color: #FFFFFF;
-}
-.doc-thumb-row {
-    border-radius: 6px;
-    padding: 6px;
-    margin: 3px 6px;
-    background-color: rgba(255, 255, 255, 0.04);
-    border: 1px solid transparent;
-}
-.doc-thumb-row:hover {
-    background-color: rgba(255, 255, 255, 0.12);
-    border-color: rgba(255, 255, 255, 0.24);
-}
-.doc-thumb-row.doc-thumb-active {
-    background-color: rgba(221, 72, 20, 0.34);
-    border-color: rgba(233, 84, 32, 0.85);
-}
-.doc-page-entry {
-    min-width: 44px;
-    padding: 2px 6px;
-    font-size: 13px;
-}
-.doc-canvas-wrap {
-    background-color: rgba(0, 0, 0, 0.22);
-}
-.doc-prop-key {
-    color: rgba(255, 255, 255, 0.65);
-    font-size: 12px;
-}
-.doc-prop-val {
-    color: #FFFFFF;
-    font-size: 13px;
-}
-.doc-recent-row {
-    background-color: rgba(255, 255, 255, 0.06);
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    border-radius: 6px;
-    padding: 8px 12px;
-    transition: all 120ms ease-out;
-}
-.doc-recent-row:hover {
-    background-color: rgba(255, 255, 255, 0.15);
-    border-color: rgba(255, 255, 255, 0.38);
-}
-"""
-
-
 def _install_doc_css():
-    prov = Gtk.CssProvider()
-    prov.load_from_data(DOC_CSS)
-    screen = Gdk.Screen.get_default()
-    if screen is not None:
-        Gtk.StyleContext.add_provider_for_screen(
-            screen, prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 5
-        )
+    from mua.theme import install_mua_css
+    install_mua_css()
 
 
 def _uri_to_path(raw):

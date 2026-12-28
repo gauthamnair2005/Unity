@@ -85,79 +85,9 @@ AGENT_INTROSPECTION_XML = """
 </node>
 """
 
-APP_CSS = b"""
-.conn-badge-green {
-    background-color: rgba(46, 184, 92, 0.28);
-    border: 1px solid rgba(72, 224, 122, 0.55);
-    border-radius: 10px;
-    padding: 2px 8px;
-    font-size: 11px;
-    font-weight: 600;
-    color: #B8FFD0;
-}
-.conn-badge-amber {
-    background-color: rgba(233, 148, 32, 0.28);
-    border: 1px solid rgba(255, 190, 90, 0.50);
-    border-radius: 10px;
-    padding: 2px 8px;
-    font-size: 11px;
-    color: #FFE4B5;
-}
-.conn-badge-dim {
-    background-color: rgba(255, 255, 255, 0.10);
-    border: 1px solid rgba(255, 255, 255, 0.22);
-    border-radius: 10px;
-    padding: 2px 8px;
-    font-size: 11px;
-    color: rgba(255, 255, 255, 0.85);
-}
-.conn-row-card {
-    background-color: rgba(255, 255, 255, 0.05);
-    border: 1px solid rgba(255, 255, 255, 0.11);
-    border-radius: 6px;
-    padding: 8px 12px;
-}
-.conn-row-card:hover {
-    background-color: rgba(255, 255, 255, 0.10);
-    border-color: rgba(255, 255, 255, 0.24);
-}
-.conn-row-connected {
-    background-color: rgba(46, 184, 92, 0.12);
-    border-color: rgba(72, 224, 122, 0.36);
-}
-.conn-mono {
-    font-family: "Ubuntu Mono", monospace;
-    font-size: 12px;
-}
-.conn-passkey {
-    font-family: "Ubuntu Mono", monospace;
-    font-size: 28px;
-    font-weight: 700;
-    letter-spacing: 6px;
-    color: #FFFFFF;
-}
-.conn-btn-danger {
-    background-image: none;
-    background-color: rgba(205, 48, 48, 0.28);
-    border: 1px solid rgba(240, 100, 100, 0.48);
-    border-radius: 3px;
-    padding: 5px 11px;
-    color: #FFD6D6;
-}
-.conn-btn-danger:hover {
-    background-color: rgba(220, 56, 56, 0.56);
-    border-color: rgba(255, 140, 140, 0.78);
-    color: #FFFFFF;
-}
-"""
-
-
 def _install_app_css():
-    prov = Gtk.CssProvider()
-    prov.load_from_data(APP_CSS)
-    Gtk.StyleContext.add_provider_for_screen(
-        Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 5
-    )
+    from mua.theme import install_mua_css
+    install_mua_css()
 
 
 def _run_cmd(args, timeout=12):

@@ -94,50 +94,6 @@ def _detect_sdk_roots():
 UNITY_REPO, MUA_RS_ROOT, MUA_PY_ROOT, DOCS_ROOT = _detect_sdk_roots()
 DEFAULT_PROJECTS_DIR = os.path.expanduser("~/MUA-Projects")
 
-IDE_CSS = b"""
-.ide-toolbar {
-    background-color: rgba(0, 0, 0, 0.22);
-    border-bottom: 1px solid rgba(255, 255, 255, 0.10);
-    padding: 5px 10px;
-}
-.ide-console, .ide-console text {
-    background-color: rgba(8, 10, 14, 0.72);
-    color: #E2E8F0;
-    font-family: "Ubuntu Mono", "JetBrains Mono", monospace;
-    font-size: 11px;
-}
-.ide-code-preview, .ide-code-preview text {
-    background-color: rgba(8, 10, 14, 0.65);
-    color: #E2E8F0;
-    font-family: "Ubuntu Mono", "JetBrains Mono", monospace;
-    font-size: 11px;
-}
-.ide-badge-rust {
-    background-color: rgba(221, 72, 20, 0.85);
-    color: #FFFFFF;
-    border-radius: 10px;
-    padding: 2px 8px;
-    font-size: 11px;
-    font-weight: 600;
-}
-.ide-badge-py {
-    background-color: rgba(42, 123, 222, 0.80);
-    color: #FFFFFF;
-    border-radius: 10px;
-    padding: 2px 8px;
-    font-size: 11px;
-    font-weight: 600;
-}
-.ide-badge-ok {
-    background-color: rgba(39, 174, 96, 0.80);
-    color: #FFFFFF;
-    border-radius: 10px;
-    padding: 2px 8px;
-    font-size: 11px;
-    font-weight: 600;
-}
-"""
-
 SNIPPETS = [
     (
         "MuaGlassCard + Section",
@@ -469,9 +425,6 @@ class MuaStudioWindow(MuaWindow):
         super().__init__(app, title="MUA Studio — SDK & IDE", width=1240, height=760, frameless=True, radius=10.0)
         self.set_icon_name("unity-mua-studio")
 
-        prov = Gtk.CssProvider()
-        prov.load_from_data(IDE_CSS)
-        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_USER + 3)
 
         self.workspace_dir = start_path if (start_path and os.path.isdir(start_path)) else (
             MUA_RS_ROOT if os.path.isdir(MUA_RS_ROOT) else (UNITY_REPO if os.path.isdir(UNITY_REPO) else DEFAULT_PROJECTS_DIR)

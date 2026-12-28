@@ -214,9 +214,6 @@ class MediaPlayerWindow(MuaWindow):
 
         stage_overlay = Gtk.Overlay()
         stage_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        prov = Gtk.CssProvider()
-        prov.load_from_data(b".mua-mp-stage { background-color: rgba(6, 6, 10, 0.88); }")
-        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_USER + 2)
         stage_box.get_style_context().add_class("mua-mp-stage")
         self.video_widget.set_hexpand(True)
         self.video_widget.set_vexpand(True)

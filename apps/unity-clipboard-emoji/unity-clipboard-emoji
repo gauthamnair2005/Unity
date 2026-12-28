@@ -43,7 +43,7 @@ gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, Gio, GLib, Gtk, Pango
 
 from mua.chameleon import ChameleonEngine
-from mua.theme import install_mua_css, paint_mua_glass
+from mua.theme import install_mua_css, paint_mua_glass, update_mua_accent_css
 from mua.widgets import MuaDashButton, _set_x11_mua_glass_property
 
 DATA_DIR = os.path.join(GLib.get_user_data_dir(), "unity-7.8")
@@ -526,115 +526,6 @@ class X11HotkeyListener:
 
 def install_css():
     install_mua_css()
-    css = b"""
-    window.ce-popup {
-        background-color: transparent;
-        color: #FFFFFF;
-        font-family: "Ubuntu", "Cantarell", sans-serif;
-    }
-    window.ce-popup label {
-        color: #FFFFFF;
-        text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85), 0 0 5px rgba(0, 0, 0, 0.42);
-    }
-    window.ce-popup.mua-light label,
-    window.ce-popup.mua-light button,
-    window.ce-popup.mua-light list row {
-        color: #141414;
-        text-shadow: 0 1px 2px rgba(255, 255, 255, 0.82);
-    }
-    window.ce-popup.mua-light list row:selected,
-    window.ce-popup.mua-light list row:selected label {
-        color: #FFFFFF;
-        text-shadow: 0 1px 2px rgba(0, 0, 0, 0.65);
-    }
-    window.ce-popup .ce-dim {
-        color: rgba(255, 255, 255, 0.65);
-    }
-    window.ce-popup entry {
-        background-image: none;
-        background-color: rgba(0, 0, 0, 0.36);
-        color: #FFFFFF;
-        border: 1px solid rgba(255, 255, 255, 0.45);
-        border-radius: 4px;
-        padding: 6px 10px;
-        caret-color: #FFFFFF;
-        box-shadow: none;
-    }
-    window.ce-popup entry:focus {
-        border-color: rgba(255, 255, 255, 0.85);
-    }
-    window.ce-popup list {
-        background-color: transparent;
-        color: #FFFFFF;
-    }
-    window.ce-popup list row {
-        background-color: rgba(255, 255, 255, 0.06);
-        border: 1px solid rgba(255, 255, 255, 0.10);
-        border-radius: 6px;
-        margin: 2px 0;
-        padding: 7px 10px;
-        color: #FFFFFF;
-    }
-    window.ce-popup list row:hover {
-        background-color: rgba(255, 255, 255, 0.16);
-        border-color: rgba(255, 255, 255, 0.32);
-    }
-    window.ce-popup list row:selected {
-        background-color: rgba(221, 72, 20, 0.78);
-        border-color: rgba(255, 185, 155, 0.55);
-        color: #FFFFFF;
-    }
-    window.ce-popup button.ce-pill {
-        background-image: none;
-        background-color: rgba(255, 255, 255, 0.09);
-        border: 1px solid rgba(255, 255, 255, 0.22);
-        border-radius: 5px;
-        padding: 4px 10px;
-        color: #FFFFFF;
-        box-shadow: none;
-    }
-    window.ce-popup button.ce-pill:hover {
-        background-color: rgba(255, 255, 255, 0.18);
-        border-color: rgba(255, 255, 255, 0.45);
-    }
-    button.emoji-tile {
-        font-size: 20px;
-        padding: 4px;
-        min-width: 38px;
-        min-height: 38px;
-        background-image: none;
-        background-color: transparent;
-        border: 1px solid transparent;
-        box-shadow: none;
-        border-radius: 6px;
-    }
-    button.emoji-tile:hover {
-        background-color: rgba(255, 255, 255, 0.18);
-        border-color: rgba(255, 255, 255, 0.35);
-    }
-    button.cat-btn {
-        background-image: none;
-        background-color: rgba(255, 255, 255, 0.06);
-        border: 1px solid rgba(255, 255, 255, 0.12);
-        border-radius: 5px;
-        padding: 4px 6px;
-        min-width: 28px;
-        box-shadow: none;
-    }
-    button.cat-btn:hover {
-        background-color: rgba(255, 255, 255, 0.16);
-    }
-    button.cat-btn-active {
-        background-color: rgba(221, 72, 20, 0.88);
-        border-color: rgba(255, 190, 160, 0.55);
-        color: #FFFFFF;
-    }
-    """
-    prov = Gtk.CssProvider()
-    prov.load_from_data(css)
-    Gtk.StyleContext.add_provider_for_screen(
-        Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1,
-    )
 
 
 def _setup_chameleon_glass_window(win, chameleon, radius=12):
@@ -647,6 +538,7 @@ def _setup_chameleon_glass_window(win, chameleon, radius=12):
     win.connect("realize", lambda *_: _set_x11_mua_glass_property(win.get_window(), 1 if chameleon.glass_enabled else 0, radius=radius))
     win.connect("draw", lambda w, cr: (paint_mua_glass(cr, w.get_allocation().width, w.get_allocation().height, chameleon, radius=float(radius), draw_border=True), False)[1])
     def _sync_contrast(*_args):
+        update_mua_accent_css(chameleon.accent_hex)
         sc = win.get_style_context()
         if chameleon.is_light:
             sc.add_class("mua-light")

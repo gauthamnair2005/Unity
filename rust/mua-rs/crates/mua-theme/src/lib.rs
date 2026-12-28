@@ -4,22 +4,42 @@
 //! - GPU-first `paint_mua_glass()` (zero-CPU transparent clear over Compiz / Wayland GPU blur,
 //!   plus software Cairo fallback with `dash_sheen.png` specular beam, rounded corners, and
 //!   crisp 1px white inner hairline + outer dark rim)
-//! - Complete `MUA_CSS` and live `@mua_accent` dynamic CSS updater
+//! - Runtime loading of the single canonical stylesheet `/opt/unity-7.8/share/mua/mua.css`
+//!   (overridable via `$MUA_STYLESHEET` + `~/.config/unity-7.8/mua-override.css`) with live
+//!   `gio::FileMonitor` hot-reload so updating `mua.css` immediately updates compiled Rust
+//!   MUA apps alongside Python MUA apps.
+//! - Live `@mua_accent` semantic design token override layer (`PRIORITY_USER + 10`).
 
 use cairo::{Context, ImageSurface, Operator, RadialGradient};
+use gio::prelude::*;
 use gtk::prelude::*;
 use mua_chameleon::ChameleonEngine;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::f64::consts::FRAC_PI_2;
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub const UNITY_ICON_DIR: &str = "/opt/unity-7.8/share/unity/icons";
+pub const MUA_STYLESHEET_DEFAULT: &str = "/opt/unity-7.8/share/mua/mua.css";
+
+/// Minimal emergency fallback used ONLY if `mua.css` cannot be found on disk.
+pub const MUA_CSS_FALLBACK: &str = r#"
+@define-color mua_accent #DD4814;
+@define-color mua_accent_hover #E95420;
+@define-color mua_accent_border #F19A7C;
+window.mua-window, dialog.mua-dialog { background-color: transparent; color: #FFFFFF; }
+"#;
 
 thread_local! {
     static CSS_INSTALLED: RefCell<bool> = const { RefCell::new(false) };
+    static BASE_PROVIDER: RefCell<Option<gtk::CssProvider>> = const { RefCell::new(None) };
+    static OVERRIDE_PROVIDER: RefCell<Option<gtk::CssProvider>> = const { RefCell::new(None) };
     static ACCENT_PROVIDER: RefCell<Option<gtk::CssProvider>> = const { RefCell::new(None) };
     static LAST_ACCENT_HEX: RefCell<String> = const { RefCell::new(String::new()) };
+    static FILE_MONITORS: RefCell<Vec<gio::FileMonitor>> = const { RefCell::new(Vec::new()) };
+    static RELOAD_SCHEDULED: RefCell<bool> = const { RefCell::new(false) };
     static SHEEN_SURFACE: RefCell<Option<Option<ImageSurface>>> = const { RefCell::new(None) };
 }
 
@@ -115,7 +135,13 @@ pub fn paint_mua_glass(
                 0.0,
                 width.max(height) * 0.72,
             );
-            pat.add_color_stop_rgba(0.0, (dr * 1.9 + 0.06).min(1.0), (dg * 1.9 + 0.06).min(1.0), (db * 1.9 + 0.06).min(1.0), 0.35);
+            pat.add_color_stop_rgba(
+                0.0,
+                (dr * 1.9 + 0.06).min(1.0),
+                (dg * 1.9 + 0.06).min(1.0),
+                (db * 1.9 + 0.06).min(1.0),
+                0.35,
+            );
             pat.add_color_stop_rgba(1.0, dr, dg, db, 0.0);
             let _ = cr.set_source(&pat);
             let _ = cr.paint();
@@ -140,6 +166,50 @@ pub fn paint_mua_glass(
     }
 }
 
+/// Resolve the single canonical MUA runtime stylesheet:
+///   1. `$MUA_STYLESHEET` environment override
+///   2. Installed system runtime `/opt/unity-7.8/share/mua/mua.css`
+///   3. Distro fallback `/usr/share/mua/mua.css`
+///   4. Relative source-tree fallback `themes/mua/mua.css`
+pub fn resolve_mua_stylesheet_path() -> PathBuf {
+    if let Ok(env_p) = std::env::var("MUA_STYLESHEET") {
+        let trimmed = env_p.trim();
+        if !trimmed.is_empty() {
+            let pb = PathBuf::from(trimmed);
+            if pb.is_file() {
+                return pb;
+            }
+        }
+    }
+    for cand in [MUA_STYLESHEET_DEFAULT, "/usr/share/mua/mua.css"] {
+        let pb = PathBuf::from(cand);
+        if pb.is_file() {
+            return pb;
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors() {
+            let cand = anc.join("themes/mua/mua.css");
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+    PathBuf::from(MUA_STYLESHEET_DEFAULT)
+}
+
+pub fn resolve_mua_user_override_path() -> PathBuf {
+    let cfg = std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+            PathBuf::from(home).join(".config")
+        });
+    cfg.join("unity-7.8").join("mua-override.css")
+}
+
 fn lighten_hex(hex: &str, factor: f64) -> String {
     let (r, g, b) = mua_chameleon::hex_to_rgb(hex);
     mua_chameleon::rgb_to_hex((
@@ -149,235 +219,125 @@ fn lighten_hex(hex: &str, factor: f64) -> String {
     ))
 }
 
-fn hex_rgba(hex: &str, alpha: f64) -> String {
-    let (r, g, b) = mua_chameleon::hex_to_rgb(hex);
-    format!(
-        "rgba({}, {}, {}, {:.2})",
-        (r * 255.0).round() as u8,
-        (g * 255.0).round() as u8,
-        (b * 255.0).round() as u8,
-        alpha
-    )
-}
-
 fn build_accent_css(accent_hex: &str) -> String {
     let hover = lighten_hex(accent_hex, 0.14);
     let border = lighten_hex(accent_hex, 0.42);
     format!(
-        r#"
-@define-color mua_accent {accent_hex};
-@define-color mua_accent_hover {hover};
-@define-color mua_accent_border {border};
-
-button.mua-btn-accent,
-button.suggested-action {{
-    background-color: {bg90};
-    border-color: {bd65};
-    color: #FFFFFF;
-}}
-button.mua-btn-accent:hover,
-button.suggested-action:hover {{
-    background-color: {hover};
-    border-color: {bd88};
-    color: #FFFFFF;
-}}
-switch.mua-switch:checked {{
-    background-color: {hover};
-    border-color: {bd68};
-}}
-scale.mua-slider highlight {{
-    background-color: {hover};
-}}
-entry.mua-search:focus,
-window.mua-window entry:not(.mua-search):focus {{
-    border-color: {hv90};
-}}
-.mua-tile:hover {{
-    border-color: {bd55};
-}}
-button.mua-icon-btn:active,
-button.mua-icon-btn:checked,
-window.mua-window list row:selected {{
-    background-color: {ac78};
-    color: #FFFFFF;
-}}
-"#,
-        bg90 = hex_rgba(&hover, 0.90),
-        bd65 = hex_rgba(&border, 0.65),
-        bd88 = hex_rgba(&border, 0.88),
-        bd68 = hex_rgba(&border, 0.68),
-        hv90 = hex_rgba(&hover, 0.90),
-        bd55 = hex_rgba(&border, 0.55),
-        ac78 = hex_rgba(accent_hex, 0.78),
+        "/* Dynamic Unity 7.8 Accent Tokens ({accent_hex}) */\n\
+         @define-color mua_accent {accent_hex};\n\
+         @define-color mua_accent_hover {hover};\n\
+         @define-color mua_accent_border {border};\n\
+         @define-color theme_selected_bg_color {accent_hex};\n\
+         @define-color accent_bg_color {accent_hex};\n"
     )
 }
 
-/// Core Unity 7.8 MUA GTK3 CSS — matches `apps/mua/mua/theme.py` 1:1.
-pub const MUA_CSS: &str = r#"
-window.mua-window,
-dialog.mua-dialog {
-    background-color: transparent;
-    color: #FFFFFF;
-    font-family: Ubuntu, "Ubuntu Sans", Sans;
+/// Reload the canonical `mua.css` stylesheet (and optional user override) live.
+pub fn reload_mua_css() {
+    RELOAD_SCHEDULED.with(|s| *s.borrow_mut() = false);
+
+    BASE_PROVIDER.with(|cell| {
+        if let Some(prov) = cell.borrow().as_ref() {
+            let path = resolve_mua_stylesheet_path();
+            let loaded = path
+                .is_file()
+                .then(|| prov.load_from_path(&path.to_string_lossy()).is_ok())
+                .unwrap_or(false);
+            if !loaded {
+                let _ = prov.load_from_data(MUA_CSS_FALLBACK.as_bytes());
+            }
+        }
+    });
+
+    OVERRIDE_PROVIDER.with(|cell| {
+        if let Some(prov) = cell.borrow().as_ref() {
+            let ovr = resolve_mua_user_override_path();
+            if ovr.is_file() {
+                let _ = prov.load_from_path(&ovr.to_string_lossy());
+            } else {
+                let _ = prov.load_from_data(b"");
+            }
+        }
+    });
 }
-.mua-header {
-    background-color: rgba(0, 0, 0, 0.14);
-    border-bottom: 1px solid rgba(255, 255, 255, 0.10);
-    padding: 5px 10px;
+
+fn schedule_reload() {
+    let should_schedule = RELOAD_SCHEDULED.with(|flag| {
+        let mut f = flag.borrow_mut();
+        if *f {
+            false
+        } else {
+            *f = true;
+            true
+        }
+    });
+    if should_schedule {
+        glib::timeout_add_local_once(Duration::from_millis(60), || {
+            reload_mua_css();
+        });
+    }
 }
-.mua-title {
-    color: #FFFFFF;
-    font-weight: 600;
-    font-size: 13px;
-    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.55);
+
+fn setup_stylesheet_monitors() {
+    FILE_MONITORS.with(|cell| {
+        let mut mons = cell.borrow_mut();
+        if !mons.is_empty() {
+            return;
+        }
+        let targets = [resolve_mua_stylesheet_path(), resolve_mua_user_override_path()];
+        let mut by_dir: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        for t in targets {
+            if let (Some(parent), Some(name)) = (t.parent(), t.file_name()) {
+                by_dir
+                    .entry(parent.to_path_buf())
+                    .or_default()
+                    .push(name.to_string_lossy().into_owned());
+            }
+        }
+        for (dir, names) in by_dir {
+            if !dir.is_dir() {
+                continue;
+            }
+            let gdir = gio::File::for_path(&dir);
+            if let Ok(mon) = gdir.monitor_directory(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE) {
+                mon.connect_changed(move |_m, file, other_file, _ev| {
+                    let hit = [Some(file), other_file].iter().flatten().any(|f| {
+                        f.basename()
+                            .and_then(|b| b.to_str().map(|s| names.iter().any(|n| n == s)))
+                            .unwrap_or(false)
+                    });
+                    if hit {
+                        schedule_reload();
+                    }
+                });
+                mons.push(mon);
+            }
+        }
+    });
 }
-.mua-dim {
-    color: rgba(255, 255, 255, 0.68);
-}
-button.mua-win-btn {
-    background-image: none;
-    background-color: transparent;
-    border: none;
-    border-radius: 50%;
-    padding: 2px;
-    min-width: 22px;
-    min-height: 22px;
-    box-shadow: none;
-}
-button.mua-win-btn:hover {
-    background-color: rgba(255, 255, 255, 0.14);
-}
-.mua-card {
-    background-color: rgba(255, 255, 255, 0.065);
-    border: 1px solid rgba(255, 255, 255, 0.13);
-    border-radius: 8px;
-    padding: 12px 14px;
-}
-.mua-section-header {
-    color: #FFFFFF;
-    font-weight: 600;
-    font-size: 13px;
-    padding: 2px 0;
-}
-entry.mua-search {
-    background-image: none;
-    background-color: rgba(0, 0, 0, 0.36);
-    color: #FFFFFF;
-    caret-color: #FFFFFF;
-    border: 1px solid rgba(255, 255, 255, 0.45);
-    border-radius: 5px;
-    padding: 7px 12px;
-    font-size: 13px;
-    box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.45);
-}
-button.mua-btn {
-    background-image: none;
-    background-color: rgba(255, 255, 255, 0.10);
-    color: #FFFFFF;
-    border: 1px solid rgba(255, 255, 255, 0.24);
-    border-radius: 5px;
-    padding: 6px 14px;
-    font-weight: 500;
-    box-shadow: none;
-}
-button.mua-btn:hover {
-    background-color: rgba(255, 255, 255, 0.20);
-    border-color: rgba(255, 255, 255, 0.44);
-}
-button.mua-icon-btn {
-    background-image: none;
-    background-color: transparent;
-    color: #FFFFFF;
-    border: 1px solid transparent;
-    border-radius: 5px;
-    padding: 5px 9px;
-    box-shadow: none;
-}
-button.mua-icon-btn:hover {
-    background-color: rgba(255, 255, 255, 0.14);
-    border-color: rgba(255, 255, 255, 0.28);
-}
-.mua-tile {
-    background-image: none;
-    background-color: rgba(255, 255, 255, 0.055);
-    color: #FFFFFF;
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    border-radius: 8px;
-    padding: 10px 8px;
-    box-shadow: none;
-}
-.mua-tile:hover {
-    background-color: rgba(255, 255, 255, 0.14);
-}
-.mua-lens-bar {
-    background-color: rgba(0, 0, 0, 0.28);
-    border-top: 1px solid rgba(255, 255, 255, 0.12);
-    padding: 4px 12px 6px 12px;
-}
-button.mua-lens-btn {
-    background-image: none;
-    background-color: transparent;
-    color: rgba(255, 255, 255, 0.65);
-    border: none;
-    border-radius: 6px;
-    padding: 2px 10px 4px 10px;
-    box-shadow: none;
-}
-button.mua-lens-btn:hover {
-    color: #FFFFFF;
-    background-color: rgba(255, 255, 255, 0.08);
-}
-button.mua-lens-btn.mua-lens-active {
-    color: #FFFFFF;
-    font-weight: 600;
-}
-switch.mua-switch {
-    background-color: rgba(255, 255, 255, 0.16);
-    border: 1px solid rgba(255, 255, 255, 0.28);
-    border-radius: 14px;
-    min-width: 44px;
-    min-height: 22px;
-}
-switch.mua-switch slider {
-    background-color: #FFFFFF;
-    border-radius: 50%;
-    min-width: 18px;
-    min-height: 18px;
-    margin: 1px;
-}
-scale.mua-slider trough {
-    background-color: rgba(255, 255, 255, 0.18);
-    border-radius: 4px;
-    min-height: 6px;
-}
-scale.mua-slider slider {
-    background-color: #FFFFFF;
-    border: 1px solid rgba(0, 0, 0, 0.35);
-    border-radius: 50%;
-    min-width: 16px;
-    min-height: 16px;
-}
-.mua-toast {
-    background-color: rgba(12, 12, 16, 0.88);
-    color: #FFFFFF;
-    border: 1px solid rgba(255, 255, 255, 0.24);
-    border-radius: 18px;
-    padding: 6px 16px;
-    font-size: 12px;
-}
-"#;
 
 pub fn install_mua_css(accent_hex: Option<&str>) {
     CSS_INSTALLED.with(|installed| {
         if !*installed.borrow() {
             if let Some(screen) = gdk::Screen::default() {
-                let prov = gtk::CssProvider::new();
-                let _ = prov.load_from_data(MUA_CSS.as_bytes());
+                let base_prov = gtk::CssProvider::new();
                 gtk::StyleContext::add_provider_for_screen(
                     &screen,
-                    &prov,
+                    &base_prov,
                     gtk::STYLE_PROVIDER_PRIORITY_USER,
                 );
+                BASE_PROVIDER.with(|c| *c.borrow_mut() = Some(base_prov));
+
+                let ovr_prov = gtk::CssProvider::new();
+                gtk::StyleContext::add_provider_for_screen(
+                    &screen,
+                    &ovr_prov,
+                    gtk::STYLE_PROVIDER_PRIORITY_USER + 5,
+                );
+                OVERRIDE_PROVIDER.with(|c| *c.borrow_mut() = Some(ovr_prov));
+
+                reload_mua_css();
+                setup_stylesheet_monitors();
                 *installed.borrow_mut() = true;
             }
         }

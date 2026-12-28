@@ -7,7 +7,13 @@ HUD, and Shutdown dialog, with full Unity Global Menu & HUD integration.
 from .chameleon import ChameleonEngine, CHAMELEON_PRESETS
 from .os_logo import read_os_release, resolve_os_branding
 from .snap_layouts import MuaSnapLayoutsPopup, SnapDragMonitor, snap_gtk_window, snap_x11_window
-from .theme import install_mua_css, paint_mua_glass
+from .theme import (
+    MUA_STYLESHEET_DEFAULT,
+    install_mua_css,
+    paint_mua_glass,
+    reload_mua_css,
+    resolve_mua_stylesheet_path,
+)
 from .widgets import (
     MuaActionCircle,
     MuaApplication,

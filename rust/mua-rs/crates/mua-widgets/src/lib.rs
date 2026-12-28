@@ -5,7 +5,10 @@
 //! XWayland to Native Wayland via `mua-wayland`) with zero visual or behavioral differences.
 
 pub use mua_chameleon::ChameleonEngine;
-pub use mua_theme::{install_mua_css, paint_mua_glass, update_mua_accent_css};
+pub use mua_theme::{
+    install_mua_css, paint_mua_glass, reload_mua_css, resolve_mua_stylesheet_path,
+    update_mua_accent_css, MUA_STYLESHEET_DEFAULT,
+};
 pub use mua_wayland::DisplayBackend;
 
 use gdk::prelude::*;
