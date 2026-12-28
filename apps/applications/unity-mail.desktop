@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=Mail
+GenericName=Email Client
+Comment=Read and send email synced with Settings Online Accounts and IMAP/SMTP in MUA Chameleon Glass
+Exec=/opt/unity-7.8/bin/unity-mail %u
+Icon=unity-mail
+Terminal=false
+Type=Application
+Categories=Network;Email;GTK;
+MimeType=x-scheme-handler/mailto;message/rfc822;
+Keywords=mail;email;inbox;gmail;outlook;imap;smtp;messages;
+StartupNotify=true

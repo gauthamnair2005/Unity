@@ -132,6 +132,8 @@ xdg-mime default unity-media-player.desktop video/mp4 video/x-matroska video/web
 xdg-mime default unity-music.desktop audio/mpeg audio/flac audio/ogg audio/x-wav audio/mp4 audio/aac audio/x-opus+ogg audio/x-m4a 2>/dev/null || true
 xdg-mime default unity-photos.desktop image/jpeg image/png image/webp image/gif image/bmp image/svg+xml 2>/dev/null || true
 xdg-mime default unity-document-viewer.desktop application/pdf 2>/dev/null || true
+xdg-mime default unity-calendar.desktop text/calendar application/ics 2>/dev/null || true
+xdg-mime default unity-mail.desktop x-scheme-handler/mailto message/rfc822 2>/dev/null || true
 gsettings set org.gnome.desktop.default-applications.terminal exec '/opt/unity-7.8/bin/unity-terminal' 2>/dev/null || true
 gsettings set org.gnome.desktop.default-applications.terminal exec-arg '--' 2>/dev/null || true
 mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}" 2>/dev/null || true

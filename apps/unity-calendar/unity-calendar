@@ -1,0 +1,966 @@
+#!/usr/bin/env python3
+"""
+Calendar — Modern Unity App (MUA) Calendar & Schedule Manager
+GPU Chameleon Blurred Glass calendar with:
+  - Month Grid, Week View, Searchable Agenda, and Online Accounts Sync scopes (MuaLensBar)
+  - Full Event CRUD (title, date, all-day, start/end time, location, repeat, color category, notes)
+    persisted to ~/.local/share/unity-7.8/calendar.json
+  - Standard iCalendar (.ics) import, export, and CLI file opening (`text/calendar` default app)
+  - Live Online Accounts discovery & background sync with Google Calendar / Microsoft Graph
+    from Settings (~/.config/unity-7.8/online-accounts.ini & oauth-tokens.json)
+"""
+
+import calendar
+import configparser
+import datetime
+import json
+import os
+import subprocess
+import sys
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+for _p in ("/opt/unity-7.8/lib/mua", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mua")):
+    if os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango
+
+from mua import (
+    MuaApplication,
+    MuaDialog,
+    MuaGlassCard,
+    MuaLensBar,
+    MuaSearchBar,
+    MuaSectionHeader,
+    MuaWindow,
+)
+
+CFG_DIR = os.path.join(GLib.get_user_config_dir(), "unity-7.8")
+DATA_DIR = os.path.join(GLib.get_user_data_dir(), "unity-7.8")
+CAL_DATA_PATH = os.path.join(DATA_DIR, "calendar.json")
+ACCOUNTS_INI = os.path.join(CFG_DIR, "online-accounts.ini")
+TOKENS_PATH = os.path.join(CFG_DIR, "oauth-tokens.json")
+
+EVENT_COLORS = [
+    ("Accent", "#E95420"),
+    ("Cobalt", "#2A7BDE"),
+    ("Emerald", "#27AE60"),
+    ("Orchid", "#8E44AD"),
+    ("Amber", "#E67E22"),
+    ("Crimson", "#E74C3C"),
+    ("Teal", "#16A085"),
+]
+
+CAL_CSS = b"""
+.cal-day-cell {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.045);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 7px;
+    padding: 5px 6px;
+    color: #FFFFFF;
+}
+.cal-day-cell:hover {
+    background-color: rgba(255, 255, 255, 0.11);
+    border-color: rgba(255, 255, 255, 0.24);
+}
+.cal-day-other {
+    opacity: 0.42;
+}
+.cal-day-selected {
+    background-color: rgba(255, 255, 255, 0.14);
+    border-color: rgba(255, 255, 255, 0.55);
+}
+.cal-day-today {
+    border: 1.5px solid @mua_accent;
+    background-color: alpha(@mua_accent, 0.20);
+}
+.cal-today-num {
+    background-color: @mua_accent;
+    color: #FFFFFF;
+    border-radius: 10px;
+    padding: 1px 6px;
+    font-weight: 700;
+}
+.cal-dow-hdr {
+    color: rgba(255, 255, 255, 0.65);
+    font-weight: 600;
+    font-size: 11px;
+    padding: 2px 4px;
+}
+.cal-chip {
+    border-radius: 4px;
+    padding: 1px 5px;
+    font-size: 10px;
+    color: #FFFFFF;
+    font-weight: 500;
+}
+.cal-event-row {
+    background-color: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 7px;
+    padding: 8px 10px;
+}
+"""
+
+
+def _load_json(path, default):
+    if os.path.isfile(path):
+        try:
+            return json.load(open(path, "r", encoding="utf-8"))
+        except Exception:
+            pass
+    return default
+
+
+def _save_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def parse_ics_file(path):
+    """Parse standard VEVENT entries from a .ics iCalendar file."""
+    events = []
+    try:
+        raw = open(path, "r", encoding="utf-8", errors="ignore").read()
+    except Exception:
+        return events
+    # Unfold RFC5545 folded lines
+    raw = raw.replace("\r\n ", "").replace("\r\n\t", "").replace("\n ", "").replace("\n\t", "")
+    blocks = raw.split("BEGIN:VEVENT")
+    for blk in blocks[1:]:
+        body = blk.split("END:VEVENT", 1)[0]
+        props = {}
+        for ln in body.splitlines():
+            if ":" in ln:
+                k, v = ln.split(":", 1)
+                props[k.split(";")[0].strip().upper()] = v.strip()
+        title = props.get("SUMMARY", "").replace("\\,", ",").replace("\\n", " ")
+        dtstart = props.get("DTSTART", "")
+        dtend = props.get("DTEND", "")
+        if not title or len(dtstart) < 8:
+            continue
+        date_s = f"{dtstart[0:4]}-{dtstart[4:6]}-{dtstart[6:8]}"
+        all_day = "T" not in dtstart
+        st_s = "09:00" if all_day else f"{dtstart[9:11]}:{dtstart[11:13]}"
+        en_s = "10:00" if (all_day or "T" not in dtend or len(dtend) < 13) else f"{dtend[9:11]}:{dtend[11:13]}"
+        events.append({
+            "id": props.get("UID") or str(uuid.uuid4()),
+            "title": title,
+            "date": date_s,
+            "start": st_s,
+            "end": en_s,
+            "all_day": all_day,
+            "location": props.get("LOCATION", "").replace("\\,", ","),
+            "notes": props.get("DESCRIPTION", "").replace("\\n", "\n"),
+            "color": "#2A7BDE",
+            "repeat": "none",
+            "source": f"ICS ({os.path.basename(path)})",
+        })
+    return events
+
+
+def export_ics_file(path, events):
+    lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Unity 7.8//MUA Calendar//EN"]
+    for ev in events:
+        d = (ev.get("date") or "").replace("-", "")
+        if len(d) != 8:
+            continue
+        lines.append("BEGIN:VEVENT")
+        lines.append(f"UID:{ev.get('id', uuid.uuid4())}@unity78")
+        lines.append(f"SUMMARY:{ev.get('title', 'Event')}")
+        if ev.get("all_day"):
+            lines.append(f"DTSTART;VALUE=DATE:{d}")
+        else:
+            st = (ev.get("start") or "09:00").replace(":", "") + "00"
+            en = (ev.get("end") or "10:00").replace(":", "") + "00"
+            lines.append(f"DTSTART:{d}T{st}")
+            lines.append(f"DTEND:{d}T{en}")
+        if ev.get("location"):
+            lines.append(f"LOCATION:{ev['location']}")
+        if ev.get("notes"):
+            lines.append("DESCRIPTION:" + ev["notes"].replace("\n", "\\n"))
+        lines.append("END:VEVENT")
+    lines.append("END:VCALENDAR")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\r\n".join(lines) + "\r\n")
+
+
+def _discover_online_accounts():
+    """Read accounts configured in Settings -> Online Accounts (online-accounts.ini + oauth-tokens.json)."""
+    accounts = []
+    tokens = _load_json(TOKENS_PATH, {})
+    seen_ids = set()
+    for acc_id, rec in tokens.items():
+        if not isinstance(rec, dict):
+            continue
+        seen_ids.add(acc_id)
+        accounts.append({
+            "id": acc_id,
+            "provider": (rec.get("provider") or "oauth").lower(),
+            "name": rec.get("display_name") or rec.get("email") or acc_id,
+            "email": rec.get("email") or "",
+            "access_token": rec.get("access_token") or "",
+            "refresh_token": rec.get("refresh_token") or "",
+        })
+    if os.path.isfile(ACCOUNTS_INI):
+        cp = configparser.ConfigParser()
+        try:
+            cp.read(ACCOUNTS_INI, encoding="utf-8")
+            for sec in cp.sections():
+                aid = cp.get(sec, "AccountId", fallback=sec)
+                if aid in seen_ids:
+                    continue
+                prov = cp.get(sec, "Provider", fallback="webdav").lower()
+                accounts.append({
+                    "id": aid,
+                    "provider": prov,
+                    "name": cp.get(sec, "Name", fallback=sec),
+                    "email": cp.get(sec, "Email", fallback=""),
+                    "access_token": "",
+                    "refresh_token": "",
+                })
+        except Exception:
+            pass
+    return accounts
+
+
+class CalendarWindow(MuaWindow):
+    def __init__(self, app, ics_paths):
+        super().__init__(app, title="Calendar", width=1080, height=680, frameless=True, radius=10.0)
+        self.set_icon_name("unity-calendar")
+
+        prov = Gtk.CssProvider()
+        prov.load_from_data(CAL_CSS)
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_USER + 3)
+
+        today = datetime.date.today()
+        self.view_year = today.year
+        self.view_month = today.month
+        self.selected_date = today
+        self.events = _load_json(CAL_DATA_PATH, [])
+        if not isinstance(self.events, list):
+            self.events = []
+        self._agenda_query = ""
+        self._sync_status = "Ready"
+
+        self._build_menus()
+        self._build_ui()
+
+        for p in ics_paths:
+            if p and os.path.isfile(p):
+                self._import_ics(p)
+
+        self._render_all()
+        self._watch_accounts()
+
+    def _build_menus(self):
+        self.add_menu("_Calendar", [
+            ("_New Event…", lambda: self.open_event_dialog(None), "<Control>n"),
+            ("_Jump to Today", self.go_today, "<Control>t"),
+            None,
+            ("_Import .ics File…", self.action_import_ics, "<Control>i"),
+            ("_Export .ics File…", self.action_export_ics, "<Control>e"),
+            None,
+            ("_Sync Online Accounts", self.sync_online_calendars, "F5"),
+            ("_Quit", self.close, "<Control>q"),
+        ])
+        self.add_menu("_View", [
+            ("_Month", lambda: self._switch_lens("month")),
+            ("_Week", lambda: self._switch_lens("week")),
+            ("_Agenda", lambda: self._switch_lens("agenda")),
+            ("A_ccounts & Sync", lambda: self._switch_lens("accounts")),
+        ])
+
+    def _build_ui(self):
+        # Header quick buttons
+        b_today = Gtk.Button(label="Today")
+        b_today.get_style_context().add_class("mua-icon-btn")
+        b_today.connect("clicked", lambda *_: self.go_today())
+        self.header_right.pack_start(b_today, False, False, 0)
+
+        b_sync = Gtk.Button(label="Sync")
+        b_sync.get_style_context().add_class("mua-icon-btn")
+        b_sync.connect("clicked", lambda *_: self.sync_online_calendars())
+        self.header_right.pack_start(b_sync, False, False, 0)
+
+        b_new = Gtk.Button(label="+ New Event")
+        b_new.get_style_context().add_class("mua-btn")
+        b_new.get_style_context().add_class("mua-btn-accent")
+        b_new.connect("clicked", lambda *_: self.open_event_dialog(None))
+        self.header_right.pack_start(b_new, False, False, 0)
+
+        self.stack = Gtk.Stack()
+        self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.stack.set_transition_duration(140)
+        self.content_area.pack_start(self.stack, True, True, 0)
+
+        self.stack.add_named(self._build_month_page(), "month")
+        self.stack.add_named(self._build_week_page(), "week")
+        self.stack.add_named(self._build_agenda_page(), "agenda")
+        self.stack.add_named(self._build_accounts_page(), "accounts")
+
+        self.lens_bar = MuaLensBar([
+            ("month", "Month", "unity-calendar-symbolic"),
+            ("week", "Week", "view-grid-symbolic"),
+            ("agenda", "Agenda", "view-list-symbolic"),
+            ("accounts", "Calendars", "unity-online-accounts-symbolic"),
+        ], on_select=self._switch_lens, show_labels=True)
+        self.set_lens_bar(self.lens_bar)
+
+    def _switch_lens(self, key):
+        self.stack.set_visible_child_name(key)
+        self.lens_bar.set_active(key)
+        if key == "accounts":
+            self._render_accounts()
+
+    # ── Scope 1: Month View + Selected Day Sidebar ──────────────────────────
+
+    def _build_month_page(self):
+        hb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        hb.set_border_width(14)
+
+        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+
+        nav = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        b_prev = Gtk.Button(label="‹")
+        b_prev.get_style_context().add_class("mua-btn")
+        b_prev.connect("clicked", lambda *_: self._shift_month(-1))
+        self.lbl_month = Gtk.Label(xalign=0.5)
+        b_next = Gtk.Button(label="›")
+        b_next.get_style_context().add_class("mua-btn")
+        b_next.connect("clicked", lambda *_: self._shift_month(+1))
+        nav.pack_start(b_prev, False, False, 0)
+        nav.pack_start(self.lbl_month, True, True, 0)
+        nav.pack_end(b_next, False, False, 0)
+        left.pack_start(nav, False, False, 0)
+
+        dow_row = Gtk.Grid(column_homogeneous=True, column_spacing=6)
+        for i, dname in enumerate(("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")):
+            l = Gtk.Label(label=dname, xalign=0.5)
+            l.get_style_context().add_class("cal-dow-hdr")
+            dow_row.attach(l, i, 0, 1, 1)
+        left.pack_start(dow_row, False, False, 0)
+
+        self.month_grid = Gtk.Grid(column_homogeneous=True, row_homogeneous=True, column_spacing=6, row_spacing=6)
+        left.pack_start(self.month_grid, True, True, 0)
+        hb.pack_start(left, True, True, 0)
+
+        # Right sidebar: Selected Day Agenda
+        side = MuaGlassCard(spacing=8)
+        side.set_size_request(280, -1)
+        sh = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.lbl_sel_day = Gtk.Label(xalign=0)
+        sh.pack_start(self.lbl_sel_day, True, True, 0)
+        b_add_d = Gtk.Button(label="+ Add")
+        b_add_d.get_style_context().add_class("mua-icon-btn")
+        b_add_d.connect("clicked", lambda *_: self.open_event_dialog(None))
+        sh.pack_end(b_add_d, False, False, 0)
+        side.pack_start(sh, False, False, 0)
+
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.day_events_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        sw.add(self.day_events_box)
+        side.pack_start(sw, True, True, 0)
+        hb.pack_end(side, False, False, 0)
+        return hb
+
+    # ── Scope 2: Week View ──────────────────────────────────────────────────
+
+    def _build_week_page(self):
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        vb.set_border_width(14)
+
+        nav = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        bp = Gtk.Button(label="‹ Prev Week")
+        bp.get_style_context().add_class("mua-btn")
+        bp.connect("clicked", lambda *_: self._shift_week(-7))
+        self.lbl_week = Gtk.Label(xalign=0.5)
+        bn = Gtk.Button(label="Next Week ›")
+        bn.get_style_context().add_class("mua-btn")
+        bn.connect("clicked", lambda *_: self._shift_week(+7))
+        nav.pack_start(bp, False, False, 0)
+        nav.pack_start(self.lbl_week, True, True, 0)
+        nav.pack_end(bn, False, False, 0)
+        vb.pack_start(nav, False, False, 0)
+
+        self.week_grid = Gtk.Grid(column_homogeneous=True, column_spacing=8, row_spacing=8)
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sw.add(self.week_grid)
+        vb.pack_start(sw, True, True, 0)
+        return vb
+
+    # ── Scope 3: Searchable Agenda ──────────────────────────────────────────
+
+    def _build_agenda_page(self):
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        vb.set_border_width(14)
+        vb.pack_start(MuaSearchBar("Search events, locations, notes…", on_changed=self._on_agenda_search), False, False, 0)
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.agenda_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        sw.add(self.agenda_box)
+        vb.pack_start(sw, True, True, 0)
+        return vb
+
+    # ── Scope 4: Calendars & Online Accounts Sync ───────────────────────────
+
+    def _build_accounts_page(self):
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        vb.set_border_width(16)
+
+        c1 = MuaGlassCard(spacing=10)
+        c1.pack_start(MuaSectionHeader("Connected Online Accounts (from Settings)", "unity-online-accounts-symbolic"), False, False, 0)
+        self.acc_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        c1.pack_start(self.acc_list_box, False, False, 0)
+
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        b_sync = Gtk.Button(label="Sync Online Calendars Now")
+        b_sync.get_style_context().add_class("mua-btn")
+        b_sync.get_style_context().add_class("mua-btn-accent")
+        b_sync.connect("clicked", lambda *_: self.sync_online_calendars())
+        row.pack_start(b_sync, False, False, 0)
+        b_set = Gtk.Button(label="Manage Online Accounts in Settings…")
+        b_set.get_style_context().add_class("mua-btn")
+        b_set.connect("clicked", lambda *_: subprocess.Popen(["/opt/unity-7.8/bin/unity-control-center", "online-accounts"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        row.pack_start(b_set, False, False, 0)
+        c1.pack_start(row, False, False, 2)
+        vb.pack_start(c1, False, False, 0)
+
+        c2 = MuaGlassCard(spacing=10)
+        c2.pack_start(MuaSectionHeader("iCalendar (.ics) Import & Export", "document-save-symbolic"), False, False, 0)
+        row2 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        bi = Gtk.Button(label="Import .ics File…")
+        bi.get_style_context().add_class("mua-btn")
+        bi.connect("clicked", lambda *_: self.action_import_ics())
+        be = Gtk.Button(label="Export All Events (.ics)…")
+        be.get_style_context().add_class("mua-btn")
+        be.connect("clicked", lambda *_: self.action_export_ics())
+        row2.pack_start(bi, False, False, 0)
+        row2.pack_start(be, False, False, 0)
+        c2.pack_start(row2, False, False, 0)
+        vb.pack_start(c2, False, False, 0)
+
+        sw.add(vb)
+        return sw
+
+    # ── Event Occurrence Matching ───────────────────────────────────────────
+
+    def _events_for_date(self, d):
+        iso = d.isoformat()
+        hits = []
+        for ev in self.events:
+            ed_s = ev.get("date", "")
+            if ed_s == iso:
+                hits.append(ev)
+                continue
+            rep = (ev.get("repeat") or "none").lower()
+            if rep == "none" or len(ed_s) != 10:
+                continue
+            try:
+                ed = datetime.date.fromisoformat(ed_s)
+            except Exception:
+                continue
+            if d < ed:
+                continue
+            if rep == "daily":
+                hits.append(ev)
+            elif rep == "weekly" and d.weekday() == ed.weekday():
+                hits.append(ev)
+            elif rep == "monthly" and d.day == ed.day:
+                hits.append(ev)
+        hits.sort(key=lambda e: (not e.get("all_day", False), e.get("start", "00:00"), e.get("title", "")))
+        return hits
+
+    # ── Renderers ───────────────────────────────────────────────────────────
+
+    def _render_all(self):
+        self._render_month()
+        self._render_day_sidebar()
+        self._render_week()
+        self._render_agenda()
+        self._render_accounts()
+
+    def _render_month(self):
+        for ch in self.month_grid.get_children():
+            self.month_grid.remove(ch)
+
+        today = datetime.date.today()
+        mname = datetime.date(self.view_year, self.view_month, 1).strftime("%B %Y")
+        self.lbl_month.set_markup(f"<span size='large'><b>{GLib.markup_escape_text(mname)}</b></span>")
+
+        cal = calendar.Calendar(firstweekday=0)
+        weeks = cal.monthdatescalendar(self.view_year, self.view_month)
+        while len(weeks) < 6:
+            last = weeks[-1][-1]
+            weeks.append([last + datetime.timedelta(days=i + 1) for i in range(7)])
+
+        for r_idx, wk in enumerate(weeks[:6]):
+            for c_idx, day in enumerate(wk):
+                btn = Gtk.Button()
+                sc = btn.get_style_context()
+                sc.add_class("cal-day-cell")
+                if day.month != self.view_month:
+                    sc.add_class("cal-day-other")
+                if day == today:
+                    sc.add_class("cal-day-today")
+                if day == self.selected_date:
+                    sc.add_class("cal-day-selected")
+
+                cell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+                top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+                num = Gtk.Label(label=str(day.day), xalign=0)
+                if day == today:
+                    num.get_style_context().add_class("cal-today-num")
+                top.pack_start(num, False, False, 0)
+                cell.pack_start(top, False, False, 0)
+
+                evs = self._events_for_date(day)
+                for ev in evs[:2]:
+                    chip = Gtk.Label(label=ev.get("title", "Event"), xalign=0)
+                    chip.set_ellipsize(Pango.EllipsizeMode.END)
+                    chip.get_style_context().add_class("cal-chip")
+                    col = ev.get("color") or "#E95420"
+                    cp = Gtk.CssProvider()
+                    cp.load_from_data(f"label.cal-chip {{ background-color: {col}; }}".encode("utf-8"))
+                    chip.get_style_context().add_provider(cp, Gtk.STYLE_PROVIDER_PRIORITY_USER + 20)
+                    cell.pack_start(chip, False, False, 0)
+                if len(evs) > 2:
+                    more = Gtk.Label(label=f"+{len(evs) - 2} more", xalign=0)
+                    more.get_style_context().add_class("mua-dim")
+                    cell.pack_start(more, False, False, 0)
+
+                btn.add(cell)
+                btn.connect("clicked", lambda _w, d=day: self._select_day(d))
+                btn.connect("button-press-event", lambda _w, ev, d=day: (self._select_day(d), self.open_event_dialog(None), True)[2] if ev.type == Gdk.EventType._2BUTTON_PRESS else False)
+                self.month_grid.attach(btn, c_idx, r_idx, 1, 1)
+
+        self.month_grid.show_all()
+
+    def _select_day(self, day):
+        self.selected_date = day
+        self.view_year = day.year
+        self.view_month = day.month
+        self._render_month()
+        self._render_day_sidebar()
+        self._render_week()
+
+    def _render_day_sidebar(self):
+        for ch in self.day_events_box.get_children():
+            self.day_events_box.remove(ch)
+        self.lbl_sel_day.set_markup(f"<b>{GLib.markup_escape_text(self.selected_date.strftime('%a, %b %-d, %Y'))}</b>")
+        evs = self._events_for_date(self.selected_date)
+        if not evs:
+            l = Gtk.Label(label="No events scheduled.\nClick + Add or double-click any day.", xalign=0)
+            l.set_line_wrap(True)
+            l.get_style_context().add_class("mua-dim")
+            self.day_events_box.pack_start(l, False, False, 6)
+        else:
+            for ev in evs:
+                self.day_events_box.pack_start(self._make_event_row(ev), False, False, 0)
+        self.day_events_box.show_all()
+
+    def _make_event_row(self, ev):
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        box.get_style_context().add_class("cal-event-row")
+        col = ev.get("color") or "#E95420"
+        dot = Gtk.DrawingArea()
+        dot.set_size_request(5, 34)
+        def _draw_bar(_w, cr, hx=col):
+            h = hx.lstrip("#")
+            r, g, b = int(h[0:2], 16) / 255.0, int(h[2:4], 16) / 255.0, int(h[4:6], 16) / 255.0
+            cr.set_source_rgb(r, g, b)
+            cr.rectangle(0, 0, 5, _w.get_allocated_height())
+            cr.fill()
+            return False
+        dot.connect("draw", _draw_bar)
+        box.pack_start(dot, False, False, 0)
+
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        t = Gtk.Label(xalign=0)
+        t.set_markup(f"<b>{GLib.markup_escape_text(ev.get('title', 'Event'))}</b>")
+        t.set_ellipsize(Pango.EllipsizeMode.END)
+        when = "All day" if ev.get("all_day") else f"{ev.get('start', '')} – {ev.get('end', '')}"
+        if ev.get("location"):
+            when += f"  •  {ev['location']}"
+        s = Gtk.Label(label=when, xalign=0)
+        s.set_ellipsize(Pango.EllipsizeMode.END)
+        s.get_style_context().add_class("mua-dim")
+        vb.pack_start(t, False, False, 0)
+        vb.pack_start(s, False, False, 0)
+        box.pack_start(vb, True, True, 0)
+
+        b_ed = Gtk.Button(label="Edit")
+        b_ed.get_style_context().add_class("mua-icon-btn")
+        b_ed.connect("clicked", lambda _w, e=ev: self.open_event_dialog(e))
+        box.pack_end(b_ed, False, False, 0)
+        return box
+
+    def _render_week(self):
+        for ch in self.week_grid.get_children():
+            self.week_grid.remove(ch)
+        start = self.selected_date - datetime.timedelta(days=self.selected_date.weekday())
+        end = start + datetime.timedelta(days=6)
+        self.lbl_week.set_markup(f"<span size='large'><b>{start.strftime('%b %-d')} – {end.strftime('%b %-d, %Y')}</b></span>")
+
+        for i in range(7):
+            d = start + datetime.timedelta(days=i)
+            col = MuaGlassCard(spacing=6)
+            hl = Gtk.Label(xalign=0)
+            hl.set_markup(f"<b>{d.strftime('%a %-d')}</b>")
+            col.pack_start(hl, False, False, 0)
+            evs = self._events_for_date(d)
+            if not evs:
+                em = Gtk.Label(label="Free", xalign=0)
+                em.get_style_context().add_class("mua-dim")
+                col.pack_start(em, False, False, 2)
+            else:
+                for ev in evs:
+                    col.pack_start(self._make_event_row(ev), False, False, 0)
+            self.week_grid.attach(col, i, 0, 1, 1)
+        self.week_grid.show_all()
+
+    def _on_agenda_search(self, q):
+        self._agenda_query = (q or "").strip().lower()
+        self._render_agenda()
+
+    def _render_agenda(self):
+        for ch in self.agenda_box.get_children():
+            self.agenda_box.remove(ch)
+        today = datetime.date.today().isoformat()
+        filtered = []
+        for ev in self.events:
+            hay = f"{ev.get('title', '')} {ev.get('location', '')} {ev.get('notes', '')} {ev.get('date', '')}".lower()
+            if self._agenda_query and self._agenda_query not in hay:
+                continue
+            filtered.append(ev)
+        filtered.sort(key=lambda e: (e.get("date", "9999-99-99"), e.get("start", "00:00")))
+        if not filtered:
+            l = Gtk.Label(label="No matching events. Click + New Event to create one.", xalign=0)
+            l.get_style_context().add_class("mua-dim")
+            self.agenda_box.pack_start(l, False, False, 8)
+        else:
+            last_date = None
+            for ev in filtered:
+                d_s = ev.get("date", "")
+                if d_s != last_date:
+                    last_date = d_s
+                    tag = " (Today)" if d_s == today else ""
+                    self.agenda_box.pack_start(MuaSectionHeader(f"{d_s}{tag}", "unity-calendar-symbolic"), False, False, 2)
+                self.agenda_box.pack_start(self._make_event_row(ev), False, False, 0)
+        self.agenda_box.show_all()
+
+    def _render_accounts(self):
+        for ch in self.acc_list_box.get_children():
+            self.acc_list_box.remove(ch)
+        loc = Gtk.Label(label=f"● Local Calendar — {len([e for e in self.events if e.get('source', 'Local') == 'Local'])} event(s)", xalign=0)
+        self.acc_list_box.pack_start(loc, False, False, 0)
+        accs = _discover_online_accounts()
+        if not accs:
+            l = Gtk.Label(label="No Online Accounts connected yet. Add Google or Microsoft in Settings → Online Accounts.", xalign=0)
+            l.get_style_context().add_class("mua-dim")
+            self.acc_list_box.pack_start(l, False, False, 0)
+        else:
+            for a in accs:
+                lbl = Gtk.Label(label=f"● {a['name']} ({a['provider'].title()}) — {self._sync_status}", xalign=0)
+                self.acc_list_box.pack_start(lbl, False, False, 0)
+        self.acc_list_box.show_all()
+
+    # ── Navigation & Event Dialog ───────────────────────────────────────────
+
+    def go_today(self):
+        self._select_day(datetime.date.today())
+
+    def _shift_month(self, delta):
+        m = self.view_month + delta
+        y = self.view_year
+        if m < 1:
+            m, y = 12, y - 1
+        elif m > 12:
+            m, y = 1, y + 1
+        self.view_year, self.view_month = y, m
+        self._render_month()
+
+    def _shift_week(self, days):
+        self._select_day(self.selected_date + datetime.timedelta(days=days))
+
+    def open_event_dialog(self, existing=None):
+        is_edit = existing is not None
+        dlg = Gtk.Dialog(title="Edit Event" if is_edit else "New Event", transient_for=self, flags=0)
+        if is_edit:
+            dlg.add_button("_Delete", Gtk.ResponseType.REJECT)
+        dlg.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_Save", Gtk.ResponseType.OK)
+        dlg.set_default_response(Gtk.ResponseType.OK)
+
+        box = dlg.get_content_area()
+        box.set_border_width(14)
+        grid = Gtk.Grid(column_spacing=10, row_spacing=8)
+
+        e_title = Gtk.Entry()
+        e_title.set_text(existing.get("title", "") if is_edit else "")
+        e_title.set_placeholder_text("Event title…")
+        e_date = Gtk.Entry()
+        e_date.set_text(existing.get("date", self.selected_date.isoformat()) if is_edit else self.selected_date.isoformat())
+        sw_all = Gtk.Switch()
+        sw_all.set_active(bool(existing.get("all_day", False)) if is_edit else False)
+        sw_all.set_halign(Gtk.Align.START)
+        e_start = Gtk.Entry()
+        e_start.set_text(existing.get("start", "09:00") if is_edit else "09:00")
+        e_end = Gtk.Entry()
+        e_end.set_text(existing.get("end", "10:00") if is_edit else "10:00")
+        e_loc = Gtk.Entry()
+        e_loc.set_text(existing.get("location", "") if is_edit else "")
+        e_loc.set_placeholder_text("Optional location or video link…")
+
+        cb_col = Gtk.ComboBoxText()
+        for cname, hx in EVENT_COLORS:
+            cb_col.append(hx, cname)
+        cb_col.set_active_id(existing.get("color", "#E95420") if is_edit else "#E95420")
+
+        cb_rep = Gtk.ComboBoxText()
+        for rid, rlbl in (("none", "Does not repeat"), ("daily", "Daily"), ("weekly", "Weekly"), ("monthly", "Monthly")):
+            cb_rep.append(rid, rlbl)
+        cb_rep.set_active_id(existing.get("repeat", "none") if is_edit else "none")
+
+        e_notes = Gtk.TextView()
+        e_notes.set_size_request(320, 72)
+        e_notes.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        e_notes.get_buffer().set_text(existing.get("notes", "") if is_edit else "")
+        nsw = Gtk.ScrolledWindow()
+        nsw.set_min_content_height(72)
+        nsw.add(e_notes)
+
+        for idx, (lbl, w) in enumerate((
+            ("Title", e_title), ("Date (YYYY-MM-DD)", e_date), ("All Day", sw_all),
+            ("Start (HH:MM)", e_start), ("End (HH:MM)", e_end), ("Location", e_loc),
+            ("Color", cb_col), ("Repeat", cb_rep), ("Notes", nsw),
+        )):
+            l = Gtk.Label(label=lbl, xalign=0)
+            w.set_hexpand(True)
+            grid.attach(l, 0, idx, 1, 1)
+            grid.attach(w, 1, idx, 1, 1)
+
+        box.pack_start(grid, True, True, 0)
+        dlg.show_all()
+        resp = dlg.run()
+
+        if resp == Gtk.ResponseType.REJECT and is_edit:
+            self.events = [e for e in self.events if e.get("id") != existing.get("id")]
+            _save_json(CAL_DATA_PATH, self.events)
+            self._render_all()
+            self.show_toast("Event deleted", 1600)
+        elif resp == Gtk.ResponseType.OK:
+            title = e_title.get_text().strip() or "Untitled Event"
+            date_s = e_date.get_text().strip() or self.selected_date.isoformat()
+            buf = e_notes.get_buffer()
+            notes = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True).strip()
+            rec = {
+                "id": existing.get("id") if is_edit else str(uuid.uuid4()),
+                "title": title,
+                "date": date_s,
+                "all_day": sw_all.get_active(),
+                "start": e_start.get_text().strip() or "09:00",
+                "end": e_end.get_text().strip() or "10:00",
+                "location": e_loc.get_text().strip(),
+                "color": cb_col.get_active_id() or "#E95420",
+                "repeat": cb_rep.get_active_id() or "none",
+                "notes": notes,
+                "source": existing.get("source", "Local") if is_edit else "Local",
+            }
+            if is_edit:
+                self.events = [rec if e.get("id") == rec["id"] else e for e in self.events]
+            else:
+                self.events.append(rec)
+            _save_json(CAL_DATA_PATH, self.events)
+            self._render_all()
+            self.show_toast(f"Saved: {title}", 1600)
+        dlg.destroy()
+
+    # ── ICS Import/Export & Online Calendar Sync ────────────────────────────
+
+    def _import_ics(self, path):
+        imported = parse_ics_file(path)
+        if not imported:
+            return 0
+        existing_ids = {e.get("id") for e in self.events}
+        added = 0
+        for ev in imported:
+            if ev["id"] not in existing_ids:
+                self.events.append(ev)
+                existing_ids.add(ev["id"])
+                added += 1
+        if added:
+            _save_json(CAL_DATA_PATH, self.events)
+            self._render_all()
+            self.show_toast(f"Imported {added} event(s) from {os.path.basename(path)}", 2400)
+        return added
+
+    def action_import_ics(self):
+        dlg = Gtk.FileChooserDialog(title="Import iCalendar (.ics)", transient_for=self, action=Gtk.FileChooserAction.OPEN)
+        dlg.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_Import", Gtk.ResponseType.OK)
+        flt = Gtk.FileFilter()
+        flt.set_name("iCalendar Files (*.ics)")
+        flt.add_pattern("*.ics")
+        dlg.add_filter(flt)
+        p = dlg.get_filename() if dlg.run() == Gtk.ResponseType.OK else None
+        dlg.destroy()
+        if p:
+            self._import_ics(p)
+
+    def action_export_ics(self):
+        dlg = Gtk.FileChooserDialog(title="Export Calendar (.ics)", transient_for=self, action=Gtk.FileChooserAction.SAVE)
+        dlg.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_Export", Gtk.ResponseType.OK)
+        dlg.set_current_name("unity-calendar.ics")
+        p = dlg.get_filename() if dlg.run() == Gtk.ResponseType.OK else None
+        dlg.destroy()
+        if p:
+            export_ics_file(p, self.events)
+            self.show_toast(f"Exported {len(self.events)} event(s)", 2000)
+
+    def _watch_accounts(self):
+        try:
+            os.makedirs(CFG_DIR, exist_ok=True)
+            self._acc_mon = Gio.File.new_for_path(CFG_DIR).monitor_directory(Gio.FileMonitorFlags.NONE, None)
+            self._acc_mon.connect("changed", lambda *_: GLib.idle_add(self._render_accounts))
+        except Exception:
+            pass
+
+    def sync_online_calendars(self):
+        accs = _discover_online_accounts()
+        if not accs:
+            self.show_toast("No Online Accounts connected — add Google/Microsoft in Settings", 2600)
+            return
+        self.show_toast("Syncing Online Calendars…", 1800)
+
+        def _worker():
+            fetched = []
+            notes = []
+            now_iso = datetime.datetime.now(datetime.timezone.utc).replace(day=1).isoformat()
+            for a in accs:
+                tok = a.get("access_token")
+                if not tok:
+                    continue
+                if a["provider"] == "google":
+                    url = "https://www.googleapis.com/calendar/v3/calendars/primary/events?" + urllib.parse.urlencode({
+                        "timeMin": now_iso, "singleEvents": "true", "maxResults": "80", "orderBy": "startTime"
+                    })
+                    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {tok}"})
+                    try:
+                        with urllib.request.urlopen(req, timeout=10) as r:
+                            data = json.loads(r.read().decode("utf-8", errors="ignore"))
+                        for item in data.get("items", []):
+                            st = item.get("start", {})
+                            en = item.get("end", {})
+                            dt = st.get("date") or (st.get("dateTime") or "")[:10]
+                            if not dt:
+                                continue
+                            all_day = "date" in st
+                            fetched.append({
+                                "id": f"gcal:{item.get('id')}",
+                                "title": item.get("summary") or "(No title)",
+                                "date": dt,
+                                "all_day": all_day,
+                                "start": "00:00" if all_day else (st.get("dateTime", "")[11:16] or "09:00"),
+                                "end": "23:59" if all_day else (en.get("dateTime", "")[11:16] or "10:00"),
+                                "location": item.get("location", ""),
+                                "notes": item.get("description", ""),
+                                "color": "#2A7BDE",
+                                "repeat": "none",
+                                "source": f"Google ({a['name']})",
+                            })
+                        notes.append(f"{a['name']}: synced")
+                    except urllib.error.HTTPError as e:
+                        if e.code in (401, 403):
+                            notes.append(f"{a['name']}: re-authorize Calendar in Settings")
+                        else:
+                            notes.append(f"{a['name']}: HTTP {e.code}")
+                    except Exception as e:
+                        notes.append(f"{a['name']}: {e}")
+                elif a["provider"] == "microsoft":
+                    req = urllib.request.Request(
+                        "https://graph.microsoft.com/v1.0/me/events?$top=60",
+                        headers={"Authorization": f"Bearer {tok}"},
+                    )
+                    try:
+                        with urllib.request.urlopen(req, timeout=10) as r:
+                            data = json.loads(r.read().decode("utf-8", errors="ignore"))
+                        for item in data.get("value", []):
+                            st = (item.get("start") or {}).get("dateTime", "")
+                            en = (item.get("end") or {}).get("dateTime", "")
+                            if len(st) < 10:
+                                continue
+                            fetched.append({
+                                "id": f"mscal:{item.get('id')}",
+                                "title": item.get("subject") or "(No title)",
+                                "date": st[:10],
+                                "all_day": bool(item.get("isAllDay", False)),
+                                "start": st[11:16] or "09:00",
+                                "end": en[11:16] or "10:00",
+                                "location": (item.get("location") or {}).get("displayName", ""),
+                                "notes": item.get("bodyPreview", ""),
+                                "color": "#16A085",
+                                "repeat": "none",
+                                "source": f"Microsoft ({a['name']})",
+                            })
+                        notes.append(f"{a['name']}: synced")
+                    except urllib.error.HTTPError as e:
+                        notes.append(f"{a['name']}: re-authorize in Settings" if e.code in (401, 403) else f"HTTP {e.code}")
+                    except Exception as e:
+                        notes.append(f"{a['name']}: {e}")
+
+            def _done():
+                if fetched:
+                    by_id = {e.get("id"): e for e in self.events}
+                    for f in fetched:
+                        by_id[f["id"]] = f
+                    self.events = list(by_id.values())
+                    _save_json(CAL_DATA_PATH, self.events)
+                self._sync_status = "; ".join(notes) if notes else "Up to date"
+                self._render_all()
+                self.show_toast(self._sync_status, 3000)
+                return False
+
+            GLib.idle_add(_done)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+
+class CalendarApp(MuaApplication):
+    def __init__(self, ics_paths):
+        super().__init__("org.unity78.Calendar")
+        self._ics = ics_paths
+
+    def do_activate(self):
+        win = self.get_active_window()
+        if win is None:
+            win = CalendarWindow(self, self._ics)
+            win.show_all()
+        else:
+            for p in self._ics:
+                if os.path.isfile(p):
+                    win._import_ics(p)
+            win.present()
+
+
+def main():
+    paths = [a for a in sys.argv[1:] if not a.startswith("-")]
+    return CalendarApp(paths).run([])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

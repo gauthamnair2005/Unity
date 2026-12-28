@@ -255,6 +255,8 @@ install -m 755 "$ROOT/apps/unity-connectivity/unity-connectivity" "$STAGE/bin/un
 install -m 755 "$ROOT/apps/unity-sound-recorder/unity-sound-recorder" "$STAGE/bin/unity-sound-recorder"
 install -m 755 "$ROOT/apps/unity-camera/unity-camera" "$STAGE/bin/unity-camera"
 install -m 755 "$ROOT/apps/unity-mua-studio/unity-mua-studio" "$STAGE/bin/unity-mua-studio"
+install -m 755 "$ROOT/apps/unity-calendar/unity-calendar" "$STAGE/bin/unity-calendar"
+install -m 755 "$ROOT/apps/unity-mail/unity-mail" "$STAGE/bin/unity-mail"
 install -m 755 "$ROOT/apps/unity-terminal/unity-terminal" "$STAGE/bin/unity-terminal"
 ln -sf "$PREFIX/bin/unity-terminal" "$STAGE/bin/gnome-terminal"
 install -d "$STAGE/lib/unity-auth"

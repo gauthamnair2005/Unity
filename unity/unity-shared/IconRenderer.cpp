@@ -633,8 +633,12 @@ void IconRenderer::RenderIcon(nux::GraphicsEngine& GfxContext, RenderArg const& 
     glow_intensity = (arg.keyboard_nav_hl) ? glow_intensity : 0.0f ;
   }
 
+  // Modern flat Unity 7.8 launcher icons: render clean app icons without glass tile chrome
+  // (back/edge/shine/shadow) unless keyboard focus highlight or a system item (BFB/Trash) is drawn.
+  const bool draw_glass_tile = arg.keyboard_nav_hl || arg.system_item;
+
   // draw shadow
-  if (shadow_intensity > 0)
+  if (draw_glass_tile && shadow_intensity > 0)
   {
     nux::Color shadow_color = background_tile_colorify * 0.3f;
 
@@ -651,7 +655,7 @@ void IconRenderer::RenderIcon(nux::GraphicsEngine& GfxContext, RenderArg const& 
   auto const& tile_transform = arg.icon->GetTransform(ui::IconTextureSource::TRANSFORM_TILE, monitor);
 
   // draw tile
-  if (backlight_intensity > 0 && !arg.draw_edge_only)
+  if (draw_glass_tile && backlight_intensity > 0 && !arg.draw_edge_only)
   {
     RenderElement(GfxContext,
                   arg,
@@ -665,7 +669,7 @@ void IconRenderer::RenderIcon(nux::GraphicsEngine& GfxContext, RenderArg const& 
     edge_color = edge_color + ((background_tile_color - edge_color) * backlight_intensity);
   }
 
-  if (colorify_background && !arg.keyboard_nav_hl)
+  if (draw_glass_tile && colorify_background && !arg.keyboard_nav_hl)
   {
     // Mix edge_tile_colorify with plain white (1.0f).
     // Would be nicer to tweak value from HSV colorspace, instead.
@@ -676,14 +680,17 @@ void IconRenderer::RenderIcon(nux::GraphicsEngine& GfxContext, RenderArg const& 
     edge_tile_colorify.blue =  edge_tile_colorify.blue  * (1.0f - mix_factor) + 1.0f * mix_factor;
   }
 
-  RenderElement(GfxContext,
-                arg,
-                edge->GetDeviceTexture(),
-                edge_color,
-                edge_tile_colorify,
-                arg.alpha * arg.alpha, // Dim edges of semi-transparent tiles
-                force_filter,
-                tile_transform);
+  if (draw_glass_tile)
+  {
+    RenderElement(GfxContext,
+                  arg,
+                  edge->GetDeviceTexture(),
+                  edge_color,
+                  edge_tile_colorify,
+                  arg.alpha * arg.alpha, // Dim edges of semi-transparent tiles
+                  force_filter,
+                  tile_transform);
+  }
   // end tile draw
 
   // draw icon
@@ -697,14 +704,17 @@ void IconRenderer::RenderIcon(nux::GraphicsEngine& GfxContext, RenderArg const& 
                 arg.icon->GetTransform(ui::IconTextureSource::TRANSFORM_IMAGE, monitor));
 
   // draw overlay shine
-  RenderElement(GfxContext,
-                arg,
-                shine->GetDeviceTexture(),
-                nux::color::White,
-                colorify,
-                arg.alpha,
-                force_filter,
-                tile_transform);
+  if (draw_glass_tile)
+  {
+    RenderElement(GfxContext,
+                  arg,
+                  shine->GetDeviceTexture(),
+                  nux::color::White,
+                  colorify,
+                  arg.alpha,
+                  force_filter,
+                  tile_transform);
+  }
 
   // draw glow
   if (glow_intensity > 0)

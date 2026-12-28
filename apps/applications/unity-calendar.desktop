@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=Calendar
+GenericName=Calendar & Schedule
+Comment=Manage events, schedules, .ics files, and Online Account calendars in MUA Chameleon Glass
+Exec=/opt/unity-7.8/bin/unity-calendar %U
+Icon=unity-calendar
+Terminal=false
+Type=Application
+Categories=Office;Calendar;GTK;
+MimeType=text/calendar;application/ics;
+Keywords=calendar;events;schedule;agenda;ics;google;appointments;
+StartupNotify=true

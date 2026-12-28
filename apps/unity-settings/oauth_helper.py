@@ -37,13 +37,13 @@ ACCOUNTS_INI = os.path.join(CFG_DIR, "online-accounts.ini")
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GOOGLE_USERINFO_URL = "https://www.googleapis.com/oauth2/v2/userinfo"
-GOOGLE_SCOPES = "openid email profile https://www.googleapis.com/auth/drive.readonly"
+GOOGLE_SCOPES = "openid email profile https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/calendar"
 
 MS_AUTH_URL = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
 MS_TOKEN_URL = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
 MS_DEVICE_URL = "https://login.microsoftonline.com/common/oauth2/v2.0/devicecode"
 MS_GRAPH_ME = "https://graph.microsoft.com/v1.0/me"
-MS_SCOPES = "openid profile email offline_access User.Read Files.ReadWrite"
+MS_SCOPES = "openid profile email offline_access User.Read Files.ReadWrite Mail.ReadWrite Mail.Send Calendars.ReadWrite"
 
 GITHUB_DEVICE_URL = "https://github.com/login/device/code"
 GITHUB_TOKEN_URL = "https://github.com/login/oauth/access_token"

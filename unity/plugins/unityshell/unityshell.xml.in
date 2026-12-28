@@ -430,7 +430,7 @@
                     <_long>Change how the icons in the Launcher are backlit.</_long>
                     <min>0</min>
                     <max>4</max>
-                    <default>1</default>
+                    <default>2</default>
                     <desc>
                         <value>0</value>
                         <_name>Backlight Always On</_name>
