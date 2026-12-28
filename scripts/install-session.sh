@@ -25,8 +25,6 @@ install -m 755 "$ROOT/session/unity-78-session-manager" "$PREFIX/libexec/unity-7
 install -m 755 "$ROOT/session/unity-78-settings-daemon" "$PREFIX/libexec/unity-78-settings-daemon"
 install -m 755 "$ROOT/session/unity-78-media-keys" "$PREFIX/libexec/unity-78-media-keys"
 install -m 755 "$ROOT/session/unity-78-wellbeing" "$PREFIX/libexec/unity-78-wellbeing"
-install -m 755 "$ROOT/session/unity-78-gpu-tune" "$PREFIX/libexec/unity-78-gpu-tune"
-install -m 755 "$ROOT/session/unity-firefox-gpu-wrapper" "$PREFIX/bin/firefox"
 install -d "$PREFIX/lib/unity-auth"
 install -m 644 "$ROOT/apps/unity-auth/auth_dialog.py" "$PREFIX/lib/unity-auth/auth_dialog.py"
 install -m 755 "$ROOT/apps/unity-auth/unity-polkit-agent" "$PREFIX/libexec/unity-polkit-agent"

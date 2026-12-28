@@ -285,8 +285,14 @@ install -m 755 "$ROOT/session/unity-78-session-manager" "$STAGE/libexec/unity-78
 install -m 755 "$ROOT/session/unity-78-settings-daemon" "$STAGE/libexec/unity-78-settings-daemon"
 install -m 755 "$ROOT/session/unity-78-media-keys" "$STAGE/libexec/unity-78-media-keys"
 install -m 755 "$ROOT/session/unity-78-wellbeing" "$STAGE/libexec/unity-78-wellbeing"
-install -m 755 "$ROOT/session/unity-78-gpu-tune" "$STAGE/libexec/unity-78-gpu-tune"
-install -m 755 "$ROOT/session/unity-firefox-gpu-wrapper" "$STAGE/bin/firefox"
+if [ -d "$ROOT/rust/mua-rs" ]; then
+  install -d "$STAGE/share/mua-rs"
+  rsync -a --exclude target "$ROOT/rust/mua-rs/" "$STAGE/share/mua-rs/"
+fi
+if [ -d "$ROOT/docs" ]; then
+  install -d "$STAGE/share/doc/unity-7.8"
+  install -m 644 "$ROOT/docs"/*.md "$STAGE/share/doc/unity-7.8/" 2>/dev/null || true
+fi
 install -m 755 "$ROOT/apps/unity-clipboard-emoji/unity-clipboard-emoji" "$STAGE/libexec/unity-78-clipboard-emoji"
 install -m 755 "$ROOT/apps/unity-panel-shell/unity-78-panel-shell" "$STAGE/libexec/unity-78-panel-shell"
 install -m 755 "$ROOT/apps/unity-osk/unity-78-osk" "$STAGE/libexec/unity-78-osk"

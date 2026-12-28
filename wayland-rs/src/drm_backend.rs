@@ -481,6 +481,7 @@ pub fn run_drm(host_unity: bool) -> anyhow::Result<()> {
                 cmd.env("DISPLAY", &disp)
                     .env_remove("WAYLAND_DISPLAY")
                     .env("XDG_SESSION_TYPE", "x11")
+                    .env("XDG_SESSION_DESKTOP", "unity-7.8")
                     .env("GDK_BACKEND", "x11")
                     .env("QT_QPA_PLATFORM", "xcb")
                     .env("ELECTRON_OZONE_PLATFORM_HINT", "x11")

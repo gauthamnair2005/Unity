@@ -61,9 +61,37 @@ from mua import (
     MuaWindow,
 )
 
-UNITY_REPO = "/home/gauthamnair2005/Projects/Unity"
-MUA_RS_ROOT = os.path.join(UNITY_REPO, "rust", "mua-rs")
-MUA_PY_ROOT = os.path.join(UNITY_REPO, "apps", "mua")
+def _detect_sdk_roots():
+    """Discover installed Unity 7.8 SDK roots portably (works on any user's machine)."""
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    repo_cand = os.path.abspath(os.path.join(script_dir, "..", ".."))
+    env_root = os.environ.get("UNITY_SDK_ROOT", "").strip()
+
+    repo_root = ""
+    for cand in (env_root, repo_cand):
+        if cand and os.path.isdir(os.path.join(cand, "rust", "mua-rs")):
+            repo_root = cand
+            break
+
+    mua_rs = (
+        os.path.join(repo_root, "rust", "mua-rs")
+        if repo_root
+        else ("/opt/unity-7.8/share/mua-rs" if os.path.isdir("/opt/unity-7.8/share/mua-rs") else "")
+    )
+    mua_py = (
+        os.path.join(repo_root, "apps", "mua")
+        if (repo_root and os.path.isdir(os.path.join(repo_root, "apps", "mua")))
+        else ("/opt/unity-7.8/lib/mua" if os.path.isdir("/opt/unity-7.8/lib/mua") else "")
+    )
+    docs_dir = (
+        os.path.join(repo_root, "docs")
+        if (repo_root and os.path.isdir(os.path.join(repo_root, "docs")))
+        else ("/opt/unity-7.8/share/doc/unity-7.8" if os.path.isdir("/opt/unity-7.8/share/doc/unity-7.8") else "")
+    )
+    return repo_root, mua_rs, mua_py, docs_dir
+
+
+UNITY_REPO, MUA_RS_ROOT, MUA_PY_ROOT, DOCS_ROOT = _detect_sdk_roots()
 DEFAULT_PROJECTS_DIR = os.path.expanduser("~/MUA-Projects")
 
 IDE_CSS = b"""
@@ -882,7 +910,7 @@ class MuaStudioWindow(MuaWindow):
 
         b_open_rm = Gtk.Button(label="Open Full Roadmap in IDE")
         b_open_rm.get_style_context().add_class("mua-btn")
-        b_open_rm.connect("clicked", lambda *_: (self.open_file(os.path.join(UNITY_REPO, "docs", "RUST_MUA_WAYLAND_ROADMAP.md")), self._switch_lens("workspace")))
+        b_open_rm.connect("clicked", lambda *_: (self.open_file(os.path.join(DOCS_ROOT, "RUST_MUA_WAYLAND_ROADMAP.md")), self._switch_lens("workspace")) if DOCS_ROOT else self.show_toast("Roadmap docs not found", 2000))
         act_row.pack_start(b_open_rm, False, False, 0)
         status_card.pack_start(act_row, False, False, 4)
         vb.pack_start(status_card, False, False, 0)
