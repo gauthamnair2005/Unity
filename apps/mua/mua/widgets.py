@@ -288,11 +288,24 @@ class MuaDashButton(Gtk.EventBox):
 
 
 class MuaApplication(Gtk.Application):
-    """Base application class for all Modern Unity Apps (MUA)."""
+    """Base application class for all Modern Unity Apps (MUA) with deep-link CLI routing."""
 
     def __init__(self, app_id, **kwargs):
-        super().__init__(application_id=app_id, flags=Gio.ApplicationFlags.FLAGS_NONE, **kwargs)
+        flags = kwargs.pop("flags", Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        super().__init__(application_id=app_id, flags=flags, **kwargs)
         self.chameleon = ChameleonEngine()
+        self._pending_cli_args = None
+
+    def do_command_line(self, command_line):
+        args = list(command_line.get_arguments()[1:])
+        self._pending_cli_args = args
+        self.activate()
+        return 0
+
+    def consume_cli_args(self):
+        args = self._pending_cli_args
+        self._pending_cli_args = None
+        return list(args) if args is not None else []
 
     def do_startup(self):
         Gtk.Application.do_startup(self)

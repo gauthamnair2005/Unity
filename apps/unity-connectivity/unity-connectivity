@@ -2221,24 +2221,39 @@ class ConnectivityWindow(MuaWindow):
 
 
 class ConnectivityApp(MuaApplication):
-    def __init__(self, initial_tab="wifi"):
+    def __init__(self):
         super().__init__("org.unity78.Connectivity")
-        self._initial_tab = initial_tab
         self._win = None
 
+    @staticmethod
+    def _parse_tab(args):
+        valid = ("wifi", "bluetooth", "diagnostics")
+        for i, a in enumerate(args):
+            if a in ("--tab", "--page") and i + 1 < len(args) and args[i + 1].lower() in valid:
+                return args[i + 1].lower()
+            for pref in ("--tab=", "--page="):
+                if a.startswith(pref) and a.split("=", 1)[1].lower() in valid:
+                    return a.split("=", 1)[1].lower()
+            if a.lower() in valid:
+                return a.lower()
+        return None
+
     def do_activate(self):
+        tab = self._parse_tab(self.consume_cli_args())
         if self._win is None:
-            self._win = ConnectivityWindow(self, initial_tab=self._initial_tab)
-        self._win.show_all()
-        self._win.present()
+            self._win = ConnectivityWindow(self, initial_tab=tab or "wifi")
+            self._win.show_all()
+            if tab:
+                self._win.lens_bar.select(tab)
+        else:
+            if tab:
+                self._win.lens_bar.select(tab)
+            self._win.present()
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Unity 7.8 Network & Bluetooth Manager")
-    parser.add_argument("--tab", choices=("wifi", "bluetooth", "diagnostics"), default="wifi")
-    args, remaining = parser.parse_known_args()
-    app = ConnectivityApp(initial_tab=args.tab)
-    sys.exit(app.run([sys.argv[0]] + remaining))
+    app = ConnectivityApp()
+    sys.exit(app.run(sys.argv))
 
 
 if __name__ == "__main__":

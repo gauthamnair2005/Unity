@@ -1374,33 +1374,37 @@ class PhotosWindow(MuaWindow):
 
 
 class PhotosApp(MuaApplication):
-    def __init__(self, initial_path=None):
+    def __init__(self):
         super().__init__("org.unity78.Photos")
-        self._initial_path = initial_path
 
     def do_startup(self):
         super().do_startup()
         _install_photos_css()
 
     def do_activate(self):
+        args = [a for a in self.consume_cli_args() if a and not a.startswith("-")]
+        target = _uri_to_path(args[0]) if args else None
         win = self.get_active_window()
         if win is None:
-            win = PhotosWindow(self, self._initial_path)
+            win = PhotosWindow(self, target)
             win.show_all()
+            if target:
+                if os.path.isdir(target):
+                    win.load_folder(target, switch_to_gallery=True)
+                elif _is_image_file(target):
+                    win.open_image_file(target)
         else:
-            if self._initial_path:
-                if os.path.isdir(self._initial_path):
-                    win.load_folder(self._initial_path, switch_to_gallery=True)
-                elif _is_image_file(self._initial_path):
-                    win.open_image_file(self._initial_path)
+            if target:
+                if os.path.isdir(target):
+                    win.load_folder(target, switch_to_gallery=True)
+                elif _is_image_file(target):
+                    win.open_image_file(target)
             win.present()
 
 
 def main():
-    args = [a for a in sys.argv[1:] if not a.startswith("-")]
-    initial = _uri_to_path(args[0]) if args else None
-    app = PhotosApp(initial)
-    return app.run([])
+    app = PhotosApp()
+    return app.run(sys.argv)
 
 
 if __name__ == "__main__":

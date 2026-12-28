@@ -941,25 +941,39 @@ class CalendarWindow(MuaWindow):
 
 
 class CalendarApp(MuaApplication):
-    def __init__(self, ics_paths):
+    def __init__(self):
         super().__init__("org.unity78.Calendar")
-        self._ics = ics_paths
 
     def do_activate(self):
+        args = self.consume_cli_args()
+        page = None
+        ics = []
+        for i, a in enumerate(args):
+            if a in ("--page", "--tab") and i + 1 < len(args):
+                page = args[i + 1].lower()
+            elif a.startswith(("--page=", "--tab=")):
+                page = a.split("=", 1)[1].lower()
+            elif a.lower() in ("month", "week", "agenda", "accounts"):
+                page = a.lower()
+            elif a and not a.startswith("-"):
+                ics.append(a)
         win = self.get_active_window()
         if win is None:
-            win = CalendarWindow(self, self._ics)
+            win = CalendarWindow(self, ics)
             win.show_all()
+            if page in ("month", "week", "agenda", "accounts"):
+                win._switch_lens(page)
         else:
-            for p in self._ics:
+            for p in ics:
                 if os.path.isfile(p):
                     win._import_ics(p)
+            if page in ("month", "week", "agenda", "accounts"):
+                win._switch_lens(page)
             win.present()
 
 
 def main():
-    paths = [a for a in sys.argv[1:] if not a.startswith("-")]
-    return CalendarApp(paths).run([])
+    return CalendarApp().run(sys.argv)
 
 
 if __name__ == "__main__":

@@ -444,29 +444,46 @@ class SettingsWindow(MuaWindow):
     PANEL_ALIASES = {
         "appearance": "appearance",
         "background": "appearance",
+        "wallpaper": "appearance",
+        "wallpapers": "appearance",
+        "desktop-background": "appearance",
+        "change-background": "appearance",
         "screen": "brightness",
         "brightness": "brightness",
         "online-accounts": "online-accounts",
         "accounts": "online-accounts",
         "oauth": "online-accounts",
         "region": "region",
+        "language": "region",
         "bluetooth": "bluetooth",
         "display": "display",
         "displays": "display",
+        "monitor": "display",
         "keyboard": "keyboard",
         "mouse": "mouse",
+        "touchpad": "mouse",
         "network": "network",
+        "wifi": "network",
         "power": "power",
         "battery": "power",
         "sound": "sound",
+        "audio": "sound",
         "datetime": "datetime",
+        "time": "datetime",
+        "clock": "datetime",
         "info": "info",
         "details": "info",
         "about": "info",
+        "updates": "info",
         "universal-access": "universal-access",
+        "accessibility": "universal-access",
+        "a11y": "universal-access",
+        "osk": "universal-access",
         "user-accounts": "users",
         "users": "users",
+        "profile": "users",
         "sharing": "users",
+        "privacy": "parental",
         # Merged Tweak Tool aliases
         "tweaks": "tweaks-launcher",
         "tweak": "tweaks-launcher",
@@ -1579,6 +1596,54 @@ class SettingsWindow(MuaWindow):
             self.show_toast(f"Launcher position: {pos}")
 
         c1.pack_start(MuaComboRow("Launcher Position", [("Left", "Left"), ("Bottom", "Bottom")], str(self.tweak.get("launcher_position", "Left")), "Dock edge on screen", set_pos), False, False, 0)
+
+        cur_glass_tiles = str(self.tweak.get("launcher_glass_tiles", "false")).strip().lower() in ("true", "1", "yes", "on")
+
+        def set_launcher_glass_tiles(val):
+            self._save_tweak("launcher_glass_tiles", "true" if val else "false")
+            mode = "glass" if val else "clean"
+            src_dir = f"/opt/unity-7.8/share/unity/icons/launcher-tiles/{mode}"
+            dst_dir = "/opt/unity-7.8/share/unity/icons"
+            if os.path.isdir(src_dir):
+                for fn in os.listdir(src_dir):
+                    if fn.endswith(".svg"):
+                        try:
+                            shutil.copyfile(os.path.join(src_dir, fn), os.path.join(dst_dir, fn))
+                        except Exception:
+                            pass
+            bl_val = 1 if val else 2
+            for prof in ("unity-7.8", "unity", "unity-lowgfx"):
+                ps = _safe_settings("org.compiz.unityshell", f"/org/compiz/profiles/{prof}/plugins/unityshell/")
+                if ps:
+                    try:
+                        ps.set_int("backlight-mode", bl_val)
+                    except Exception:
+                        pass
+            # Nudge icon-size by 1px and back so the live Launcher reloads textures without restarting Compiz
+            if self.unity_c:
+                try:
+                    cur_sz = int(self.unity_c.get_int("icon-size") or 48)
+                    tmp_sz = cur_sz - 1 if cur_sz > 32 else cur_sz + 1
+                    self.unity_c.set_int("icon-size", tmp_sz)
+                    GLib.timeout_add(240, lambda s=cur_sz: (self.unity_c.set_int("icon-size", s), False)[1])
+                except Exception:
+                    pass
+            self.show_toast(
+                "Launcher App Glass Tiles enabled" if val else "Launcher set to clean normal app icons only",
+                2000,
+            )
+
+        c1.pack_start(
+            MuaSwitchRow(
+                "Launcher App Glass Tiles",
+                "Show classic Unity translucent glass tile frames & backlight behind Launcher app icons",
+                cur_glass_tiles,
+                set_launcher_glass_tiles,
+            ),
+            False,
+            False,
+            0,
+        )
 
         # Ubuntu-only tweak: unlock Canonical's classic Unity Ubuntu BFB logo
         is_ubuntu = False
@@ -3675,27 +3740,39 @@ class SettingsWindow(MuaWindow):
 
 
 class SettingsApp(MuaApplication):
-    def __init__(self, start_panel=None):
+    def __init__(self):
         super().__init__("org.unity78.Settings")
-        self._start = start_panel
+
+    @staticmethod
+    def _parse_panel_arg(args):
+        for i, a in enumerate(args):
+            if a in ("--panel", "--page", "--tab") and i + 1 < len(args):
+                return args[i + 1].strip().lower()
+            for pref in ("--panel=", "--page=", "--tab="):
+                if a.startswith(pref):
+                    return a.split("=", 1)[1].strip().lower()
+            if a and not a.startswith("-"):
+                return a.strip().lower()
+        return None
 
     def do_activate(self):
+        cli_args = self.consume_cli_args()
+        target = self._parse_panel_arg(cli_args)
         win = self.get_active_window()
         if win is None:
-            win = SettingsWindow(self, self._start)
+            win = SettingsWindow(self, target)
             win.show_all()
-            if self._start in (None, "overview"):
-                win.btn_all.hide()
+            # Switch Gtk.Stack page AFTER show_all() so GTK3 honors non-default pages!
+            win.open_panel(target or "overview")
         else:
-            if self._start:
-                win.open_panel(self._start)
+            if target:
+                win.open_panel(target)
             win.present()
 
 
 def main():
-    panel = sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else None
-    app = SettingsApp(panel)
-    return app.run([])
+    app = SettingsApp()
+    return app.run(sys.argv)
 
 
 if __name__ == "__main__":

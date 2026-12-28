@@ -737,26 +737,25 @@ class MediaPlayerWindow(MuaWindow):
 
 
 class MediaPlayerApp(MuaApplication):
-    def __init__(self, initial_paths):
+    def __init__(self):
         super().__init__("org.unity78.MediaPlayer")
-        self._initial = initial_paths
 
     def do_activate(self):
+        paths = [a for a in self.consume_cli_args() if a and not a.startswith("-")]
         win = self.get_active_window()
         if win is None:
-            win = MediaPlayerWindow(self, self._initial)
+            win = MediaPlayerWindow(self, paths)
             win.show_all()
             if win.playlist:
                 win.empty_box.hide()
         else:
-            win.add_paths(self._initial, play_first=True)
+            if paths:
+                win.add_paths(paths, play_first=True)
             win.present()
 
 
 def main():
-    paths = [a for a in sys.argv[1:] if not a.startswith("-")]
-    app = MediaPlayerApp(paths)
-    return app.run([])
+    return MediaPlayerApp().run(sys.argv)
 
 
 if __name__ == "__main__":

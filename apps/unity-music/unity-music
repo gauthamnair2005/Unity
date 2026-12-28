@@ -973,25 +973,25 @@ class MusicWindow(MuaWindow):
 
 
 class MusicApp(MuaApplication):
-    def __init__(self, initial_paths):
+    def __init__(self):
         super().__init__("org.unity78.Music")
-        self._initial = initial_paths
 
     def do_activate(self):
+        paths = [a for a in self.consume_cli_args() if a and not a.startswith("-")]
         win = self.get_active_window()
         if win is None:
-            win = MusicWindow(self, self._initial)
+            win = MusicWindow(self, paths)
             win.show_all()
+            if paths:
+                win._switch_lens("playing")
         else:
-            if self._initial:
-                win.add_paths(self._initial, replace_queue=False, play_first=True)
+            if paths:
+                win.add_paths(paths, replace_queue=False, play_first=True)
             win.present()
 
 
 def main():
-    paths = [a for a in sys.argv[1:] if not a.startswith("-")]
-    app = MusicApp(paths)
-    return app.run([])
+    return MusicApp().run(sys.argv)
 
 
 if __name__ == "__main__":

@@ -1538,32 +1538,33 @@ class DocumentViewerWindow(MuaWindow):
 
 
 class DocumentViewerApp(MuaApplication):
-    def __init__(self, initial_path=None):
+    def __init__(self):
         super().__init__("org.unity78.DocumentViewer")
-        self._initial_path = initial_path
 
     def do_startup(self):
         super().do_startup()
         _install_doc_css()
 
     def do_activate(self):
+        args = [a for a in self.consume_cli_args() if a and not a.startswith("-")]
+        target = _uri_to_path(args[0]) if args else None
         win = self.get_active_window()
         if win is None:
-            win = DocumentViewerWindow(self, self._initial_path)
+            win = DocumentViewerWindow(self, target)
             win.show_all()
-            if not self._initial_path:
+            if target:
+                win.open_document(target)
+            else:
                 win.main_stack.set_visible_child_name("welcome")
         else:
-            if self._initial_path:
-                win.open_document(self._initial_path)
+            if target:
+                win.open_document(target)
             win.present()
 
 
 def main():
-    args = [a for a in sys.argv[1:] if not a.startswith("-")]
-    initial = _uri_to_path(args[0]) if args else None
-    app = DocumentViewerApp(initial)
-    return app.run([])
+    app = DocumentViewerApp()
+    return app.run(sys.argv)
 
 
 if __name__ == "__main__":

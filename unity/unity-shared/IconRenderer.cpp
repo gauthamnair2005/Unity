@@ -634,8 +634,9 @@ void IconRenderer::RenderIcon(nux::GraphicsEngine& GfxContext, RenderArg const& 
   }
 
   // Modern flat Unity 7.8 launcher icons: render clean app icons without glass tile chrome
-  // (back/edge/shine/shadow) unless keyboard focus highlight or a system item (BFB/Trash) is drawn.
-  const bool draw_glass_tile = arg.keyboard_nav_hl || arg.system_item;
+  // by default (backlight_mode = Always Off -> backlight_intensity == 0), while allowing the
+  // Settings -> Tweaks -> "Launcher App Glass Tiles" toggle to re-enable classic glass tiles.
+  const bool draw_glass_tile = arg.keyboard_nav_hl || arg.system_item || (backlight_intensity > 0.01f);
 
   // draw shadow
   if (draw_glass_tile && shadow_intensity > 0)

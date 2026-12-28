@@ -1271,24 +1271,41 @@ class MuaStudioWindow(MuaWindow):
 
 
 class MuaStudioApp(MuaApplication):
-    def __init__(self, start_path=None):
+    def __init__(self):
         super().__init__("org.unity78.MuaStudio")
-        self._start = start_path
 
     def do_activate(self):
+        args = self.consume_cli_args()
+        page = None
+        target = None
+        for i, a in enumerate(args):
+            if a in ("--page", "--tab") and i + 1 < len(args):
+                page = args[i + 1].lower()
+            elif a.startswith(("--page=", "--tab=")):
+                page = a.split("=", 1)[1].lower()
+            elif a.lower() in ("workspace", "wizard", "gallery", "migration"):
+                page = a.lower()
+            elif a and not a.startswith("-") and target is None:
+                target = a
         win = self.get_active_window()
         if win is None:
-            win = MuaStudioWindow(self, self._start)
+            win = MuaStudioWindow(self, target)
             win.show_all()
+            if page in ("workspace", "wizard", "gallery", "migration"):
+                win._switch_lens(page)
         else:
-            if self._start and os.path.isfile(self._start):
-                win.open_file(self._start)
+            if target:
+                if os.path.isdir(target):
+                    win.load_workspace(target)
+                elif os.path.isfile(target):
+                    win.open_file(target)
+            if page in ("workspace", "wizard", "gallery", "migration"):
+                win._switch_lens(page)
             win.present()
 
 
 def main():
-    arg = sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else None
-    return MuaStudioApp(arg).run([])
+    return MuaStudioApp().run(sys.argv)
 
 
 if __name__ == "__main__":
