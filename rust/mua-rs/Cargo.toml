@@ -6,6 +6,9 @@ members = [
     "crates/mua-theme",
     "crates/mua-widgets",
     "examples/mua-showcase",
+    "apps/unity-run",
+    "apps/unity-logs",
+    "apps/unity-clock",
 ]
 
 [workspace.package]

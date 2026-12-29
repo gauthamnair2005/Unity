@@ -40,6 +40,51 @@ fn load_dash_button_image(asset: &str, fallback_icon: &str, size: i32) -> gtk::I
     img
 }
 
+/// Load a crisp icon widget from a file path, GIcon string, or theme icon name.
+pub fn load_icon_widget(icon_name: &str, size: i32) -> gtk::Image {
+    let trimmed = icon_name.trim();
+    if !trimmed.is_empty() {
+        if Path::new(trimmed).is_file() {
+            if let Ok(pb) = gdk_pixbuf::Pixbuf::from_file_at_scale(trimmed, size, size, true) {
+                return gtk::Image::from_pixbuf(Some(&pb));
+            }
+        }
+        if let Ok(gicon) = gio::Icon::for_string(trimmed) {
+            let img = gtk::Image::from_gicon(&gicon, gtk::IconSize::Menu);
+            img.set_pixel_size(size);
+            return img;
+        }
+    }
+    let img = gtk::Image::from_icon_name(
+        Some(if trimmed.is_empty() { "application-x-executable" } else { trimmed }),
+        gtk::IconSize::Menu,
+    );
+    img.set_pixel_size(size);
+    img
+}
+
+/// Menu item descriptor for Unity 7.8 Global Menu & Alt HUD (`MuaWindow::add_menu`).
+pub enum MuaMenuItem {
+    Action {
+        label: String,
+        action_id: String,
+        accel: Option<String>,
+        callback: Box<dyn Fn()>,
+    },
+    Separator,
+}
+
+impl MuaMenuItem {
+    pub fn action<F: Fn() + 'static>(label: &str, action_id: &str, accel: Option<&str>, cb: F) -> Self {
+        Self::Action {
+            label: label.to_string(),
+            action_id: action_id.to_string(),
+            accel: accel.map(|s| s.to_string()),
+            callback: Box::new(cb),
+        }
+    }
+}
+
 /// Top-level MUA application wrapper matching `MuaApplication(app_id)`.
 pub struct MuaApplication {
     pub app: gtk::Application,
@@ -69,9 +114,10 @@ pub struct MuaWindow {
     pub chameleon: ChameleonEngine,
     pub header_right: gtk::Box,
     pub content_area: gtk::Box,
-    lens_slot: gtk::Box,
+    pub lens_slot: gtk::Box,
     toast_label: gtk::Label,
     toast_id: Rc<Cell<u32>>,
+    menubar: gio::Menu,
 }
 
 impl MuaWindow {
@@ -245,6 +291,9 @@ impl MuaWindow {
             });
         }
 
+        let menubar = gio::Menu::new();
+        app.set_menubar(Some(&menubar));
+
         Self {
             window,
             chameleon,
@@ -253,7 +302,47 @@ impl MuaWindow {
             lens_slot,
             toast_label,
             toast_id: Rc::new(Cell::new(0)),
+            menubar,
         }
+    }
+
+    pub fn set_icon_name(&self, icon: &str) {
+        self.window.set_icon_name(Some(icon));
+    }
+
+    /// Register a Unity Global Menu / Alt HUD submenu with keyboard accelerators.
+    pub fn add_menu(&self, app: &gtk::Application, title: &str, items: Vec<MuaMenuItem>) {
+        let submenu = gio::Menu::new();
+        let mut section = gio::Menu::new();
+        let mut has_items = false;
+
+        for item in items {
+            match item {
+                MuaMenuItem::Separator => {
+                    if has_items {
+                        submenu.append_section(None, &section);
+                        section = gio::Menu::new();
+                        has_items = false;
+                    }
+                }
+                MuaMenuItem::Action { label, action_id, accel, callback } => {
+                    let act = gio::SimpleAction::new(&action_id, None);
+                    act.connect_activate(move |_, _| callback());
+                    app.add_action(&act);
+                    let detailed = format!("app.{action_id}");
+                    if let Some(acc) = accel {
+                        app.set_accels_for_action(&detailed, &[acc.as_str()]);
+                    }
+                    section.append(Some(&label), Some(&detailed));
+                    has_items = true;
+                }
+            }
+        }
+        if has_items {
+            submenu.append_section(None, &section);
+        }
+        self.menubar.append_submenu(Some(title), &submenu);
+        app.set_menubar(Some(&self.menubar));
     }
 
     pub fn set_lens_bar(&self, bar: &MuaLensBar) {
@@ -444,6 +533,7 @@ impl DashLensPip {
 pub struct MuaLensBar {
     pub container: gtk::Box,
     buttons: Rc<RefCell<HashMap<String, (gtk::Button, Rc<DashLensPip>)>>>,
+    on_select: Rc<dyn Fn(&str)>,
 }
 
 impl MuaLensBar {
@@ -456,11 +546,12 @@ impl MuaLensBar {
 
         let buttons: Rc<RefCell<HashMap<String, (gtk::Button, Rc<DashLensPip>)>>> =
             Rc::new(RefCell::new(HashMap::new()));
-        let on_sel = Rc::new(on_select);
+        let on_sel: Rc<dyn Fn(&str)> = Rc::new(on_select);
 
         let bar = Self {
             container,
             buttons: buttons.clone(),
+            on_select: on_sel.clone(),
         };
 
         for &(lid, title, icon) in lenses {
@@ -498,6 +589,11 @@ impl MuaLensBar {
             bar.set_active(first_id);
         }
         bar
+    }
+
+    pub fn select(&self, lid: &str) {
+        self.set_active(lid);
+        (self.on_select)(lid);
     }
 
     pub fn set_active(&self, lid: &str) {

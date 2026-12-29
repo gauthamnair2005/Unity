@@ -20,12 +20,14 @@ pub enum DisplayBackend {
 
 impl DisplayBackend {
     pub fn detect() -> Self {
-        if std::env::var("WAYLAND_DISPLAY").map(|v| !v.trim().is_empty()).unwrap_or(false)
+        if std::env::var("UNITY_78_WAYLAND_HOSTED").as_deref() == Ok("1") {
+            Self::XWayland
+        } else if std::env::var("GDK_BACKEND").map(|v| v.eq_ignore_ascii_case("x11")).unwrap_or(false) {
+            Self::X11
+        } else if std::env::var("WAYLAND_DISPLAY").map(|v| !v.trim().is_empty()).unwrap_or(false)
             || std::env::var("XDG_SESSION_TYPE").map(|v| v.eq_ignore_ascii_case("wayland")).unwrap_or(false)
         {
             Self::Wayland
-        } else if std::env::var("UNITY_78_WAYLAND_HOSTED").as_deref() == Ok("1") {
-            Self::XWayland
         } else {
             Self::X11
         }
@@ -40,28 +42,25 @@ impl DisplayBackend {
     }
 }
 
+fn is_gdk_x11_window(gdk_win: &gdk::Window) -> bool {
+    let type_name = gdk_win.display().type_().name();
+    type_name.contains("X11")
+}
+
 /// Apply Unity 7.8 GPU Chameleon blurred-glass hints to any realized GTK3 top-level window.
-/// - On X11 / XWayland: sets `_UNITY_MUA_GLASS` and `_UNITY_MUA_RADIUS` XA_CARDINAL properties
-///   so Compiz's `paintMuaBackdropBlur` GPU shader blurs behind the window and Unity's Top Panel
-///   merges cleanly when maximized.
-/// - On Native Wayland: hooks into `unity-compositor`'s Wayland blur protocol (no-op fallback if
-///   the compositor uses client-side translucent glass).
+/// - On X11 / XWayland (`GdkX11Display`): sets `_UNITY_MUA_GLASS` and `_UNITY_MUA_RADIUS`
+///   XA_CARDINAL properties so Compiz's `paintMuaBackdropBlur` GPU shader blurs behind the
+///   window and Unity's Top Panel merges cleanly when maximized.
+/// - On Native Wayland (`GdkWaylandDisplay`): uses compositor-native blur/transparency.
 pub fn apply_mua_glass_hint(window: &gtk::ApplicationWindow, enabled: bool, radius: u32) {
     let Some(gdk_win) = window.window() else {
         return;
     };
     let val = if enabled { 1u32 } else { 0u32 };
-    match DisplayBackend::detect() {
-        DisplayBackend::X11 | DisplayBackend::XWayland => {
-            if let Some(xid) = gdk_x11_window_get_xid(&gdk_win) {
-                let _ = set_x11_cardinal_property(xid, "_UNITY_MUA_GLASS", val);
-                let _ = set_x11_cardinal_property(xid, "_UNITY_MUA_RADIUS", radius);
-            }
-        }
-        DisplayBackend::Wayland => {
-            // Native Wayland path: when running directly on unity-compositor (Phase W2/W3),
-            // client surfaces advertise ARGB transparency and Wayland compositor blur takes over.
-            let _ = (val, radius);
+    if is_gdk_x11_window(&gdk_win) {
+        if let Some(xid) = gdk_x11_window_get_xid(&gdk_win) {
+            let _ = set_x11_cardinal_property(xid, "_UNITY_MUA_GLASS", val);
+            let _ = set_x11_cardinal_property(xid, "_UNITY_MUA_RADIUS", radius);
         }
     }
 }
@@ -72,15 +71,10 @@ pub fn apply_mua_glass_hint_window(window: &gtk::Window, enabled: bool, radius: 
         return;
     };
     let val = if enabled { 1u32 } else { 0u32 };
-    match DisplayBackend::detect() {
-        DisplayBackend::X11 | DisplayBackend::XWayland => {
-            if let Some(xid) = gdk_x11_window_get_xid(&gdk_win) {
-                let _ = set_x11_cardinal_property(xid, "_UNITY_MUA_GLASS", val);
-                let _ = set_x11_cardinal_property(xid, "_UNITY_MUA_RADIUS", radius);
-            }
-        }
-        DisplayBackend::Wayland => {
-            let _ = (val, radius);
+    if is_gdk_x11_window(&gdk_win) {
+        if let Some(xid) = gdk_x11_window_get_xid(&gdk_win) {
+            let _ = set_x11_cardinal_property(xid, "_UNITY_MUA_GLASS", val);
+            let _ = set_x11_cardinal_property(xid, "_UNITY_MUA_RADIUS", radius);
         }
     }
 }

@@ -768,6 +768,47 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
+name = "unity-clock"
+version = "0.1.0"
+dependencies = [
+ "cairo-rs",
+ "gdk",
+ "gio",
+ "glib",
+ "gtk",
+ "mua-chameleon",
+ "mua-widgets",
+ "serde_json",
+]
+
+[[package]]
+name = "unity-logs"
+version = "0.1.0"
+dependencies = [
+ "gdk",
+ "gio",
+ "glib",
+ "gtk",
+ "mua-widgets",
+]
+
+[[package]]
+name = "unity-run"
+version = "0.1.0"
+dependencies = [
+ "gdk",
+ "gio",
+ "glib",
+ "gtk",
+ "mua-chameleon",
+ "mua-theme",
+ "mua-wayland",
+ "mua-widgets",
+ "pango",
+ "serde_json",
+]
+
+[[package]]
 name = "version-compare"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

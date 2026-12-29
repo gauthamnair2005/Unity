@@ -292,6 +292,18 @@ install -m 755 "$ROOT/session/unity-78-wellbeing" "$STAGE/libexec/unity-78-wellb
 if [ -d "$ROOT/rust/mua-rs" ]; then
   install -d "$STAGE/share/mua-rs"
   rsync -a --exclude target "$ROOT/rust/mua-rs/" "$STAGE/share/mua-rs/"
+  if command -v cargo >/dev/null 2>&1; then
+    echo "=== Building Rustified Native MUA Apps (unity-run, unity-logs, unity-clock) ==="
+    (
+      cd "$ROOT/rust/mua-rs"
+      CARGO_TARGET_DIR="$BUILD_DIR/mua-rs-target" cargo build --release --bins
+      for bin in unity-run unity-logs unity-clock; do
+        if [ -x "$BUILD_DIR/mua-rs-target/release/$bin" ]; then
+          install -m 755 "$BUILD_DIR/mua-rs-target/release/$bin" "$STAGE/bin/$bin"
+        fi
+      done
+    )
+  fi
 fi
 if [ -d "$ROOT/docs" ]; then
   install -d "$STAGE/share/doc/unity-7.8"

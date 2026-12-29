@@ -1,0 +1,21 @@
+[package]
+name = "unity-run"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "unity-run"
+path = "src/main.rs"
+
+[dependencies]
+gtk.workspace = true
+gdk.workspace = true
+gio.workspace = true
+glib.workspace = true
+pango.workspace = true
+serde_json.workspace = true
+mua-chameleon = { path = "../../crates/mua-chameleon" }
+mua-theme = { path = "../../crates/mua-theme" }
+mua-wayland = { path = "../../crates/mua-wayland" }
+mua-widgets = { path = "../../crates/mua-widgets" }

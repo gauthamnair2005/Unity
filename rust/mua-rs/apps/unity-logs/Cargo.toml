@@ -1,0 +1,16 @@
+[package]
+name = "unity-logs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "unity-logs"
+path = "src/main.rs"
+
+[dependencies]
+gtk.workspace = true
+gdk.workspace = true
+gio.workspace = true
+glib.workspace = true
+mua-widgets = { path = "../../crates/mua-widgets" }
