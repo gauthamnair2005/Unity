@@ -1169,8 +1169,21 @@ class BaseGlassPopup(Gtk.Window):
         geo = mon.get_geometry()
         alloc = self.get_allocation()
         w = max(self._width, alloc.width if alloc.width > 10 else self._width)
+        h = max(alloc.height, self.get_preferred_height()[1], 180)
         x = geo.x + geo.width - w - margin_right
-        y = geo.y + margin_top
+        panel_pos = "Top"
+        try:
+            src = Gio.SettingsSchemaSource.get_default()
+            if src and src.lookup("com.canonical.Unity", True):
+                us = Gio.Settings.new("com.canonical.Unity")
+                if us.get_settings_schema().has_key("panel-position"):
+                    panel_pos = us.get_string("panel-position")
+        except Exception:
+            pass
+        if panel_pos == "Bottom":
+            y = geo.y + geo.height - h - margin_top
+        else:
+            y = geo.y + margin_top
         self.move(x, y)
 
     def show_anchored(self, margin_right=10, margin_top=28, present=True):
@@ -3107,6 +3120,23 @@ class UnityPanelShell:
         return False
 
     def _emit_weather_state(self):
+        show_wx = True
+        try:
+            tp = os.path.expanduser("~/.config/unity-7.8/tweak.json")
+            if os.path.isfile(tp):
+                import json
+                td = json.load(open(tp, "r", encoding="utf-8"))
+                if isinstance(td, dict) and "show_panel_weather" in td:
+                    show_wx = str(td.get("show_panel_weather", "true")).strip().lower() not in ("false", "0", "no", "off")
+        except Exception:
+            pass
+        if not show_wx:
+            if self._bus is not None:
+                try:
+                    self._bus.emit_signal(None, OBJ_PATH, IFACE_NAME, "WeatherStateChanged", GLib.Variant("(ss)", ("", "")))
+                except Exception:
+                    pass
+            return False
         if not self.weather_data:
             return False
         cur = self.weather_data.get("forecast", {}).get("current", {})

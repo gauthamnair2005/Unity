@@ -92,6 +92,7 @@ Controller::Controller(Controller::WindowCreator const& create_window)
   SetupWindow();
   UScreen::GetDefault()->changed.connect(sigc::mem_fun(this, &Controller::OnMonitorChanged));
   Settings::Instance().launcher_position.changed.connect(sigc::hide(sigc::mem_fun(this, &Controller::Relayout)));
+  Settings::Instance().panel_position.changed.connect(sigc::hide(sigc::mem_fun(this, &Controller::Relayout)));
   Settings::Instance().low_gfx.changed.connect(sigc::track_obj([this] (bool low_gfx) {
     timeline_animator_.SetDuration(low_gfx ? 0 : FADE_DURATION);
   }, *this));
@@ -240,9 +241,14 @@ nux::Geometry Controller::GetIdealWindowGeometry()
 
   // We want to cover as much of the screen as possible to grab any mouse events outside
   // of our window
-  if (Settings::Instance().launcher_position() == LauncherPosition::LEFT)
+  auto lpos = Settings::Instance().launcher_position();
+  if (lpos == LauncherPosition::LEFT)
   {
     monitor_geo.x += launcher_size;
+    monitor_geo.width -= launcher_size;
+  }
+  else if (lpos == LauncherPosition::RIGHT)
+  {
     monitor_geo.width -= launcher_size;
   }
   else
@@ -275,8 +281,9 @@ void Controller::Relayout()
 void Controller::UpdateDashPosition()
 {
   auto launcher_position = Settings::Instance().launcher_position();
+  bool panel_bottom = (Settings::Instance().panel_position() == PanelPosition::BOTTOM);
   int left_offset = 0;
-  int top_offset = panel::Style::Instance().PanelHeight(monitor_);
+  int top_offset = panel_bottom ? 0 : panel::Style::Instance().PanelHeight(monitor_);
   int launcher_size = unity::Settings::Instance().LauncherSize(monitor_);
 
   if (launcher_position == LauncherPosition::LEFT)
@@ -287,7 +294,8 @@ void Controller::UpdateDashPosition()
            Settings::Instance().form_factor() == FormFactor::DESKTOP)
   {
     auto const& monitor_geo = UScreen::GetDefault()->GetMonitorGeometry(monitor_);
-    top_offset = monitor_geo.height - view_->GetContentGeometry().height - launcher_size;
+    int bot_panel = panel_bottom ? panel::Style::Instance().PanelHeight(monitor_) : 0;
+    top_offset = monitor_geo.height - view_->GetContentGeometry().height - launcher_size - bot_panel;
   }
 
   view_->SetMonitorOffset(left_offset, top_offset);

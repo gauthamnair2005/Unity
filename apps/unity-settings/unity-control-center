@@ -541,6 +541,7 @@ class SettingsWindow(MuaWindow):
         self.pwr_s = _safe_settings("org.gnome.settings-daemon.plugins.power")
         self.a11y_s = _safe_settings("org.gnome.desktop.a11y.interface")
         self.dt_s = _safe_settings("com.canonical.indicator.datetime")
+        self.unity_s = _safe_settings("com.canonical.Unity")
         self.launcher_s = _safe_settings("com.canonical.Unity.Launcher")
         self.unity_c = _safe_settings("org.compiz.unityshell", "/org/compiz/profiles/unity-7.8/plugins/unityshell/")
         self.core_c = _safe_settings("org.compiz.core", "/org/compiz/profiles/unity-7.8/plugins/core/")
@@ -1541,10 +1542,139 @@ class SettingsWindow(MuaWindow):
             self._mua_glass_sw.switch.set_active(True)
         self.show_toast("Restored Unity-Chameleon + Unity-Mono-Flat + DMZ-White")
 
+    def _set_unity_compiz(self, key, value):
+        """Apply a Compiz unityshell option across all Unity profiles cleanly."""
+        for prof in ("unity-7.8", "unity", "unity-lowgfx"):
+            ps = _safe_settings("org.compiz.unityshell", f"/org/compiz/profiles/{prof}/plugins/unityshell/")
+            if not ps:
+                continue
+            try:
+                if isinstance(value, bool):
+                    ps.set_boolean(key, value)
+                elif isinstance(value, int):
+                    ps.set_int(key, value)
+                elif isinstance(value, float):
+                    ps.set_double(key, value)
+                else:
+                    ps.set_string(key, str(value))
+            except Exception:
+                pass
+
+    def _toggle_launcher_special_item(self, uri, enabled):
+        if not self.launcher_s:
+            return
+        try:
+            favs = list(self.launcher_s.get_strv("favorites"))
+            if enabled and uri not in favs:
+                favs.append(uri)
+            elif not enabled and uri in favs:
+                favs = [x for x in favs if x != uri]
+            self.launcher_s.set_strv("favorites", favs)
+        except Exception:
+            pass
+
     def _build_tweaks_launcher(self):
         vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+
+        # ── Quick Desktop Layout Presets ──
+        c0 = MuaGlassCard(spacing=8)
+        c0.pack_start(MuaSectionHeader("Desktop Layout Presets", "unity-tweak-panel"), False, False, 0)
+        preset_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+
+        def apply_layout_preset(name, l_pos, dock_mode, p_pos):
+            self._save_tweak("launcher_position", l_pos)
+            self._save_tweak("launcher_dock_mode", "true" if dock_mode else "false")
+            self._save_tweak("panel_position", p_pos)
+            if self.launcher_s:
+                try:
+                    self.launcher_s.set_string("launcher-position", l_pos)
+                    if self.launcher_s.get_settings_schema().has_key("launcher-dock-mode"):
+                        self.launcher_s.set_boolean("launcher-dock-mode", dock_mode)
+                except Exception:
+                    pass
+            if self.unity_s:
+                try:
+                    if self.unity_s.get_settings_schema().has_key("panel-position"):
+                        self.unity_s.set_string("panel-position", p_pos)
+                except Exception:
+                    pass
+            self.show_toast(f"Applied layout: {name} ({l_pos} {'Dock' if dock_mode else 'Bar'} · {p_pos} Panel)")
+
+        for pname, lpos, dmode, ppos in (
+            ("Unity Classic", "Left", False, "Top"),
+            ("Bottom Dock", "Bottom", True, "Top"),
+            ("Right Dock", "Right", True, "Top"),
+            ("Bottom Panel", "Left", True, "Bottom"),
+        ):
+            pb = Gtk.Button(label=pname)
+            pb.get_style_context().add_class("mua-btn")
+            pb.connect("clicked", lambda _w, n=pname, lp=lpos, dm=dmode, pp=ppos: apply_layout_preset(n, lp, dm, pp))
+            preset_row.pack_start(pb, True, True, 0)
+        c0.pack_start(preset_row, False, False, 2)
+        vb.pack_start(c0, False, False, 0)
+
+        # ── Launcher Layout, Dock Mode & Appearance ──
         c1 = MuaGlassCard(spacing=10)
-        c1.pack_start(MuaSectionHeader("Launcher Appearance & Behavior", "unity-tweak-launcher"), False, False, 0)
+        c1.pack_start(MuaSectionHeader("Launcher Layout & Behavior", "unity-tweak-launcher"), False, False, 0)
+
+        cur_pos = str(self.tweak.get("launcher_position", "Left"))
+        if self.launcher_s:
+            try:
+                cur_pos = self.launcher_s.get_string("launcher-position") or cur_pos
+            except Exception:
+                pass
+
+        def set_pos(pos):
+            self._save_tweak("launcher_position", pos)
+            if self.launcher_s:
+                try:
+                    self.launcher_s.set_string("launcher-position", pos)
+                except Exception:
+                    pass
+            self.show_toast(f"Launcher position: {pos}")
+
+        c1.pack_start(
+            MuaComboRow(
+                "Launcher Position",
+                [("Left", "Left Edge"), ("Bottom", "Bottom Edge"), ("Right", "Right Edge")],
+                cur_pos,
+                "Choose Left, Bottom, or Right screen edge",
+                set_pos,
+            ),
+            False,
+            False,
+            0,
+        )
+
+        cur_dock = str(self.tweak.get("launcher_dock_mode", "false")).strip().lower() in ("true", "1", "yes", "on")
+        if self.launcher_s:
+            try:
+                if self.launcher_s.get_settings_schema().has_key("launcher-dock-mode"):
+                    cur_dock = self.launcher_s.get_boolean("launcher-dock-mode")
+            except Exception:
+                pass
+
+        def set_dock_mode(val):
+            self._save_tweak("launcher_dock_mode", "true" if val else "false")
+            if self.launcher_s:
+                try:
+                    if self.launcher_s.get_settings_schema().has_key("launcher-dock-mode"):
+                        self.launcher_s.set_boolean("launcher-dock-mode", bool(val))
+                except Exception:
+                    pass
+            self.show_toast("Launcher set to Compact Centered Dock" if val else "Launcher set to Classic Full-Edge Bar")
+
+        c1.pack_start(
+            MuaSwitchRow(
+                "Launcher as Compact Dock",
+                "Shrink and center the Launcher around active icons like a modern dock (works on Left, Bottom & Right)",
+                cur_dock,
+                set_dock_mode,
+            ),
+            False,
+            False,
+            0,
+        )
 
         cur_sz = int(self.tweak.get("launcher_size", "48"))
         if self.unity_c:
@@ -1556,46 +1686,60 @@ class SettingsWindow(MuaWindow):
         def set_sz(v):
             iv = int(round(v))
             self._save_tweak("launcher_size", iv)
-            if self.unity_c:
-                try:
-                    self.unity_c.set_int("icon-size", iv)
-                except Exception:
-                    pass
+            self._set_unity_compiz("icon-size", iv)
 
         c1.pack_start(MuaSliderRow("Launcher Icon Size", 24, 64, 2, cur_sz, fmt=lambda v: f"{int(v)} px", on_change=set_sz), False, False, 0)
 
         cur_op = float(self.tweak.get("launcher_opacity", "0.85"))
         def set_op(v):
             self._save_tweak("launcher_opacity", f"{v:.2f}")
-            if self.unity_c:
-                try:
-                    self.unity_c.set_double("launcher-opacity", float(v))
-                except Exception:
-                    pass
+            self._set_unity_compiz("launcher-opacity", float(v))
 
-        c1.pack_start(MuaSliderRow("Launcher Opacity", 0.35, 1.0, 0.05, cur_op, fmt=lambda v: f"{int(v*100)}%", on_change=set_op), False, False, 0)
+        c1.pack_start(MuaSliderRow("Launcher Opacity", 0.25, 1.0, 0.05, cur_op, fmt=lambda v: f"{int(v*100)}%", on_change=set_op), False, False, 0)
 
         cur_hide = str(self.tweak.get("launcher_autohide", "false")).lower() == "true"
         def set_hide(val):
             self._save_tweak("launcher_autohide", "true" if val else "false")
-            if self.unity_c:
-                try:
-                    self.unity_c.set_int("launcher-hide-mode", 1 if val else 0)
-                except Exception:
-                    pass
+            self._set_unity_compiz("launcher-hide-mode", 1 if val else 0)
 
-        c1.pack_start(MuaSwitchRow("Auto-Hide Launcher", "Reveal when pointer touches the screen edge", cur_hide, set_hide), False, False, 0)
+        c1.pack_start(MuaSwitchRow("Auto-Hide Launcher", "Reveal smoothly when pointer touches the launcher edge", cur_hide, set_hide), False, False, 0)
 
-        def set_pos(pos):
-            self._save_tweak("launcher_position", pos)
-            if self.launcher_s:
-                try:
-                    self.launcher_s.set_string("launcher-position", pos)
-                except Exception:
-                    pass
-            self.show_toast(f"Launcher position: {pos}")
+        cur_min_click = True
+        if self.unity_c:
+            try:
+                cur_min_click = self.unity_c.get_boolean("launcher-minimize-window")
+            except Exception:
+                pass
+        c1.pack_start(
+            MuaSwitchRow(
+                "Minimize Window on Launcher Click",
+                "Clicking an active app icon minimizes its window",
+                cur_min_click,
+                lambda val: self._set_unity_compiz("launcher-minimize-window", bool(val)),
+            ),
+            False,
+            False,
+            0,
+        )
 
-        c1.pack_start(MuaComboRow("Launcher Position", [("Left", "Left"), ("Bottom", "Bottom")], str(self.tweak.get("launcher_position", "Left")), "Dock edge on screen", set_pos), False, False, 0)
+        cur_bl = "2"
+        if self.unity_c:
+            try:
+                cur_bl = str(self.unity_c.get_int("backlight-mode"))
+            except Exception:
+                pass
+        c1.pack_start(
+            MuaComboRow(
+                "Launcher Icon Backlight",
+                [("0", "Always Lit"), ("1", "Active & Running Only"), ("2", "Off (Clean Icons)"), ("3", "Edge Illumination")],
+                cur_bl,
+                "Control background tile glow behind Launcher icons",
+                lambda v: self._set_unity_compiz("backlight-mode", int(v)),
+            ),
+            False,
+            False,
+            0,
+        )
 
         cur_glass_tiles = str(self.tweak.get("launcher_glass_tiles", "false")).strip().lower() in ("true", "1", "yes", "on")
 
@@ -1611,21 +1755,13 @@ class SettingsWindow(MuaWindow):
                             shutil.copyfile(os.path.join(src_dir, fn), os.path.join(dst_dir, fn))
                         except Exception:
                             pass
-            bl_val = 1 if val else 2
-            for prof in ("unity-7.8", "unity", "unity-lowgfx"):
-                ps = _safe_settings("org.compiz.unityshell", f"/org/compiz/profiles/{prof}/plugins/unityshell/")
-                if ps:
-                    try:
-                        ps.set_int("backlight-mode", bl_val)
-                    except Exception:
-                        pass
-            # Nudge icon-size by 1px and back so the live Launcher reloads textures without restarting Compiz
+            self._set_unity_compiz("backlight-mode", 1 if val else 2)
             if self.unity_c:
                 try:
-                    cur_sz = int(self.unity_c.get_int("icon-size") or 48)
-                    tmp_sz = cur_sz - 1 if cur_sz > 32 else cur_sz + 1
-                    self.unity_c.set_int("icon-size", tmp_sz)
-                    GLib.timeout_add(240, lambda s=cur_sz: (self.unity_c.set_int("icon-size", s), False)[1])
+                    cur_i = int(self.unity_c.get_int("icon-size") or 48)
+                    tmp_i = cur_i - 1 if cur_i > 32 else cur_i + 1
+                    self._set_unity_compiz("icon-size", tmp_i)
+                    GLib.timeout_add(240, lambda s=cur_i: (self._set_unity_compiz("icon-size", s), False)[1])
                 except Exception:
                     pass
             self.show_toast(
@@ -1636,9 +1772,33 @@ class SettingsWindow(MuaWindow):
         c1.pack_start(
             MuaSwitchRow(
                 "Launcher App Glass Tiles",
-                "Show classic Unity translucent glass tile frames & backlight behind Launcher app icons",
+                "Show classic Unity translucent glass tile frames behind Launcher app icons",
                 cur_glass_tiles,
                 set_launcher_glass_tiles,
+            ),
+            False,
+            False,
+            0,
+        )
+
+        cur_favs = list(self.launcher_s.get_strv("favorites")) if self.launcher_s else []
+        c1.pack_start(
+            MuaSwitchRow(
+                "Show Workspace Switcher Icon",
+                "Display the Expo workspace switcher in the Launcher",
+                "unity://expo-icon" in cur_favs,
+                lambda val: self._toggle_launcher_special_item("unity://expo-icon", val),
+            ),
+            False,
+            False,
+            0,
+        )
+        c1.pack_start(
+            MuaSwitchRow(
+                "Show Desktop Icon in Launcher",
+                "Add a dedicated Show Desktop icon to the Launcher",
+                "unity://desktop-icon" in cur_favs,
+                lambda val: self._toggle_launcher_special_item("unity://desktop-icon", val),
             ),
             False,
             False,
@@ -1690,19 +1850,114 @@ class SettingsWindow(MuaWindow):
 
         vb.pack_start(c1, False, False, 0)
 
+        # ── Panel Position, Global Menus & Indicators ──
         c2 = MuaGlassCard(spacing=10)
-        c2.pack_start(MuaSectionHeader("Top Panel & Chameleon Glass", "unity-tweak-panel"), False, False, 0)
+        c2.pack_start(MuaSectionHeader("Panel Position, Global Menus & Indicators", "unity-tweak-panel"), False, False, 0)
+
+        cur_ppos = str(self.tweak.get("panel_position", "Top"))
+        if self.unity_s:
+            try:
+                if self.unity_s.get_settings_schema().has_key("panel-position"):
+                    cur_ppos = self.unity_s.get_string("panel-position") or cur_ppos
+            except Exception:
+                pass
+
+        def set_panel_pos(pos):
+            self._save_tweak("panel_position", pos)
+            if self.unity_s:
+                try:
+                    if self.unity_s.get_settings_schema().has_key("panel-position"):
+                        self.unity_s.set_string("panel-position", pos)
+                except Exception:
+                    pass
+            self.show_toast(f"Panel position: {pos}")
+
+        c2.pack_start(
+            MuaComboRow(
+                "Panel Position",
+                [("Top", "Top Edge (Unity Classic)"), ("Bottom", "Bottom Edge")],
+                cur_ppos,
+                "Move the Unity Panel & Indicators to Top or Bottom of the screen",
+                set_panel_pos,
+            ),
+            False,
+            False,
+            0,
+        )
+
         cur_pop = float(self.tweak.get("panel_opacity", "0.92"))
         def set_pop(v):
             self._save_tweak("panel_opacity", f"{v:.2f}")
-            if self.unity_c:
-                try:
-                    self.unity_c.set_double("panel-opacity", float(v))
-                except Exception:
-                    pass
-        c2.pack_start(MuaSliderRow("Panel Opacity", 0.40, 1.0, 0.05, cur_pop, fmt=lambda v: f"{int(v*100)}%", on_change=set_pop), False, False, 0)
+            self._set_unity_compiz("panel-opacity", float(v))
+        c2.pack_start(MuaSliderRow("Panel Opacity", 0.30, 1.0, 0.05, cur_pop, fmt=lambda v: f"{int(v*100)}%", on_change=set_pop), False, False, 0)
+
+        cur_pop_max = False
+        if self.unity_c:
+            try:
+                cur_pop_max = self.unity_c.get_boolean("panel-opacity-maximized-toggle")
+            except Exception:
+                pass
+        c2.pack_start(
+            MuaSwitchRow(
+                "Opaque Panel When Window Maximized",
+                "Make the panel solid when a standard window is maximized",
+                cur_pop_max,
+                lambda val: self._set_unity_compiz("panel-opacity-maximized-toggle", bool(val)),
+            ),
+            False,
+            False,
+            0,
+        )
+
+        if self.unity_s:
+            cur_lim = self.unity_s.get_boolean("integrated-menus")
+            cur_always_m = self.unity_s.get_boolean("always-show-menus")
+            c2.pack_start(
+                MuaSwitchRow(
+                    "Locally Integrated Menus (LIM)",
+                    "Show application menus inside window titlebars instead of the Unity Panel",
+                    cur_lim,
+                    lambda val: self.unity_s.set_boolean("integrated-menus", bool(val)),
+                ),
+                False,
+                False,
+                0,
+            )
+            c2.pack_start(
+                MuaSwitchRow(
+                    "Always Show Application Menus",
+                    "Keep app menus visible without needing to hover over the panel/titlebar",
+                    cur_always_m,
+                    lambda val: self.unity_s.set_boolean("always-show-menus", bool(val)),
+                ),
+                False,
+                False,
+                0,
+            )
+
+        cur_wx_panel = str(self.tweak.get("show_panel_weather", "true")).strip().lower() not in ("false", "0", "no", "off")
+        def set_wx_panel(val):
+            self._save_tweak("show_panel_weather", "true" if val else "false")
+            try:
+                bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+                bus.call_sync("org.unity78.PanelShell", "/org/unity78/PanelShell", "org.unity78.PanelShell", "RequestStateSync", None, None, Gio.DBusCallFlags.NONE, 600, None)
+            except Exception:
+                pass
+
+        c2.pack_start(
+            MuaSwitchRow(
+                "Show Live Weather on Panel",
+                "Display monochrome weather icon & temperature pill beside Control Center",
+                cur_wx_panel,
+                set_wx_panel,
+            ),
+            False,
+            False,
+            0,
+        )
+
         if self.dt_s:
-            c2.pack_start(MuaSwitchRow("Show Date in Clock", "Display weekday and calendar date in Top Panel", self.dt_s.get_boolean("show-date"), lambda v: self.dt_s.set_boolean("show-date", v)), False, False, 0)
+            c2.pack_start(MuaSwitchRow("Show Date in Clock", "Display weekday and calendar date in Panel", self.dt_s.get_boolean("show-date"), lambda v: self.dt_s.set_boolean("show-date", v)), False, False, 0)
             c2.pack_start(MuaSwitchRow("Show Seconds", "Display live seconds in clock", self.dt_s.get_boolean("show-seconds"), lambda v: self.dt_s.set_boolean("show-seconds", v)), False, False, 0)
         vb.pack_start(c2, False, False, 0)
         return vb

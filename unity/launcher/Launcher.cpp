@@ -192,6 +192,16 @@ Launcher::Launcher(MockableBaseWindow* parent,
     QueueDraw();
   });
 
+  unity::Settings::Instance().launcher_dock_mode.changed.connect([this] (bool) {
+    OnMonitorChanged(monitor);
+    QueueDraw();
+  });
+
+  unity::Settings::Instance().panel_position.changed.connect([this] (PanelPosition const&) {
+    OnMonitorChanged(monitor);
+    QueueDraw();
+  });
+
   Settings::Instance().dpi_changed.connect(sigc::mem_fun(this, &Launcher::OnDPIChanged));
   Settings::Instance().low_gfx.changed.connect(sigc::hide(sigc::mem_fun(this, &Launcher::UpdateAnimations)));
 
@@ -215,7 +225,7 @@ void Launcher::LoadTextures()
 {
   auto& cache = TextureCache::GetDefault();
 
-  auto launcher_pressure_icon = launcher_position_ == LauncherPosition::LEFT ?
+  auto launcher_pressure_icon = IsVerticalLauncher(launcher_position_) ?
                                   "launcher_pressure_effect" :
                                   "launcher_pressure_effect_rotated";
 
@@ -385,7 +395,7 @@ bool Launcher::MouseBeyondDragThreshold() const
 {
   if (GetActionState() == ACTION_DRAG_ICON)
   {
-    if (launcher_position_ == LauncherPosition::LEFT)
+    if (IsVerticalLauncher(launcher_position_))
       return mouse_position_.x > GetGeometry().width + icon_size_.CP(cv_) / 2;
     else
       return mouse_position_.y < GetGeometry().y - icon_size_.CP(cv_) / 2;
@@ -429,19 +439,19 @@ void Launcher::OnDPIChanged()
 
 void Launcher::SetDndDelta(float x, float y, nux::Geometry const& geo)
 {
-  auto const& anchor = (launcher_position_ == LauncherPosition::LEFT) ? MouseIconIntersection(x, enter_y_) : MouseIconIntersection(enter_x_, y);
+  auto const& anchor = (IsVerticalLauncher(launcher_position_)) ? MouseIconIntersection(x, enter_y_) : MouseIconIntersection(enter_x_, y);
   int c_icon_size = icon_size_.CP(cv_);
 
   if (anchor)
   {
-    float position =(launcher_position_ == LauncherPosition::LEFT) ? y: x;
+    float position =(IsVerticalLauncher(launcher_position_)) ? y: x;
 
     for (AbstractLauncherIcon::Ptr const& model_icon : *model_)
     {
       if (model_icon == anchor)
       {
         position += c_icon_size / 2;
-        if (launcher_position_ == LauncherPosition::LEFT)
+        if (IsVerticalLauncher(launcher_position_))
         {
           launcher_drag_delta_ = enter_y_ - position;
           if (position + c_icon_size / 2 + launcher_drag_delta_ > geo.height)
@@ -773,7 +783,7 @@ void Launcher::FillRenderArg(AbstractLauncherIcon::Ptr const& icon,
     arg.skip = true;
 
   int c_icon_size = icon_size_.CP(cv_);
-  auto moving_center = (launcher_position_ == LauncherPosition::LEFT) ? center.y : center.x;
+  auto moving_center = (IsVerticalLauncher(launcher_position_)) ? center.y : center.x;
   // goes for 0.0f when fully unfolded, to 1.0f folded
   float folding_progress = CLAMP((moving_center + c_icon_size - folding_threshold) / (float) c_icon_size, 0.0f, 1.0f);
   float unfold_progress = icon->GetQuirkProgress(AbstractLauncherIcon::Quirk::UNFOLDED, monitor());
@@ -795,7 +805,7 @@ void Launcher::FillRenderArg(AbstractLauncherIcon::Ptr const& icon,
 
   // icon is crossing threshold, start folding
   center.z += folded_z_distance * folding_progress;
-  if (launcher_position_ == LauncherPosition::LEFT)
+  if (IsVerticalLauncher(launcher_position_))
     arg.rotation.x = animation_neg_rads * folding_progress;
   else
     arg.rotation.y = animation_neg_rads * folding_progress;
@@ -807,7 +817,7 @@ void Launcher::FillRenderArg(AbstractLauncherIcon::Ptr const& icon,
   float center_transit_progress = icon->GetQuirkProgress(AbstractLauncherIcon::Quirk::CENTER_SAVED, monitor());
   if (center_transit_progress <= 1.0f)
   {
-    if (launcher_position_ == LauncherPosition::LEFT)
+    if (IsVerticalLauncher(launcher_position_))
     {
       int saved_center = icon->GetSavedCenter(monitor).y - parent_abs_geo.y;
       centerOffset.y = (saved_center - (center.y + (half_size * size_modifier))) * (1.0f - center_transit_progress);
@@ -818,7 +828,7 @@ void Launcher::FillRenderArg(AbstractLauncherIcon::Ptr const& icon,
       centerOffset.x = (saved_center - (center.x + (half_size * size_modifier))) * (1.0f - center_transit_progress);
     }
   }
-  if (launcher_position_ == LauncherPosition::LEFT)
+  if (IsVerticalLauncher(launcher_position_))
   {
     center.y += half_size * size_modifier;   // move to center
     arg.render_center = nux::Point3(roundf(center.x + icon_hide_offset), roundf(center.y + centerOffset.y), roundf(center.z));
@@ -840,7 +850,7 @@ void Launcher::FillRenderArg(AbstractLauncherIcon::Ptr const& icon,
     drag_window_->SetAnimationTarget(icon_center.x, icon_center.y);
   }
 
-  if (launcher_position_ == LauncherPosition::LEFT)
+  if (IsVerticalLauncher(launcher_position_))
     center.y += (half_size * size_modifier) + spacing;   // move to end
   else
     center.x += (half_size * size_modifier) + spacing;
@@ -885,7 +895,7 @@ void Launcher::RenderArgs(std::list<RenderArg> &launcher_args,
   float folded_size = c_icon_size * folding_not_constant;
   float folded_spacing = SPACE_BETWEEN_ICONS.CP(cv_) * folding_not_constant;
 
-  if (launcher_position_ == LauncherPosition::LEFT)
+  if (IsVerticalLauncher(launcher_position_))
   {
     center.x = geo.width / 2;
     center.y = SPACE_BETWEEN_ICONS.CP(cv_);
@@ -897,11 +907,11 @@ void Launcher::RenderArgs(std::list<RenderArg> &launcher_args,
   }
   center.z = 0;
 
-  int launcher_size = (launcher_position_ == LauncherPosition::LEFT) ? geo.height : geo.width;
+  int launcher_size = (IsVerticalLauncher(launcher_position_)) ? geo.height : geo.width;
   folded_ = true;
 
   // compute required height/width of launcher AND folding threshold
-  float sum = (launcher_position_ == LauncherPosition::LEFT) ? (0.0f + center.y) : (0.0f + center.x);
+  float sum = (IsVerticalLauncher(launcher_position_)) ? (0.0f + center.y) : (0.0f + center.x);
   float folding_threshold = launcher_size - c_icon_size / 2.5f;
 
   for (it = model_->begin(); it != model_->end(); ++it)
@@ -945,6 +955,8 @@ void Launcher::RenderArgs(std::list<RenderArg> &launcher_args,
       {
         if (launcher_position_ == LauncherPosition::LEFT)
           autohide_offset -= geo.width * autohide_progress;
+        else if (launcher_position_ == LauncherPosition::RIGHT)
+          autohide_offset += geo.width * autohide_progress;
         else
           autohide_offset += geo.height * autohide_progress;
         if (options()->auto_hide_animation() == FADE_AND_SLIDE)
@@ -958,17 +970,41 @@ void Launcher::RenderArgs(std::list<RenderArg> &launcher_args,
     float drag_hide_progress = dnd_hide_animation_.GetCurrentValue();
     if (launcher_position_ == LauncherPosition::LEFT)
       autohide_offset -= geo.width * 0.25f * drag_hide_progress;
+    else if (launcher_position_ == LauncherPosition::RIGHT)
+      autohide_offset += geo.width * 0.25f * drag_hide_progress;
     else
       autohide_offset += geo.height * 0.25f * drag_hide_progress;
     hide_machine_.SetQuirk(LauncherHideMachine::DND_PUSHED_OFF, (drag_hide_progress >= 1.0f));
   }
 
-  // Inform the painter where to paint the box
+  // Inform the painter where to paint the box (full edge bar or centered Compact Dock pill)
   box_geo = geo;
+  bool const dock_mode = unity::Settings::Instance().launcher_dock_mode() && !IsOverlayOpen();
+  if (dock_mode && !folded_)
+  {
+    int dock_pad = SPACE_BETWEEN_ICONS.CP(cv_);
+    int content_span = std::max(c_icon_size + dock_pad * 2, static_cast<int>(std::round(sum)) + dock_pad);
+    if (content_span < launcher_size)
+    {
+      int start_off = (launcher_size - content_span) / 2;
+      if (IsVerticalLauncher(launcher_position_))
+      {
+        center.y = start_off + dock_pad;
+        box_geo.y = start_off;
+        box_geo.height = content_span;
+      }
+      else
+      {
+        center.x = start_off + dock_pad;
+        box_geo.x = start_off;
+        box_geo.width = content_span;
+      }
+    }
+  }
 
   if (options()->hide_mode != LAUNCHER_HIDE_NEVER || hide_machine_.GetQuirk(LauncherHideMachine::LOCK_HIDE))
   {
-    if (launcher_position_ == LauncherPosition::LEFT)
+    if (IsVerticalLauncher(launcher_position_))
       box_geo.x += autohide_offset;
     else
       box_geo.y += autohide_offset;
@@ -983,7 +1019,7 @@ void Launcher::RenderArgs(std::list<RenderArg> &launcher_args,
   static nux::Geometry last_geo = box_geo;
 
   // this happens on hover, basically its a flag and a value in one, we translate this into a dnd offset
-  if (launcher_position_ == LauncherPosition::LEFT)
+  if (IsVerticalLauncher(launcher_position_))
   {
     if (enter_y_ != 0 && enter_y_ + c_icon_size / 2 > folding_threshold)
       SetDndDelta(last_geo.x + last_geo.width / 2, center.y, geo);
@@ -1030,7 +1066,7 @@ void Launcher::RenderArgs(std::list<RenderArg> &launcher_args,
     delta *= hover_progress;
     folding_threshold += delta;
 
-    if (launcher_position_ == LauncherPosition::LEFT)
+    if (IsVerticalLauncher(launcher_position_))
       center.y += delta;
     else
       center.x += delta;
@@ -1073,15 +1109,18 @@ void Launcher::RenderArgs(std::list<RenderArg> &launcher_args,
     shelf_sum += SPACE_BETWEEN_ICONS.CP(cv_);
 
   float shelf_delta = 0;
-  if (launcher_position_ == LauncherPosition::LEFT)
+  if (!dock_mode)
   {
-    shelf_delta = MAX(((launcher_size - shelf_sum) + SPACE_BETWEEN_ICONS.CP(cv_)) - center.y, 0.0f);
-    center.y += shelf_delta;
-  }
-  else
-  {
-    shelf_delta = MAX(((launcher_size - shelf_sum) + SPACE_BETWEEN_ICONS.CP(cv_)) - center.x, 0.0f);
-    center.x += shelf_delta;
+    if (IsVerticalLauncher(launcher_position_))
+    {
+      shelf_delta = MAX(((launcher_size - shelf_sum) + SPACE_BETWEEN_ICONS.CP(cv_)) - center.y, 0.0f);
+      center.y += shelf_delta;
+    }
+    else
+    {
+      shelf_delta = MAX(((launcher_size - shelf_sum) + SPACE_BETWEEN_ICONS.CP(cv_)) - center.x, 0.0f);
+      center.x += shelf_delta;
+    }
   }
   folding_threshold += shelf_delta;
 
@@ -1399,10 +1438,18 @@ void Launcher::OnMonitorChanged(int new_monitor)
   cv_ = unity::Settings::Instance().em(monitor);
   launcher_height = launcher_height.CP(cv_) - (1_em).CP(cv_);
 
+  bool panel_bottom = (unity::Settings::Instance().panel_position() == PanelPosition::BOTTOM);
+  int top_y = panel_bottom ? monitor_geo.y : (monitor_geo.y + panel_height);
+  int avail_h = monitor_geo.height - panel_height;
+  RawPixel launcher_w = icon_size_ + ICON_PADDING * 2 + SIDE_LINE_WIDTH - 2;
+  launcher_w = launcher_w.CP(cv_);
+
   if (launcher_position_ == LauncherPosition::LEFT)
-    Resize(nux::Point(monitor_geo.x, monitor_geo.y + panel_height), monitor_geo.height - panel_height);
+    Resize(nux::Point(monitor_geo.x, top_y), avail_h);
+  else if (launcher_position_ == LauncherPosition::RIGHT)
+    Resize(nux::Point(monitor_geo.x + monitor_geo.width - launcher_w, top_y), avail_h);
   else
-    Resize(nux::Point(monitor_geo.x, monitor_geo.y + monitor_geo.height - launcher_height), monitor_geo.width);
+    Resize(nux::Point(monitor_geo.x, monitor_geo.y + monitor_geo.height - launcher_height - (panel_bottom ? panel_height : 0)), monitor_geo.width);
 
   icon_renderer_->monitor = new_monitor;
   icon_renderer_->scale = cv_->DPIScale();
@@ -1531,7 +1578,7 @@ void Launcher::SetHover(bool hovered)
 
 bool Launcher::MouseOverTopScrollArea()
 {
-  if (launcher_position_ == LauncherPosition::LEFT)
+  if (IsVerticalLauncher(launcher_position_))
     return mouse_position_.y < SCROLL_AREA_HEIGHT.CP(cv_);
   else
     return mouse_position_.x < SCROLL_AREA_HEIGHT.CP(cv_);
@@ -1539,7 +1586,7 @@ bool Launcher::MouseOverTopScrollArea()
 
 bool Launcher::MouseOverBottomScrollArea()
 {
-  if (launcher_position_ == LauncherPosition::LEFT)
+  if (IsVerticalLauncher(launcher_position_))
     return mouse_position_.y >= GetGeometry().height - SCROLL_AREA_HEIGHT.CP(cv_);
   else
     return mouse_position_.x >= GetGeometry().width - SCROLL_AREA_HEIGHT.CP(cv_);
@@ -1562,7 +1609,7 @@ bool Launcher::OnScrollTimeout()
     else
     {
       int mouse_distance = 0;
-      if (launcher_position_ == LauncherPosition::LEFT)
+      if (IsVerticalLauncher(launcher_position_))
         mouse_distance = (SCROLL_AREA_HEIGHT.CP(cv_) - mouse_position_.y);
       else
         mouse_distance = (SCROLL_AREA_HEIGHT.CP(cv_) - mouse_position_.x);
@@ -1579,7 +1626,7 @@ bool Launcher::OnScrollTimeout()
     else
     {
       int mouse_distance = 0;
-      if (launcher_position_ == LauncherPosition::LEFT)
+      if (IsVerticalLauncher(launcher_position_))
         mouse_distance = (mouse_position_.y + 1) - (GetGeometry().height - SCROLL_AREA_HEIGHT.CP(cv_));
       else
         mouse_distance = (mouse_position_.x + 1) - (GetGeometry().width - SCROLL_AREA_HEIGHT.CP(cv_));
@@ -1744,7 +1791,7 @@ void Launcher::SetIconSize(int tile_size, int icon_size)
   AbstractLauncherIcon::icon_size = icon_size_;
 
   nux::Geometry const& parent_geo = parent_->GetGeometry();
-  if (launcher_position_ == LauncherPosition::LEFT)
+  if (IsVerticalLauncher(launcher_position_))
     Resize(nux::Point(parent_geo.x, parent_geo.y), parent_geo.height);
   else
     Resize(nux::Point(parent_geo.x, parent_geo.y), parent_geo.width);
@@ -1758,7 +1805,7 @@ int Launcher::GetIconSize() const
 void Launcher::Resize(nux::Point const& offset, int size)
 {
   RawPixel width = 0, height = 0;
-  if (launcher_position_ == LauncherPosition::LEFT)
+  if (IsVerticalLauncher(launcher_position_))
   {
     width = icon_size_ + ICON_PADDING * 2 + SIDE_LINE_WIDTH - 2;
     width = width.CP(cv_);
@@ -1924,11 +1971,19 @@ void Launcher::DrawContent(nux::GraphicsEngine& GfxContext, bool force_draw)
 
   if (launcher_position_ == LauncherPosition::LEFT)
     bkg_box.width -= SIDE_LINE_WIDTH.CP(cv_);
+  else if (launcher_position_ == LauncherPosition::RIGHT)
+  {
+    bkg_box.x += SIDE_LINE_WIDTH.CP(cv_);
+    bkg_box.width -= SIDE_LINE_WIDTH.CP(cv_);
+  }
   else
     bkg_box.height -= SIDE_LINE_WIDTH.CP(cv_);
 
+  bool off_screen = (launcher_position_ == LauncherPosition::LEFT && bkg_box.x + bkg_box.width <= 0) ||
+                    (launcher_position_ == LauncherPosition::RIGHT && bkg_box.x >= base.width) ||
+                    (launcher_position_ == LauncherPosition::BOTTOM && bkg_box.y >= base.height);
   if (options()->hide_mode != LAUNCHER_HIDE_NEVER &&
-      bkg_box.x + bkg_box.width <= 0 &&
+      off_screen &&
       hide_machine_.reveal_progress <= 0 &&
       !force_show_window)
   {
@@ -1950,7 +2005,7 @@ void Launcher::DrawContent(nux::GraphicsEngine& GfxContext, bool force_draw)
 
   int push_count = 1;
 
-  if (launcher_position_ == LauncherPosition::LEFT)
+  if (IsVerticalLauncher(launcher_position_))
     GfxContext.PushClippingRectangle(nux::Geometry(base.x, bkg_box.y, base.width, bkg_box.height));
   else
     GfxContext.PushClippingRectangle(nux::Geometry(bkg_box.x, base.y, bkg_box.width, base.height));
@@ -1974,7 +2029,7 @@ void Launcher::DrawContent(nux::GraphicsEngine& GfxContext, bool force_draw)
     nux::TexCoordXForm texxform_pressure;
 
     int pressure_y = 0, pressure_width = 0, pressure_height = 0;
-    if (launcher_position_ == LauncherPosition::LEFT)
+    if (IsVerticalLauncher(launcher_position_))
     {
       pressure_y = base.y;
       pressure_width = launcher_pressure_effect_->GetWidth();
@@ -2001,7 +2056,8 @@ void Launcher::DrawContent(nux::GraphicsEngine& GfxContext, bool force_draw)
 
       bool visible = false;
       if ((launcher_position_ == LauncherPosition::LEFT && (bkg_box.x + bkg_box.width > 0)) ||
-          (launcher_position_ == LauncherPosition::BOTTOM && (bkg_box.y < bkg_box.height)))
+          (launcher_position_ == LauncherPosition::RIGHT && (bkg_box.x < base.width)) ||
+          (launcher_position_ == LauncherPosition::BOTTOM && (bkg_box.y < base.height)))
         visible = true;
 
       if (BackgroundEffectHelper::blur_type != unity::BLUR_NONE && visible)
@@ -2110,7 +2166,7 @@ void Launcher::DrawContent(nux::GraphicsEngine& GfxContext, bool force_draw)
   {
     if ((*rev_it).stick_thingy)
     {
-      if (launcher_position_ == LauncherPosition::LEFT)
+      if (IsVerticalLauncher(launcher_position_))
         gPainter.Paint2DQuadColor(GfxContext,
                                   nux::Geometry(bkg_box.x, (*rev_it).render_center.y - 3, bkg_box.width, 2),
                                   nux::Color(0xAAAAAAAA));
@@ -2126,48 +2182,45 @@ void Launcher::DrawContent(nux::GraphicsEngine& GfxContext, bool force_draw)
     icon_renderer_->RenderIcon(GfxContext, *rev_it, bkg_box, base);
   }
 
-  if (!IsOverlayOpen() && launcher_position_ == LauncherPosition::LEFT)
+  if (!IsOverlayOpen())
   {
-    const double right_line_opacity = 0.15f * launcher_alpha;
+    const double line_opacity = 0.18f * launcher_alpha;
+    const int sw = SIDE_LINE_WIDTH.CP(cv_);
+    const bool dock_mode = unity::Settings::Instance().launcher_dock_mode();
 
-    gPainter.Paint2DQuadColor(GfxContext,
-                              nux::Geometry(bkg_box.x + bkg_box.width,
-                                            bkg_box.y,
-                                            SIDE_LINE_WIDTH.CP(cv_),
-                                            bkg_box.height),
-                              nux::color::White * right_line_opacity);
-
-    gPainter.Paint2DQuadColor(GfxContext,
-                              nux::Geometry(bkg_box.x,
-                                            bkg_box.y,
-                                            bkg_box.width,
-                                            8),
-                              nux::Color(0x70000000),
-                              nux::Color(0x00000000),
-                              nux::Color(0x00000000),
-                              nux::Color(0x70000000));
-  }
-
-  if (!IsOverlayOpen() && launcher_position_ == LauncherPosition::BOTTOM)
-  {
-    const double top_line_opacity = 0.15f * launcher_alpha;
-
-    gPainter.Paint2DQuadColor(GfxContext,
-                              nux::Geometry(bkg_box.x,
-                                            bkg_box.y,
-                                            bkg_box.width,
-                                            SIDE_LINE_WIDTH.CP(cv_)),
-                              nux::color::White * top_line_opacity);
-
-    gPainter.Paint2DQuadColor(GfxContext,
-                              nux::Geometry(bkg_box.x,
-                                            bkg_box.y,
-                                            bkg_box.width,
-                                            8),
-                              nux::Color(0x70000000),
-                              nux::Color(0x00000000),
-                              nux::Color(0x00000000),
-                              nux::Color(0x70000000));
+    if (launcher_position_ == LauncherPosition::LEFT)
+    {
+      gPainter.Paint2DQuadColor(GfxContext,
+                                nux::Geometry(bkg_box.x + bkg_box.width, bkg_box.y, sw, bkg_box.height),
+                                nux::color::White * line_opacity);
+      if (dock_mode)
+      {
+        gPainter.Paint2DQuadColor(GfxContext, nux::Geometry(bkg_box.x, bkg_box.y, bkg_box.width + sw, sw), nux::color::White * line_opacity);
+        gPainter.Paint2DQuadColor(GfxContext, nux::Geometry(bkg_box.x, bkg_box.y + bkg_box.height - sw, bkg_box.width + sw, sw), nux::color::White * line_opacity);
+      }
+    }
+    else if (launcher_position_ == LauncherPosition::RIGHT)
+    {
+      gPainter.Paint2DQuadColor(GfxContext,
+                                nux::Geometry(bkg_box.x - sw, bkg_box.y, sw, bkg_box.height),
+                                nux::color::White * line_opacity);
+      if (dock_mode)
+      {
+        gPainter.Paint2DQuadColor(GfxContext, nux::Geometry(bkg_box.x - sw, bkg_box.y, bkg_box.width + sw, sw), nux::color::White * line_opacity);
+        gPainter.Paint2DQuadColor(GfxContext, nux::Geometry(bkg_box.x - sw, bkg_box.y + bkg_box.height - sw, bkg_box.width + sw, sw), nux::color::White * line_opacity);
+      }
+    }
+    else
+    {
+      gPainter.Paint2DQuadColor(GfxContext,
+                                nux::Geometry(bkg_box.x, bkg_box.y, bkg_box.width, sw),
+                                nux::color::White * line_opacity);
+      if (dock_mode)
+      {
+        gPainter.Paint2DQuadColor(GfxContext, nux::Geometry(bkg_box.x, bkg_box.y, sw, bkg_box.height), nux::color::White * line_opacity);
+        gPainter.Paint2DQuadColor(GfxContext, nux::Geometry(bkg_box.x + bkg_box.width - sw, bkg_box.y, sw, bkg_box.height), nux::color::White * line_opacity);
+      }
+    }
   }
 
   // FIXME: can be removed for a bgk_box->SetAlpha once implemented
@@ -2215,7 +2268,7 @@ void Launcher::StartIconDragRequest(int x, int y)
 {
   auto const& abs_geo = GetAbsoluteGeometry();
   int mouse_x = 0, mouse_y = 0;
-  if (launcher_position_ == LauncherPosition::LEFT)
+  if (IsVerticalLauncher(launcher_position_))
   {
     mouse_x = abs_geo.width / 2.0f;
     mouse_y = y;
@@ -2361,7 +2414,7 @@ void Launcher::UpdateDragWindowPosition(int x, int y)
 
   auto const& launcher_geo = GetGeometry();
   int mouse_x = 0, mouse_y = 0;
-  if (launcher_position_ == LauncherPosition::LEFT)
+  if (IsVerticalLauncher(launcher_position_))
   {
     mouse_x = (launcher_geo.x + launcher_geo.width) / 2.0;
     mouse_y = y - GetAbsoluteY();
@@ -2395,7 +2448,7 @@ void Launcher::UpdateDragWindowPosition(int x, int y)
       if (!icon->IsVisibleOnMonitor(monitor))
         continue;
 
-      if ((launcher_position_ == LauncherPosition::LEFT && y >= icon->GetCenter(monitor).y) ||
+      if ((IsVerticalLauncher(launcher_position_) && y >= icon->GetCenter(monitor).y) ||
           (launcher_position_ == LauncherPosition::BOTTOM && x >= icon->GetCenter(monitor).x))
       {
         model_->ReorderAfter(drag_icon_, icon);
@@ -2462,7 +2515,7 @@ void Launcher::RecvMouseDrag(int x, int y, int dx, int dy, unsigned long button_
   if (GetActionState() == ACTION_NONE)
   {
 #ifdef USE_X11
-    if (nux::Abs(dnd_delta_y_) >= nux::Abs(dnd_delta_x_) && launcher_position_ == LauncherPosition::LEFT)
+    if (nux::Abs(dnd_delta_y_) >= nux::Abs(dnd_delta_x_) && IsVerticalLauncher(launcher_position_))
     {
       launcher_drag_delta_ += dnd_delta_y_;
       SetActionState(ACTION_DRAG_LAUNCHER);
@@ -2484,7 +2537,7 @@ void Launcher::RecvMouseDrag(int x, int y, int dx, int dy, unsigned long button_
   }
   else if (GetActionState() == ACTION_DRAG_LAUNCHER)
   {
-    if (launcher_position_ == LauncherPosition::LEFT)
+    if (IsVerticalLauncher(launcher_position_))
       launcher_drag_delta_ += dy;
     else
       launcher_drag_delta_ += dx;
@@ -2573,7 +2626,7 @@ ui::EdgeBarrierSubscriber::Result Launcher::HandleBarrierEvent(ui::PointerBarrie
   nux::Geometry const& abs_geo = GetAbsoluteGeometry();
 
   bool apply_to_reveal = false;
-  if (launcher_position_ == LauncherPosition::LEFT)
+  if (IsVerticalLauncher(launcher_position_))
   {
     if (event->x >= abs_geo.x && event->x <= abs_geo.x + abs_geo.width)
     {
@@ -2957,7 +3010,7 @@ void Launcher::ProcessDndMove(int x, int y, std::list<char*> mimes)
   if (options()->hide_mode != LAUNCHER_HIDE_NEVER)
   {
     if ((monitor() == 0 && !IsOverlayOpen() && mouse_position_.x == 0 && !drag_edge_touching_) &&
-        ((launcher_position_ == LauncherPosition::LEFT &&
+        ((IsVerticalLauncher(launcher_position_) &&
           mouse_position_.y <= (parent_->GetGeometry().height - icon_size_.CP(cv_) - 2 * SPACE_BETWEEN_ICONS.CP(cv_))) ||
         (launcher_position_ == LauncherPosition::BOTTOM &&
          mouse_position_.x <= (parent_->GetGeometry().width - icon_size_.CP(cv_) - 2 * SPACE_BETWEEN_ICONS.CP(cv_)))))
@@ -2972,7 +3025,7 @@ void Launcher::ProcessDndMove(int x, int y, std::list<char*> mimes)
       drag_edge_touching_ = true;
     }
     else if (drag_edge_touching_ &&
-             ((launcher_position_ == LauncherPosition::LEFT && mouse_position_.x != 0) ||
+             ((IsVerticalLauncher(launcher_position_) && mouse_position_.x != 0) ||
               (launcher_position_ == LauncherPosition::BOTTOM && mouse_position_.y != 0)))
     {
       animation::StartOrReverse(dnd_hide_animation_, animation::Direction::BACKWARD);

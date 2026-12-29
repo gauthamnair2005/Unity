@@ -85,7 +85,7 @@ QuicklistView::QuicklistView(int monitor)
   int height = 0;
   // when launcher is on the left, the anchor is on the left of the menuitem, and
   // when launcher is on the bottom, the anchor is on the bottom of the menuitem.
-  if (Settings::Instance().launcher_position == LauncherPosition::LEFT)
+  if (IsVerticalLauncher(Settings::Instance().launcher_position()))
     width = ANCHOR_WIDTH;
   else
     height = ANCHOR_WIDTH;
@@ -138,8 +138,11 @@ QuicklistView::QuicklistView(int monitor)
 int QuicklistView::CalculateX() const
 {
   int x = 0;
-  if (Settings::Instance().launcher_position() == LauncherPosition::LEFT)
+  auto lpos = Settings::Instance().launcher_position();
+  if (lpos == LauncherPosition::LEFT)
     x = _anchorX - _padding.CP(cv_);
+  else if (lpos == LauncherPosition::RIGHT)
+    x = _anchorX - GetBaseWidth() + _padding.CP(cv_);
   else
   {
     int size = 0;
@@ -161,7 +164,7 @@ int QuicklistView::CalculateX() const
 int QuicklistView::CalculateY() const
 {
   int y = 0;
-  if (Settings::Instance().launcher_position() == LauncherPosition::LEFT)
+  if (IsVerticalLauncher(Settings::Instance().launcher_position()))
     y = _anchorY - (ANCHOR_HEIGHT.CP(cv_) / 2) - _top_size.CP(cv_) - CORNER_RADIUS.CP(cv_) - _padding.CP(cv_);
   else
     y = _anchorY - GetBaseHeight() + _padding.CP(cv_);

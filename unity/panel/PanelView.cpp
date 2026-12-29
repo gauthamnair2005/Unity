@@ -99,6 +99,7 @@ PanelView::PanelView(MockableBaseWindow* parent, menu::Manager::Ptr const& menus
   auto& wm = WindowManager::Default();
   panel::Style::Instance().changed.connect(sigc::mem_fun(this, &PanelView::ForceUpdateBackground));
   Settings::Instance().dpi_changed.connect(sigc::mem_fun(this, &PanelView::Resize));
+  Settings::Instance().panel_position.changed.connect(sigc::hide(sigc::mem_fun(this, &PanelView::Resize)));
   Settings::Instance().low_gfx.changed.connect(sigc::hide(sigc::mem_fun(this, &PanelView::OnLowGfxChanged)));
 
   wm.average_color.changed.connect(sigc::mem_fun(this, &PanelView::OnBackgroundUpdate));
@@ -862,7 +863,10 @@ void PanelView::Resize()
   auto const& monitor_geo = UScreen::GetDefault()->GetMonitorGeometry(monitor_);
 
   SetMinMaxSize(monitor_geo.width, height);
-  parent_->SetGeometry({monitor_geo.x, monitor_geo.y, monitor_geo.width, height});
+  int panel_y = (Settings::Instance().panel_position() == PanelPosition::BOTTOM)
+                  ? (monitor_geo.y + monitor_geo.height - height)
+                  : monitor_geo.y;
+  parent_->SetGeometry({monitor_geo.x, panel_y, monitor_geo.width, height});
 
   for (auto* child : layout_->GetChildren())
   {

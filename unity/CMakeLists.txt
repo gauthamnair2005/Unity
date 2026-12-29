@@ -314,8 +314,20 @@ endif (ENABLE_UNIT_TESTS)
 
 # Resources
 install (FILES resources/dash-widgets.json DESTINATION ${CMAKE_INSTALL_DATADIR}/${PROJECT_NAME}/themes)
-file (GLOB _datafiles "${CMAKE_CURRENT_SOURCE_DIR}/resources/*")
+file (GLOB _all_resources "${CMAKE_CURRENT_SOURCE_DIR}/resources/*")
+set (_datafiles "")
+set (_datadirs "")
+foreach (_res ${_all_resources})
+  if (IS_DIRECTORY "${_res}")
+    list (APPEND _datadirs "${_res}")
+  else ()
+    list (APPEND _datafiles "${_res}")
+  endif ()
+endforeach ()
 install (FILES ${_datafiles} DESTINATION ${PKGDATADIR})
+if (_datadirs)
+  install (DIRECTORY ${_datadirs} DESTINATION ${PKGDATADIR})
+endif ()
 
 #
 # docs

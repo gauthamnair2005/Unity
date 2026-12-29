@@ -513,9 +513,14 @@ guint64 LauncherIcon::GetShortcut()
 nux::Point LauncherIcon::GetTipPosition(int monitor) const
 {
   auto const& converter = Settings::Instance().em(monitor);
-  if (Settings::Instance().launcher_position() == LauncherPosition::LEFT)
+  auto lpos = Settings::Instance().launcher_position();
+  if (lpos == LauncherPosition::LEFT)
   {
     return nux::Point(_center[monitor].x + converter->CP(icon_size()) / 2 + 1, _center[monitor].y);
+  }
+  else if (lpos == LauncherPosition::RIGHT)
+  {
+    return nux::Point(_center[monitor].x - converter->CP(icon_size()) / 2 - 1, _center[monitor].y);
   }
   else
   {

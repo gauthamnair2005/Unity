@@ -43,9 +43,11 @@ const std::string DOUBLE_CLICK_ACTIVATE = "double-click-activate";
 const std::string DESKTOP_TYPE = "desktop-type";
 const std::string PAM_CHECK_ACCOUNT_TYPE = "pam-check-account-type";
 const std::string LOWGFX = "lowgfx";
+const std::string PANEL_POSITION = "panel-position";
 
 const std::string LAUNCHER_SETTINGS = "com.canonical.Unity.Launcher";
 const std::string LAUNCHER_POSITION = "launcher-position";
+const std::string LAUNCHER_DOCK_MODE = "launcher-dock-mode";
 
 const std::string LIM_SETTINGS = "com.canonical.Unity.IntegratedMenus";
 const std::string CLICK_MOVEMENT_THRESHOLD = "click-movement-threshold";
@@ -108,6 +110,8 @@ public:
     , remote_content_settings_(g_settings_new(REMOTE_CONTENT_SETTINGS.c_str()))
     , launcher_sizes_(monitors::MAX, DEFAULT_LAUNCHER_SIZE)
     , cached_launcher_position_(LauncherPosition::LEFT)
+    , cached_launcher_dock_mode_(false)
+    , cached_panel_position_(PanelPosition::TOP)
     , cached_form_factor_(FormFactor::DESKTOP)
     , cursor_scale_(1.0)
     , cached_double_click_activate_(true)
@@ -121,6 +125,10 @@ public:
     parent_->remote_content.SetGetterFunction(sigc::mem_fun(this, &Impl::GetRemoteContentEnabled));
     parent_->launcher_position.SetGetterFunction(sigc::mem_fun(this, &Impl::GetLauncherPosition));
     parent_->launcher_position.SetSetterFunction(sigc::mem_fun(this, &Impl::SetLauncherPosition));
+    parent_->launcher_dock_mode.SetGetterFunction(sigc::mem_fun(this, &Impl::GetLauncherDockMode));
+    parent_->launcher_dock_mode.SetSetterFunction(sigc::mem_fun(this, &Impl::SetLauncherDockMode));
+    parent_->panel_position.SetGetterFunction(sigc::mem_fun(this, &Impl::GetPanelPosition));
+    parent_->panel_position.SetSetterFunction(sigc::mem_fun(this, &Impl::SetPanelPosition));
     parent_->desktop_type.SetGetterFunction(sigc::mem_fun(this, &Impl::GetDesktopType));
     parent_->pam_check_account_type.SetGetterFunction(sigc::mem_fun(this, &Impl::GetPamCheckAccountType));
     parent_->supports_3d.changed.connect(sigc::mem_fun(this, &Impl::OnSupports3DChanged));
@@ -149,6 +157,16 @@ public:
     signals_.Add<void, GSettings*, const gchar*>(launcher_settings_, "changed::" + LAUNCHER_POSITION, [this] (GSettings*, const gchar*) {
       CacheLauncherPosition();
       parent_->launcher_position.changed.emit(cached_launcher_position_);
+    });
+
+    signals_.Add<void, GSettings*, const gchar*>(launcher_settings_, "changed::" + LAUNCHER_DOCK_MODE, [this] (GSettings*, const gchar*) {
+      CacheLauncherDockMode();
+      parent_->launcher_dock_mode.changed.emit(cached_launcher_dock_mode_);
+    });
+
+    signals_.Add<void, GSettings*, const gchar*>(usettings_, "changed::" + PANEL_POSITION, [this] (GSettings*, const gchar*) {
+      CachePanelPosition();
+      parent_->panel_position.changed.emit(cached_panel_position_);
     });
 
     signals_.Add<void, GSettings*, const gchar*>(ubuntu_ui_settings_, "changed::" + SCALE_FACTOR, [this] (GSettings*, const gchar* t) {
@@ -203,6 +221,8 @@ public:
     CacheDoubleClickActivate();
     UpdateRemoteContentSearch();
     CacheLauncherPosition();
+    CacheLauncherDockMode();
+    CachePanelPosition();
   }
 
   void CacheFormFactor()
@@ -239,6 +259,16 @@ public:
   void CacheLauncherPosition()
   {
     cached_launcher_position_ = static_cast<LauncherPosition>(g_settings_get_enum(launcher_settings_, LAUNCHER_POSITION.c_str()));
+  }
+
+  void CacheLauncherDockMode()
+  {
+    cached_launcher_dock_mode_ = g_settings_get_boolean(launcher_settings_, LAUNCHER_DOCK_MODE.c_str());
+  }
+
+  void CachePanelPosition()
+  {
+    cached_panel_position_ = static_cast<PanelPosition>(g_settings_get_enum(usettings_, PANEL_POSITION.c_str()));
   }
 
   void InitializeLowGfx()
@@ -347,6 +377,28 @@ public:
   bool SetLauncherPosition(LauncherPosition launcherPosition)
   {
     g_settings_set_enum(launcher_settings_, LAUNCHER_POSITION.c_str(), static_cast<int>(launcherPosition));
+    return false;
+  }
+
+  bool GetLauncherDockMode() const
+  {
+    return cached_launcher_dock_mode_;
+  }
+
+  bool SetLauncherDockMode(bool dock_mode)
+  {
+    g_settings_set_boolean(launcher_settings_, LAUNCHER_DOCK_MODE.c_str(), dock_mode);
+    return false;
+  }
+
+  PanelPosition GetPanelPosition() const
+  {
+    return cached_panel_position_;
+  }
+
+  bool SetPanelPosition(PanelPosition pos)
+  {
+    g_settings_set_enum(usettings_, PANEL_POSITION.c_str(), static_cast<int>(pos));
     return false;
   }
 
@@ -527,6 +579,8 @@ public:
   std::vector<EMConverter::Ptr> em_converters_;
   std::vector<int> launcher_sizes_;
   LauncherPosition cached_launcher_position_;
+  bool cached_launcher_dock_mode_;
+  PanelPosition cached_panel_position_;
   FormFactor cached_form_factor_;
   double cursor_scale_;
   bool cached_double_click_activate_;

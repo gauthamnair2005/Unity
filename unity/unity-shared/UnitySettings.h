@@ -38,6 +38,18 @@ enum class FormFactor
 enum class LauncherPosition
 {
   LEFT = 0,
+  BOTTOM,
+  RIGHT
+};
+
+inline bool IsVerticalLauncher(LauncherPosition pos)
+{
+  return pos == LauncherPosition::LEFT || pos == LauncherPosition::RIGHT;
+}
+
+enum class PanelPosition
+{
+  TOP = 0,
   BOTTOM
 };
 
@@ -72,6 +84,8 @@ public:
   nux::Property<double> font_scaling;
   nux::ROProperty<bool> remote_content;
   nux::RWProperty<LauncherPosition> launcher_position;
+  nux::RWProperty<bool> launcher_dock_mode;
+  nux::RWProperty<PanelPosition> panel_position;
   nux::Property<bool> gestures_launcher_drag;
   nux::Property<bool> gestures_dash_tap;
   nux::Property<bool> gestures_windows_drag_pinch;

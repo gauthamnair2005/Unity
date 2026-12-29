@@ -1404,7 +1404,7 @@ void Controller::Impl::ReceiveLauncherKeyPress(unsigned long eventType,
       // up
     case NUX_VK_UP:
     case NUX_KP_UP:
-      if (Settings::Instance().launcher_position() == LauncherPosition::LEFT)
+      if (IsVerticalLauncher(Settings::Instance().launcher_position()))
         // move selection up or go to global-menu if at top-most icon
         parent_->KeyNavPrevious();
       else
@@ -1414,7 +1414,7 @@ void Controller::Impl::ReceiveLauncherKeyPress(unsigned long eventType,
       // down
     case NUX_VK_DOWN:
     case NUX_KP_DOWN:
-      if (Settings::Instance().launcher_position() == LauncherPosition::LEFT)
+      if (IsVerticalLauncher(Settings::Instance().launcher_position()))
         // move selection down and unfold launcher if needed
         parent_->KeyNavNext();
       else
@@ -1427,6 +1427,8 @@ void Controller::Impl::ReceiveLauncherKeyPress(unsigned long eventType,
     case NUX_KP_LEFT:
       if (Settings::Instance().launcher_position() == LauncherPosition::LEFT)
         parent_->KeyNavTerminate(false);
+      else if (Settings::Instance().launcher_position() == LauncherPosition::RIGHT)
+        OpenQuicklist();
       else
         // move selection left or go to global-menu if at top-most icon or close quicklist
         parent_->KeyNavPrevious();
@@ -1437,6 +1439,8 @@ void Controller::Impl::ReceiveLauncherKeyPress(unsigned long eventType,
     case NUX_KP_RIGHT:
       if (Settings::Instance().launcher_position() == LauncherPosition::LEFT)
         OpenQuicklist();
+      else if (Settings::Instance().launcher_position() == LauncherPosition::RIGHT)
+        parent_->KeyNavTerminate(false);
       else
         // move selection right and unfold launcher if needed
         parent_->KeyNavNext();

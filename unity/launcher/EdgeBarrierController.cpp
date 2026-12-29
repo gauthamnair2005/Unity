@@ -194,6 +194,13 @@ void EdgeBarrierController::Impl::SetupBarriers(std::vector<nux::Geometry> const
       vertical_barrier->y1 = monitor.y;
       vertical_barrier->y2 = monitor.y + monitor.height;
     }
+    else if (launcher_position == LauncherPosition::RIGHT)
+    {
+      vertical_barrier->x1 = monitor.x + monitor.width;
+      vertical_barrier->x2 = monitor.x + monitor.width;
+      vertical_barrier->y1 = monitor.y;
+      vertical_barrier->y2 = monitor.y + monitor.height;
+    }
     else
     {
       vertical_barrier->x1 = monitor.x;

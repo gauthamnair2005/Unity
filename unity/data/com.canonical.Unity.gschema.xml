@@ -12,6 +12,11 @@
   <enum id="launcher-position-enum">
     <value nick="Left" value="0" />
     <value nick="Bottom" value="1" />
+    <value nick="Right" value="2" />
+  </enum>
+  <enum id="panel-position-enum">
+    <value nick="Top" value="0" />
+    <value nick="Bottom" value="1" />
   </enum>
   <enum id="desktop-type-enum">
     <value nick="Ubuntu" value="0" />
@@ -105,6 +110,11 @@
       <summary>Enable/Disable Low Graphics Mode</summary>
       <description>Whether Unity runs in Low Graphics Mode.</description>
     </key>
+    <key enum="panel-position-enum" name="panel-position">
+      <default>"Top"</default>
+      <summary>Position of the Unity Panel.</summary>
+      <description>Whether the Unity Panel is placed at the Top or Bottom edge of the screen.</description>
+    </key>
   </schema>
   <schema path="/com/canonical/unity/interface/" id="com.canonical.Unity.Interface" gettext-domain="unity">
     <key type="d" name="text-scale-factor">
@@ -175,7 +185,12 @@
     <key enum="launcher-position-enum"  name="launcher-position">
       <default>"Left"</default>
       <summary>The position of launcher.</summary>
-      <description>The position of launcher.</description>
+      <description>The position of launcher (Left, Bottom, or Right).</description>
+    </key>
+    <key type="b" name="launcher-dock-mode">
+      <default>false</default>
+      <summary>Compact floating dock mode for the launcher.</summary>
+      <description>When enabled, the launcher shrinks and centers around its icons as a compact dock instead of spanning the entire monitor edge.</description>
     </key>
   </schema>
   <schema path="/com/canonical/unity/devices/" id="com.canonical.Unity.Devices" gettext-domain="unity">
