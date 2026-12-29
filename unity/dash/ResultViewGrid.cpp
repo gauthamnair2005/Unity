@@ -968,7 +968,10 @@ void ResultViewGrid::DrawMetroGrid(nux::GraphicsEngine& GfxContext)
                       opacity);
 
       nux::Geometry render_geo(x_pos, y_pos, renderer_->width, renderer_->height);
-      Result result(*GetIteratorAtRow(index));
+      auto iter = GetIteratorAtRow(index);
+      if (iter.IsLast())
+        break;
+      Result result(*iter);
       renderer_->Render(GfxContext, result, state, render_geo, 0, 0, tint, saturation);
     }
   }

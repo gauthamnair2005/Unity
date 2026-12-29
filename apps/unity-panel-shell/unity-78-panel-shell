@@ -1176,7 +1176,8 @@ class BaseGlassPopup(Gtk.Window):
             src = Gio.SettingsSchemaSource.get_default()
             if src and src.lookup("com.canonical.Unity", True):
                 us = Gio.Settings.new("com.canonical.Unity")
-                if us.get_settings_schema().has_key("panel-position"):
+                schema = us.props.settings_schema
+                if schema and schema.has_key("panel-position"):
                     panel_pos = us.get_string("panel-position")
         except Exception:
             pass

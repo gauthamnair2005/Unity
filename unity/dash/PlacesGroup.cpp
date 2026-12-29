@@ -500,10 +500,14 @@ long PlacesGroup::ComputeContentSize()
   // only the width matters
   if (_cached_geometry.GetWidth() != geo.GetWidth())
   {
-    _focus_layer.reset(_style.FocusOverlay(geo.width -
-                                           HIGHLIGHT_LEFT_PADDING.CP(scale()) -
-                                           HIGHLIGHT_RIGHT_PADDING.CP(scale()),
-                                           HIGHLIGHT_HEIGHT.CP(scale())));
+    int overlay_w = geo.width -
+                    HIGHLIGHT_LEFT_PADDING.CP(scale()) -
+                    HIGHLIGHT_RIGHT_PADDING.CP(scale());
+    int overlay_h = HIGHLIGHT_HEIGHT.CP(scale());
+    if (overlay_w > 0 && overlay_h > 0)
+      _focus_layer.reset(_style.FocusOverlay(overlay_w, overlay_h));
+    else
+      _focus_layer.reset();
     _cached_geometry = geo;
   }
   return ret;

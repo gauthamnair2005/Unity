@@ -334,8 +334,12 @@ void ResultRendererMetroTile::LoadText(Result const& row)
   cairo_set_font_options(cr, gdk_screen_get_font_options(screen));
 
   std::string subtitle = DeriveInfoSubtitle(row);
-  gchar* esc_name = g_markup_escape_text(row.name().c_str(), -1);
-  gchar* esc_sub = g_markup_escape_text(subtitle.c_str(), -1);
+  gchar* valid_name = g_utf8_make_valid(row.name().c_str(), -1);
+  gchar* valid_sub = g_utf8_make_valid(subtitle.c_str(), -1);
+  gchar* esc_name = g_markup_escape_text(valid_name ? valid_name : "", -1);
+  gchar* esc_sub = g_markup_escape_text(valid_sub ? valid_sub : "", -1);
+  g_free(valid_name);
+  g_free(valid_sub);
 
   // Title layout (up to 2 crisp lines)
   PangoLayout* title_layout = pango_cairo_create_layout(cr);

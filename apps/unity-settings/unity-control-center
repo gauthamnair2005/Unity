@@ -101,6 +101,13 @@ def _safe_settings(schema_id, path=None):
     return None
 
 
+def _has_schema_key(settings, key):
+    if settings is None:
+        return False
+    schema = settings.props.settings_schema
+    return schema is not None and schema.has_key(key)
+
+
 def _run(cmd, timeout=2.5):
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
@@ -1597,13 +1604,13 @@ class SettingsWindow(MuaWindow):
             if self.launcher_s:
                 try:
                     self.launcher_s.set_string("launcher-position", l_pos)
-                    if self.launcher_s.get_settings_schema().has_key("launcher-dock-mode"):
+                    if _has_schema_key(self.launcher_s, "launcher-dock-mode"):
                         self.launcher_s.set_boolean("launcher-dock-mode", dock_mode)
                 except Exception:
                     pass
             if self.unity_s:
                 try:
-                    if self.unity_s.get_settings_schema().has_key("panel-position"):
+                    if _has_schema_key(self.unity_s, "panel-position"):
                         self.unity_s.set_string("panel-position", p_pos)
                 except Exception:
                     pass
@@ -1656,19 +1663,17 @@ class SettingsWindow(MuaWindow):
         )
 
         cur_dock = str(self.tweak.get("launcher_dock_mode", "false")).strip().lower() in ("true", "1", "yes", "on")
-        if self.launcher_s:
+        if _has_schema_key(self.launcher_s, "launcher-dock-mode"):
             try:
-                if self.launcher_s.get_settings_schema().has_key("launcher-dock-mode"):
-                    cur_dock = self.launcher_s.get_boolean("launcher-dock-mode")
+                cur_dock = self.launcher_s.get_boolean("launcher-dock-mode")
             except Exception:
                 pass
 
         def set_dock_mode(val):
             self._save_tweak("launcher_dock_mode", "true" if val else "false")
-            if self.launcher_s:
+            if _has_schema_key(self.launcher_s, "launcher-dock-mode"):
                 try:
-                    if self.launcher_s.get_settings_schema().has_key("launcher-dock-mode"):
-                        self.launcher_s.set_boolean("launcher-dock-mode", bool(val))
+                    self.launcher_s.set_boolean("launcher-dock-mode", bool(val))
                 except Exception:
                     pass
             self.show_toast("Launcher set to Compact Centered Dock" if val else "Launcher set to Classic Full-Edge Bar")
@@ -1864,19 +1869,17 @@ class SettingsWindow(MuaWindow):
         c2.pack_start(MuaSectionHeader("Panel Position, Global Menus & Indicators", "unity-tweak-panel"), False, False, 0)
 
         cur_ppos = str(self.tweak.get("panel_position", "Top"))
-        if self.unity_s:
+        if _has_schema_key(self.unity_s, "panel-position"):
             try:
-                if self.unity_s.get_settings_schema().has_key("panel-position"):
-                    cur_ppos = self.unity_s.get_string("panel-position") or cur_ppos
+                cur_ppos = self.unity_s.get_string("panel-position") or cur_ppos
             except Exception:
                 pass
 
         def set_panel_pos(pos):
             self._save_tweak("panel_position", pos)
-            if self.unity_s:
+            if _has_schema_key(self.unity_s, "panel-position"):
                 try:
-                    if self.unity_s.get_settings_schema().has_key("panel-position"):
-                        self.unity_s.set_string("panel-position", pos)
+                    self.unity_s.set_string("panel-position", pos)
                 except Exception:
                     pass
             self.show_toast(f"Panel position: {pos}")
@@ -1980,23 +1983,22 @@ class SettingsWindow(MuaWindow):
 
         cur_mode = "Classic"
         cur_info_tiles = True
-        if self.dash_s:
+        if _has_schema_key(self.dash_s, "layout-mode"):
             try:
-                schema = self.dash_s.get_settings_schema()
-                if schema and schema.has_key("layout-mode"):
-                    cur_mode = self.dash_s.get_string("layout-mode") or "Classic"
-                if schema and schema.has_key("metro-live-info-tiles"):
-                    cur_info_tiles = self.dash_s.get_boolean("metro-live-info-tiles")
+                cur_mode = self.dash_s.get_string("layout-mode") or "Classic"
+            except Exception:
+                pass
+        if _has_schema_key(self.dash_s, "metro-live-info-tiles"):
+            try:
+                cur_info_tiles = self.dash_s.get_boolean("metro-live-info-tiles")
             except Exception:
                 pass
 
         def set_dash_mode(mode_val):
             self._save_tweak("dash_layout_mode", mode_val)
-            if self.dash_s:
+            if _has_schema_key(self.dash_s, "layout-mode"):
                 try:
-                    schema = self.dash_s.get_settings_schema()
-                    if schema and schema.has_key("layout-mode"):
-                        self.dash_s.set_string("layout-mode", mode_val)
+                    self.dash_s.set_string("layout-mode", mode_val)
                 except Exception:
                     pass
             lbl = "Metro Tiles (Horizontal Scroll)" if mode_val == "Metro" else "Classic Unity Dash"
@@ -2016,11 +2018,9 @@ class SettingsWindow(MuaWindow):
 
         def set_info_tiles(enabled):
             self._save_tweak("dash_metro_info_tiles", "true" if enabled else "false")
-            if self.dash_s:
+            if _has_schema_key(self.dash_s, "metro-live-info-tiles"):
                 try:
-                    schema = self.dash_s.get_settings_schema()
-                    if schema and schema.has_key("metro-live-info-tiles"):
-                        self.dash_s.set_boolean("metro-live-info-tiles", bool(enabled))
+                    self.dash_s.set_boolean("metro-live-info-tiles", bool(enabled))
                 except Exception:
                     pass
 
