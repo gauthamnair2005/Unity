@@ -1,8 +1,8 @@
 [Desktop Entry]
 Name=Terminal
 GenericName=Terminal
-Comment=Use the command line
-Keywords=shell;prompt;command;commandline;cmd;console;bash;zsh;
+Comment=Modern GPU Chameleon Glass Terminal (SIXEL, TrueColor, Splits, Zsh/Fish)
+Keywords=shell;prompt;command;commandline;cmd;console;bash;zsh;fish;sixel;terminal;
 Exec=/opt/unity-7.8/bin/unity-terminal
 Icon=utilities-terminal
 Type=Application
