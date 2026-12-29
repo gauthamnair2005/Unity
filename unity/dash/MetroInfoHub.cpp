@@ -135,6 +135,7 @@ MetroInfoHub::MetroInfoHub(NUX_FILE_LINE_DECL)
   : nux::View(NUX_FILE_LINE_PARAM)
   , scale(1.0)
   , hovered_tile_(-1)
+  , textures_dirty_(true)
   , prev_cpu_total_(0)
   , prev_cpu_idle_(0)
   , sys_{0, 0, "0 / 0 GB", -1}
@@ -144,12 +145,12 @@ MetroInfoHub::MetroInfoHub(NUX_FILE_LINE_DECL)
 
   scale.changed.connect([this](double) {
     UpdateSize();
-    RebuildTextures();
+    textures_dirty_ = true;
     QueueDraw();
   });
 
   WindowManager::Default().average_color.changed.connect([this](nux::Color const&) {
-    RebuildTextures();
+    textures_dirty_ = true;
     QueueDraw();
   });
 
@@ -158,7 +159,6 @@ MetroInfoHub::MetroInfoHub(NUX_FILE_LINE_DECL)
   mouse_click.connect(sigc::mem_fun(this, &MetroInfoHub::OnMouseClick));
 
   UpdateSize();
-  Refresh();
 }
 
 void MetroInfoHub::UpdateSize()
@@ -313,7 +313,7 @@ void MetroInfoHub::Refresh()
   weather_ = ReadWeatherInfo();
   sys_ = ReadSystemInfo();
 
-  RebuildTextures();
+  textures_dirty_ = true;
   QueueDraw();
 }
 
@@ -552,6 +552,14 @@ void MetroInfoHub::OnMouseClick(int x, int y, unsigned long button_flags, unsign
 
 void MetroInfoHub::Draw(nux::GraphicsEngine& graphics_engine, bool force_draw)
 {
+  if (textures_dirty_ || !header_tex_)
+  {
+    if (time_str_.empty())
+      Refresh();
+    RebuildTextures();
+    textures_dirty_ = false;
+  }
+
   nux::Geometry const& geo = GetGeometry();
   graphics_engine.PushClippingRectangle(geo);
 

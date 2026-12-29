@@ -72,6 +72,7 @@ private:
   void LaunchCommand(std::string const& cmd);
 
   int hovered_tile_;
+  bool textures_dirty_;
   unsigned long long prev_cpu_total_;
   unsigned long long prev_cpu_idle_;
 

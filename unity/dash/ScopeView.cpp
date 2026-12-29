@@ -19,6 +19,7 @@
 
 #include "ScopeView.h"
 
+#include <cmath>
 #include <NuxCore/Logger.h>
 #include <Nux/HScrollBar.h>
 #include <Nux/VScrollBar.h>
@@ -52,97 +53,9 @@ const RawPixel CARD_VIEW_GAP_HORIZ = 25_em; // pixels
 const RawPixel METRO_TILE_GAP_HORIZ = 12_em;
 const RawPixel METRO_TILE_GAP_VERT  = 12_em;
 const RawPixel METRO_GROUP_GAP      = 28_em;
-const RawPixel METRO_HBAR_HEIGHT    = 10_em;
 const RawPixel FOCUSED_OFFSET      = 30_em;
 const double DEFAULT_SCALE         = 1.0;
 }
-
-// Sleek translucent horizontal overlay scrollbar for Metro Dash mode
-class MetroHScrollBar : public nux::HScrollBar
-{
-public:
-  MetroHScrollBar(NUX_FILE_LINE_DECL)
-    : nux::HScrollBar(NUX_FILE_LINE_PARAM)
-    , scale(1.0)
-  {
-    int h = METRO_HBAR_HEIGHT.CP(scale());
-    SetMinimumHeight(h);
-    SetMaximumHeight(h);
-    _scroll_left_button->SetMinimumWidth(0);
-    _scroll_left_button->SetMaximumWidth(0);
-    _scroll_right_button->SetMinimumWidth(0);
-    _scroll_right_button->SetMaximumWidth(0);
-    _track->SetMinimumHeight(h);
-    _track->SetMaximumHeight(h);
-    _slider->SetMinimumHeight(h);
-    _slider->SetMaximumHeight(h);
-
-    scale.changed.connect([this](double s) {
-      int nh = METRO_HBAR_HEIGHT.CP(s);
-      SetMinimumHeight(nh);
-      SetMaximumHeight(nh);
-      _track->SetMinimumHeight(nh);
-      _track->SetMaximumHeight(nh);
-      _slider->SetMinimumHeight(nh);
-      _slider->SetMaximumHeight(nh);
-      slider_tex_.Release();
-      QueueDraw();
-    });
-  }
-
-  nux::Property<double> scale;
-
-  virtual void Draw(nux::GraphicsEngine& graphics_engine, bool force_draw)
-  {
-    if (content_width_ <= container_width_)
-      return;
-
-    nux::Geometry const& base = GetGeometry();
-    nux::Geometry const& slider_geo = _slider->GetGeometry();
-    if (base.width <= 0 || base.height <= 0 || slider_geo.width <= 0)
-      return;
-
-    graphics_engine.PushClippingRectangle(base);
-    unsigned int alpha = 0, src = 0, dst = 0;
-    graphics_engine.GetRenderStates().GetBlend(alpha, src, dst);
-    graphics_engine.GetRenderStates().SetBlend(true, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-
-    int pill_h = std::max(4, static_cast<int>(5 * scale()));
-    int pill_y = base.y + (base.height - pill_h) / 2;
-
-    // Subtle frosted track
-    graphics_engine.QRP_Color(base.x + 8, pill_y + 1, std::max(0, base.width - 16), std::max(2, pill_h - 2),
-                              nux::Color(0.10f, 0.10f, 0.10f, 0.10f));
-
-    // Rounded translucent pill thumb
-    int sw = std::max(24, slider_geo.width);
-    if (!slider_tex_ || slider_tex_->GetWidth() != sw || slider_tex_->GetHeight() != pill_h)
-    {
-      nux::CairoGraphics cg(CAIRO_FORMAT_ARGB32, sw, pill_h);
-      cairo_t* cr = cg.GetInternalContext();
-      cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
-      cairo_paint(cr);
-      cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
-      cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.52);
-      cg.DrawRoundedRectangle(cr, 1.0f, 0.0, 0.0, pill_h * 0.5, sw, pill_h, false);
-      cairo_fill(cr);
-      slider_tex_ = texture_ptr_from_cairo_graphics(cg);
-    }
-
-    if (slider_tex_)
-    {
-      nux::TexCoordXForm texxform;
-      graphics_engine.QRP_1Tex(slider_geo.x, pill_y, sw, pill_h,
-                               slider_tex_->GetDeviceTexture(), texxform, nux::color::White);
-    }
-
-    graphics_engine.GetRenderStates().SetBlend(alpha, src, dst);
-    graphics_engine.PopClippingRectangle();
-  }
-
-private:
-  nux::ObjectPtr<nux::BaseTexture> slider_tex_;
-};
 
 // This is so we can access some protected members in scrollview.
 class ScopeScrollView: public dash::ScrollView
@@ -153,27 +66,7 @@ public:
     , right_area_(nullptr)
     , up_area_(nullptr)
     , horizontal_mode_(false)
-    , metro_hbar_(nullptr)
   {
-    // Swap default Nux HScrollBar with our translucent MetroHScrollBar
-    if (_hscrollbar)
-    {
-      _hscrollbar->UnParentObject();
-      _hscrollbar->UnReference();
-      _hscrollbar = nullptr;
-    }
-    metro_hbar_ = new MetroHScrollBar(NUX_TRACKER_LOCATION);
-    metro_hbar_->Reference();
-    metro_hbar_->SetParentObject(this);
-    metro_hbar_->OnScrollLeft.connect(sigc::mem_fun(this, &nux::ScrollView::ScrollLeft));
-    metro_hbar_->OnScrollRight.connect(sigc::mem_fun(this, &nux::ScrollView::ScrollRight));
-    _hscrollbar = metro_hbar_;
-
-    scale.changed.connect([this](double s) {
-      if (metro_hbar_)
-        metro_hbar_->scale = s;
-    });
-
     // Convert vertical wheel ticks to smooth horizontal scrolling in Metro mode
     mouse_wheel.clear();
     mouse_wheel.connect([this](int x, int y, int wheel_delta, unsigned long button_flags, unsigned long key_flags) {
@@ -204,7 +97,8 @@ public:
   {
     horizontal_mode_ = horizontal;
     EnableVerticalScrollBar(!horizontal);
-    EnableHorizontalScrollBar(horizontal);
+    // Keep Nux's legacy HScrollBar disabled; we draw a sleek translucent pill indicator in DrawContent
+    EnableHorizontalScrollBar(false);
     ResetScrollToUp();
     ResetScrollToLeft();
   }
@@ -280,8 +174,6 @@ public:
   void EnableScrolling(bool enable_scrolling)
   {
     _vscrollbar->SetInputEventSensitivity(enable_scrolling);
-    if (_hscrollbar)
-      _hscrollbar->SetInputEventSensitivity(enable_scrolling);
   }
 
   nux::VScrollBar* GetScrollbar() const
@@ -289,12 +181,41 @@ public:
     return _vscrollbar;
   }
 
-  nux::HScrollBar* GetHScrollbar() const
-  {
-    return _hscrollbar;
-  }
-
 protected:
+  virtual void DrawContent(nux::GraphicsEngine& graphics_engine, bool force_draw)
+  {
+    dash::ScrollView::DrawContent(graphics_engine, force_draw);
+
+    if (!horizontal_mode_ || m_ViewContentWidth <= m_ViewWidth || m_ViewWidth <= 0)
+      return;
+
+    nux::Geometry const& base = GetGeometry();
+    int margin_x = std::max(12, static_cast<int>(16 * scale()));
+    int track_w = base.width - (margin_x * 2);
+    if (track_w <= 40)
+      return;
+
+    int pill_h = std::max(4, static_cast<int>(4 * scale()));
+    int track_x = base.x + margin_x;
+    int track_y = base.y + base.height - pill_h - std::max(4, static_cast<int>(5 * scale()));
+
+    double ratio = static_cast<double>(m_ViewWidth) / static_cast<double>(m_ViewContentWidth);
+    int thumb_w = std::max(36, std::min(track_w, static_cast<int>(std::round(track_w * ratio))));
+    int max_scroll = std::max(1, m_ViewContentWidth - m_ViewWidth);
+    double progress = std::max(0.0, std::min(1.0, static_cast<double>(std::abs(_delta_x)) / static_cast<double>(max_scroll)));
+    int thumb_x = track_x + static_cast<int>(std::round((track_w - thumb_w) * progress));
+
+    unsigned int alpha = 0, src = 0, dst = 0;
+    graphics_engine.GetRenderStates().GetBlend(alpha, src, dst);
+    graphics_engine.GetRenderStates().SetBlend(true, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+
+    graphics_engine.QRP_Color(track_x, track_y + 1, track_w, std::max(2, pill_h - 2),
+                              nux::Color(0.12f, 0.12f, 0.12f, 0.12f));
+    graphics_engine.QRP_Color(thumb_x, track_y, thumb_w, pill_h,
+                              nux::Color(0.55f, 0.55f, 0.55f, 0.55f));
+
+    graphics_engine.GetRenderStates().SetBlend(alpha, src, dst);
+  }
 
   // This is so we can break the natural key navigation path.
   nux::Area* KeyNavIteration(nux::KeyNavDirection direction)
@@ -313,7 +234,6 @@ private:
   nux::Area* right_area_;
   nux::Area* up_area_;
   bool horizontal_mode_;
-  MetroHScrollBar* metro_hbar_;
 };
 
 
@@ -444,26 +364,21 @@ void ScopeView::SetupViews(nux::Area* show_filters)
   scroll_view_->GetScrollbar()->queue_draw.connect([this](nux::View*) {
     if (scroll_layout_) scroll_layout_->QueueDraw();
   });
-  if (auto* hsb = scroll_view_->GetHScrollbar())
-  {
-    hsb->queue_draw.connect([this](nux::View*) {
-      if (scroll_layout_) scroll_layout_->QueueDraw();
-    });
-  }
 
-  metro_info_hub_ = new MetroInfoHub(NUX_TRACKER_LOCATION);
-  metro_info_hub_->scale = scale();
   if (metro_mode_)
   {
+    metro_info_hub_ = new MetroInfoHub(NUX_TRACKER_LOCATION);
+    metro_info_hub_->scale = scale();
     scroll_layout_->AddView(metro_info_hub_.GetPointer(), 0, nux::MINOR_POSITION_START, nux::MINOR_SIZE_MATCHCONTENT);
+    UpdateMetroHubVisibility();
   }
-  UpdateMetroHubVisibility();
 
   no_results_ = new StaticCairoText("", NUX_TRACKER_LOCATION);
   no_results_->SetTextColor(nux::color::White);
   no_results_->SetVisible(false);
   no_results_->SetScale(scale);
-  scroll_layout_->AddView(no_results_, 1, nux::MINOR_POSITION_CENTER, nux::MINOR_SIZE_MATCHCONTENT);
+  if (no_results_)
+    scroll_layout_->AddView(no_results_.GetPointer(), 1, nux::MINOR_POSITION_CENTER, nux::MINOR_SIZE_MATCHCONTENT);
 
   fscroll_view_ = new ScopeScrollView(NUX_TRACKER_LOCATION);
   fscroll_view_->scale = scale();
@@ -618,7 +533,8 @@ void ScopeView::ApplyLayoutMode(bool metro)
 
   if (scroll_layout_)
   {
-    scroll_layout_->RemoveChildObject(no_results_);
+    if (no_results_)
+      scroll_layout_->RemoveChildObject(no_results_.GetPointer());
     if (metro_info_hub_)
       scroll_layout_->RemoveChildObject(metro_info_hub_.GetPointer());
     for (auto const& group : category_views_)
@@ -641,14 +557,20 @@ void ScopeView::ApplyLayoutMode(bool metro)
   scroll_view_->SetLayout(scroll_layout_);
   scroll_view_->SetHorizontalMode(metro_mode_);
 
-  if (metro_mode_ && metro_info_hub_)
+  if (metro_mode_)
   {
+    if (!metro_info_hub_)
+    {
+      metro_info_hub_ = new MetroInfoHub(NUX_TRACKER_LOCATION);
+      metro_info_hub_->scale = scale();
+    }
     metro_info_hub_->Refresh();
     scroll_layout_->AddView(metro_info_hub_.GetPointer(), 0, nux::MINOR_POSITION_START, nux::MINOR_SIZE_MATCHCONTENT);
   }
   UpdateMetroHubVisibility();
 
-  scroll_layout_->AddView(no_results_, 1, nux::MINOR_POSITION_CENTER, nux::MINOR_SIZE_MATCHCONTENT);
+  if (no_results_)
+    scroll_layout_->AddView(no_results_.GetPointer(), 1, nux::MINOR_POSITION_CENTER, nux::MINOR_SIZE_MATCHCONTENT);
 
   for (unsigned int desired_category_index : category_order_)
   {
@@ -1287,7 +1209,7 @@ void ScopeView::CheckScrollBarState()
   if (metro_mode_)
   {
     scroll_view_->EnableVerticalScrollBar(false);
-    scroll_view_->EnableHorizontalScrollBar(scroll_layout_->GetWidth() > scroll_view_->GetWidth());
+    scroll_view_->EnableHorizontalScrollBar(false);
     return;
   }
 

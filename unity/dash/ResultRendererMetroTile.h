@@ -41,9 +41,11 @@ private:
   static constexpr size_t NUM_VARIANTS = 6;
 
   void ReloadTextures();
+  void EnsureTextures();
   size_t VariantForResult(Result const& row) const;
   nux::BaseTexture* DrawTileSurface(size_t variant, bool highlighted, int width, int height);
 
+  bool textures_dirty_;
   std::array<nux::ObjectPtr<nux::BaseTexture>, NUM_VARIANTS> normal_variants_;
   std::array<nux::ObjectPtr<nux::BaseTexture>, NUM_VARIANTS> highlight_variants_;
 };

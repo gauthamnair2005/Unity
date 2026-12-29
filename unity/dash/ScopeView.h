@@ -168,7 +168,7 @@ private:
   ScopeScrollView* fscroll_view_;
   nux::VLayout* fscroll_layout_;
   FilterBar* filter_bar_;
-  StaticCairoText* no_results_;
+  nux::ObjectPtr<StaticCairoText> no_results_;
   bool metro_mode_;
   std::unordered_map<PlacesGroup::Ptr, bool> social_categories_;
 

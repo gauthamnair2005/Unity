@@ -121,12 +121,26 @@ NUX_IMPLEMENT_OBJECT_TYPE(ResultRendererMetroTile);
 
 ResultRendererMetroTile::ResultRendererMetroTile(NUX_FILE_LINE_DECL, bool neko_mode)
   : ResultRendererTile(NUX_FILE_LINE_PARAM, neko_mode)
+  , textures_dirty_(true)
 {
-  ReloadTextures();
-  scale.changed.connect([this](double) { ReloadTextures(); });
-  WindowManager::Default().average_color.changed.connect([this](nux::Color const&) {
-    ReloadTextures();
+  width = METRO_TILE_WIDTH.CP(scale());
+  height = METRO_TILE_HEIGHT.CP(scale());
+  scale.changed.connect([this](double) {
+    width = METRO_TILE_WIDTH.CP(scale());
+    height = METRO_TILE_HEIGHT.CP(scale());
+    textures_dirty_ = true;
   });
+  WindowManager::Default().average_color.changed.connect([this](nux::Color const&) {
+    textures_dirty_ = true;
+  });
+}
+
+void ResultRendererMetroTile::EnsureTextures()
+{
+  if (!textures_dirty_ && normal_variants_[0])
+    return;
+  ReloadTextures();
+  textures_dirty_ = false;
 }
 
 void ResultRendererMetroTile::ReloadTextures()
@@ -228,6 +242,8 @@ void ResultRendererMetroTile::Render(nux::GraphicsEngine& GfxContext,
   TextureContainer* container = row.renderer<TextureContainer*>();
   if (!container)
     return;
+
+  EnsureTextures();
 
   nux::TexCoordXForm texxform;
   size_t variant = VariantForResult(row);
