@@ -1,11 +1,11 @@
 [package]
-name = "unity-compositor"
+name = "unite"
 version = "7.8.1"
 edition = "2021"
-description = "Memory-safe native Rust Wayland compositor for Unity 7.8.1 (Smithay + Cairo/GLES2, 100% Unity 7.5/7.8 UI, zero X11, zero Lomiri)"
+description = "Unite — Native pure-Wayland Rust compositor for Unity 7.8.1 (Smithay 0.7 + Cairo/GLES2, 100% Unity 7.8 + MUA UI + Union Greeter mode)"
 
 [[bin]]
-name = "unity-compositor"
+name = "unite"
 path = "src/main.rs"
 
 [dependencies]

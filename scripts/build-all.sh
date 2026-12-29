@@ -293,16 +293,28 @@ if [ -d "$ROOT/rust/mua-rs" ]; then
   install -d "$STAGE/share/mua-rs"
   rsync -a --exclude target "$ROOT/rust/mua-rs/" "$STAGE/share/mua-rs/"
   if command -v cargo >/dev/null 2>&1; then
-    echo "=== Building Rustified Native MUA Apps (unity-run, unity-logs, unity-clock) ==="
+    echo "=== Building Rustified Native MUA Apps & Union Pure-Wayland Display Manager ==="
     (
       cd "$ROOT/rust/mua-rs"
       CARGO_TARGET_DIR="$BUILD_DIR/mua-rs-target" cargo build --release --bins
-      for bin in unity-run unity-logs unity-clock; do
+      for bin in unity-run unity-logs unity-clock union-ctl; do
         if [ -x "$BUILD_DIR/mua-rs-target/release/$bin" ]; then
           install -m 755 "$BUILD_DIR/mua-rs-target/release/$bin" "$STAGE/bin/$bin"
         fi
       done
+      if [ -x "$BUILD_DIR/mua-rs-target/release/union-dm" ]; then
+        install -d "$STAGE/sbin"
+        install -m 755 "$BUILD_DIR/mua-rs-target/release/union-dm" "$STAGE/sbin/union-dm"
+      fi
+      if [ -x "$BUILD_DIR/mua-rs-target/release/union-greeter" ]; then
+        install -m 755 "$BUILD_DIR/mua-rs-target/release/union-greeter" "$STAGE/libexec/union-greeter"
+      fi
     )
+    install -d "$STAGE/etc" "$STAGE/share/union"
+    install -m 644 "$ROOT/rust/mua-rs/union/etc/union.conf" "$STAGE/etc/union.conf"
+    install -m 644 "$ROOT/rust/mua-rs/union/etc/union.service" "$STAGE/share/union/union.service"
+    install -m 644 "$ROOT/rust/mua-rs/union/etc/pam-union" "$STAGE/share/union/pam-union"
+    install -m 755 "$ROOT/scripts/enable-union.sh" "$STAGE/share/union/enable-union.sh"
   fi
 fi
 if [ -d "$ROOT/docs" ]; then
@@ -334,15 +346,20 @@ install -m 644 "$ROOT/apps/mua/mua-demo.desktop" "$STAGE/share/applications/"
 install -m 644 "$ROOT/session/autostart"/*.desktop "$STAGE/etc/xdg/autostart/"
 
 if [ "$BUILD_WAYLAND" = "1" ] && command -v cargo >/dev/null 2>&1; then
-  echo "=== [6/6] Building Native Rust Wayland Compositor (unity-compositor, Smithay 0.7) ==="
+  echo "=== [6/6] Building Unite — Native Pure-Wayland Rust Compositor (Smithay 0.7) ==="
   (
     cd "$ROOT/wayland-rs"
     CARGO_TARGET_DIR="$BUILD_DIR/wayland-rs-target" cargo build --release
-    install -m 755 "$BUILD_DIR/wayland-rs-target/release/unity-compositor" "$STAGE/bin/unity-compositor"
+    install -m 755 "$BUILD_DIR/wayland-rs-target/release/unite" "$STAGE/bin/unite"
+    ln -sf "$PREFIX/bin/unite" "$STAGE/bin/unity-compositor"
   )
+  install -d "$STAGE/share/wayland-sessions"
+  install -m 755 "$ROOT/wayland/unite-session" "$STAGE/bin/unite-session"
   install -m 755 "$ROOT/wayland/unity-7.8-wayland-session" "$STAGE/bin/unity-7.8-wayland-session"
+  install -m 644 "$ROOT/wayland/unity-7.8-unite.desktop" "$STAGE/share/wayland-sessions/unity-7.8-unite.desktop"
+  install -m 644 "$ROOT/wayland/unity-7.8-wayland.desktop" "$STAGE/share/wayland-sessions/unity-7.8-wayland.desktop"
 else
-  echo "=== [6/6] Skipping Rust Wayland Compositor (BUILD_WAYLAND=$BUILD_WAYLAND) ==="
+  echo "=== [6/6] Skipping Unite Rust Wayland Compositor (BUILD_WAYLAND=$BUILD_WAYLAND) ==="
 fi
 
 echo "ALL_UNITY_781_STANDALONE_BUILT_OK -> $STAGE"

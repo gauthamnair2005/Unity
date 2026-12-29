@@ -1,0 +1,22 @@
+[package]
+name = "union-greeter"
+version = "7.8.1"
+edition.workspace = true
+license.workspace = true
+description = "Union Greeter — Native Pure-Wayland Unity 7.8 MUA Login Screen in Rust"
+
+[[bin]]
+name = "union-greeter"
+path = "src/main.rs"
+
+[dependencies]
+gtk.workspace = true
+gdk.workspace = true
+gdk-pixbuf.workspace = true
+gio.workspace = true
+glib.workspace = true
+cairo-rs.workspace = true
+pango.workspace = true
+serde_json.workspace = true
+mua-chameleon = { path = "../../crates/mua-chameleon" }
+mua-theme = { path = "../../crates/mua-theme" }

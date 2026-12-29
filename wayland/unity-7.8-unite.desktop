@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=Unity 7.8 (Unite Pure Wayland)
+Comment=Pure-Wayland Unity 7.8 desktop powered by Unite (native Rust Smithay compositor) with 100% Unity 7.8 + MUA UI — zero Xorg, zero XWayland shell
+Exec=/opt/unity-7.8/bin/unite-session
+Type=Application
+DesktopNames=Unity;Unity78;Unite;Wayland;

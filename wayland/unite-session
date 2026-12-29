@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Unity 7.8 (Unite Pure Wayland) — 100% Pure-Wayland Rust Compositor (`unite`)
+# Drives GPU/KMS + libinput + DMA-BUF natively in Rust with 100% Unity 7.8 + MUA UI
+# (Top/Bottom Panel + Weather + Peek, Left/Right/Bottom Launcher & Compact Dock,
+# Classic & Horizontal Metro Dash, Live Info Hub, HUD, Expo) — zero Xorg, zero XWayland shell!
+set -euo pipefail
+
+PREFIX="/opt/unity-7.8"
+
+export PATH="${PREFIX}/bin:${PATH}"
+export LD_LIBRARY_PATH="${PREFIX}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+export XDG_DATA_DIRS="${PREFIX}/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+export XDG_CONFIG_DIRS="${PREFIX}/etc/xdg:${XDG_CONFIG_DIRS:-/etc/xdg}"
+export XDG_SESSION_TYPE="wayland"
+export XDG_CURRENT_DESKTOP="Unity:Unity78:Unite:ubuntu"
+export DESKTOP_SESSION="unity-7.8-unite"
+export GDK_BACKEND="wayland,x11"
+export QT_QPA_PLATFORM="wayland;xcb"
+export MOZ_ENABLE_WAYLAND="1"
+export ELECTRON_OZONE_PLATFORM_HINT="auto"
+export SDL_VIDEODRIVER="wayland,x11"
+export UNITY_78_WAYLAND=1
+export UNITY_78_UNITE=1
+export SUDO_ASKPASS="${PREFIX}/bin/unity-askpass"
+export SSH_ASKPASS="${PREFIX}/bin/unity-askpass"
+export RUST_LOG="${RUST_LOG:-info}"
+
+exec "${PREFIX}/bin/unite" --drm --native-shell

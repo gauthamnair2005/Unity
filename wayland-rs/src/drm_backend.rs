@@ -219,7 +219,7 @@ pub fn spawn_host_xwayland(
     Ok((child, xauth))
 }
 
-pub fn run_drm(host_unity: bool) -> anyhow::Result<()> {
+pub fn run_drm(host_unity: bool, greeter_cmd: Option<String>) -> anyhow::Result<()> {
     let mut event_loop: EventLoop<UnityState> = EventLoop::try_new()?;
     let loop_handle = event_loop.handle();
 
@@ -275,7 +275,9 @@ pub fn run_drm(host_unity: bool) -> anyhow::Result<()> {
 
     let mut display: Display<UnityState> = Display::new()?;
     let mut state = UnityState::new(&mut display, w, h)?;
-    state.host_unity_mode = host_unity;
+    let is_greeter = greeter_cmd.is_some();
+    state.host_unity_mode = host_unity && !is_greeter;
+    state.greeter_mode = is_greeter;
 
     // Bind hardware EGL & DMA-BUF v4 default feedback (with GPU render node)
     // so GLAMOR Xwayland & Mesa Wayland clients initialize full hardware GPU acceleration!
@@ -440,11 +442,26 @@ pub fn run_drm(host_unity: bool) -> anyhow::Result<()> {
     let mut xwayland_child: Option<Child> = None;
     let mut xauth_path: Option<String> = None;
     let mut unity_session_child: Option<Child> = None;
+    let mut greeter_child: Option<Child> = None;
     let mut x_disp_num: u32 = 0;
     let mut session_launched = false;
     let xw_launch_time = Instant::now();
 
-    if host_unity {
+    if let Some(ref gcmd) = greeter_cmd {
+        tracing::info!("Unite pure-Wayland Greeter mode: spawning `{gcmd}` on WAYLAND_DISPLAY={sock_name}");
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg(gcmd)
+            .env("WAYLAND_DISPLAY", &sock_name)
+            .env("XDG_SESSION_TYPE", "wayland")
+            .env("GDK_BACKEND", "wayland")
+            .env("QT_QPA_PLATFORM", "wayland")
+            .env("XCURSOR_THEME", "DMZ-White")
+            .env("XCURSOR_SIZE", "24")
+            .env_remove("DISPLAY")
+            .env_remove("XAUTHORITY");
+        greeter_child = Some(cmd.spawn()?);
+    } else if host_unity {
         x_disp_num = pick_free_x_display();
         state.hosted_x_display = Some(format!(":{x_disp_num}"));
         let (ch, xp) = spawn_host_xwayland(&sock_name, x_disp_num, w, h)?;
@@ -454,8 +471,19 @@ pub fn run_drm(host_unity: bool) -> anyhow::Result<()> {
     } else {
         spawn_detached("/opt/unity-7.8/libexec/unity-78-scope-daemon");
         spawn_detached("/opt/unity-7.8/libexec/unity-78-music-player");
+        spawn_detached("/opt/unity-7.8/libexec/unity-78-settings-daemon");
+        spawn_detached("/opt/unity-7.8/libexec/unity-polkit-agent");
         let _ = Command::new("dbus-update-activation-environment")
-            .args(["--systemd", "WAYLAND_DISPLAY", "XDG_SESSION_TYPE", "GDK_BACKEND", "QT_QPA_PLATFORM"])
+            .args([
+                "--systemd",
+                "WAYLAND_DISPLAY",
+                "XDG_SESSION_TYPE",
+                "XDG_CURRENT_DESKTOP",
+                "GDK_BACKEND",
+                "QT_QPA_PLATFORM",
+                "MOZ_ENABLE_WAYLAND",
+                "ELECTRON_OZONE_PLATFORM_HINT",
+            ])
             .spawn();
     }
 
@@ -467,7 +495,7 @@ pub fn run_drm(host_unity: bool) -> anyhow::Result<()> {
         }
 
         // Launch REAL /opt/unity-7.8/bin/unity-7.8-session as soon as GLAMOR Xwayland socket is up!
-        if host_unity && !session_launched {
+        if state.host_unity_mode && !session_launched {
             let xs_path = format!("/tmp/.X11-unix/X{x_disp_num}");
             if Path::new(&xs_path).exists() && xw_launch_time.elapsed() >= Duration::from_millis(300) {
                 session_launched = true;
@@ -502,10 +530,18 @@ pub fn run_drm(host_unity: bool) -> anyhow::Result<()> {
             }
         }
 
+        // Exit compositor cleanly when Union Greeter finishes authentication!
+        if let Some(ref mut gch) = greeter_child {
+            if let Ok(Some(st)) = gch.try_wait() {
+                tracing::info!("Union Greeter exited ({st}) — shutting down Unite greeter compositor.");
+                state.running = false;
+            }
+        }
+
         // Exit compositor cleanly when user clicks Log Out in real Unity 7.8 top bar!
         if let Some(ref mut ch) = unity_session_child {
             if let Ok(Some(_)) = ch.try_wait() {
-                tracing::info!("Hosted Unity 7.8 session exited — shutting down Rust Wayland compositor.");
+                tracing::info!("Hosted Unity 7.8 session exited — shutting down Unite Wayland compositor.");
                 state.running = false;
             }
         }
@@ -609,11 +645,14 @@ pub fn run_drm(host_unity: bool) -> anyhow::Result<()> {
     }
 
     prefs_running.store(false, Ordering::SeqCst);
-    // Stop unity-78-session.target cleanly BEFORE killing Xwayland so X11 services
-    // (unity-settings-daemon, panel-service, indicators) don't crash-loop into start-limit-hit!
-    let _ = Command::new("systemctl")
-        .args(["--user", "stop", "unity-78-session.target", "graphical-session.target"])
-        .status();
+    if !is_greeter {
+        let _ = Command::new("systemctl")
+            .args(["--user", "stop", "unity-78-session.target", "graphical-session.target"])
+            .status();
+    }
+    if let Some(mut gch) = greeter_child {
+        let _ = gch.kill();
+    }
     if let Some(mut ch) = unity_session_child {
         let _ = ch.kill();
     }

@@ -16,14 +16,16 @@ use std::process::Child;
 use std::sync::Arc;
 use std::time::Duration;
 
-pub fn run_winit(host_unity: bool) -> anyhow::Result<()> {
+pub fn run_winit(host_unity: bool, greeter_cmd: Option<String>) -> anyhow::Result<()> {
     let (mut backend, mut winit_loop) = winit::init::<GlesRenderer>()
         .map_err(|e| anyhow::anyhow!("Winit init failed: {e:?}"))?;
 
     let init_size = backend.window_size();
     let mut display: Display<UnityState> = Display::new()?;
     let mut state = UnityState::new(&mut display, init_size.w, init_size.h)?;
-    state.host_unity_mode = host_unity;
+    let is_greeter = greeter_cmd.is_some();
+    state.host_unity_mode = host_unity && !is_greeter;
+    state.greeter_mode = is_greeter;
 
     // Bind hardware EGL & DMA-BUF v4 default feedback (with GPU render node) for GLAMOR Xwayland
     {
@@ -80,7 +82,20 @@ pub fn run_winit(host_unity: bool) -> anyhow::Result<()> {
 
     let mut xwayland_child: Option<Child> = None;
     let mut xauth_path: Option<String> = None;
-    if host_unity {
+    let mut greeter_child: Option<Child> = None;
+    if let Some(ref gcmd) = greeter_cmd {
+        tracing::info!("Unite nested greeter mode: spawning `{gcmd}` on WAYLAND_DISPLAY={sock_name}");
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg(gcmd)
+            .env("WAYLAND_DISPLAY", &sock_name)
+            .env("XDG_SESSION_TYPE", "wayland")
+            .env("GDK_BACKEND", "wayland")
+            .env("QT_QPA_PLATFORM", "wayland")
+            .env_remove("DISPLAY")
+            .env_remove("XAUTHORITY");
+        greeter_child = Some(cmd.spawn()?);
+    } else if host_unity {
         let dn = pick_free_x_display();
         state.hosted_x_display = Some(format!(":{dn}"));
         let (ch, xp) = spawn_host_xwayland(&sock_name, dn, init_size.w, init_size.h)?;
@@ -112,6 +127,12 @@ pub fn run_winit(host_unity: bool) -> anyhow::Result<()> {
             _ => {}
         });
 
+        if let Some(ref mut gch) = greeter_child {
+            if let Ok(Some(_)) = gch.try_wait() {
+                state.running = false;
+            }
+        }
+
         state.tick_periodic();
 
         {
@@ -133,6 +154,9 @@ pub fn run_winit(host_unity: bool) -> anyhow::Result<()> {
         std::thread::sleep(Duration::from_millis(16));
     }
 
+    if let Some(mut gch) = greeter_child {
+        let _ = gch.kill();
+    }
     if let Some(mut ch) = xwayland_child {
         let _ = ch.kill();
     }

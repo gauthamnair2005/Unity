@@ -68,6 +68,74 @@ pub struct DashSection {
     pub items: Vec<ScopeItem>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LauncherPos {
+    Left,
+    Bottom,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelPos {
+    Top,
+    Bottom,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DashLayoutMode {
+    Classic,
+    Metro,
+}
+
+#[derive(Clone, Debug)]
+pub struct ShellPrefs {
+    pub launcher_pos: LauncherPos,
+    pub launcher_dock_mode: bool,
+    pub launcher_glass_tiles: bool,
+    pub panel_pos: PanelPos,
+    pub dash_layout_mode: DashLayoutMode,
+    pub dash_metro_info_tiles: bool,
+    pub show_panel_weather: bool,
+    pub accent_rgb: (f64, f64, f64),
+    pub accent_mode_chameleon: bool,
+}
+
+impl Default for ShellPrefs {
+    fn default() -> Self {
+        Self {
+            launcher_pos: LauncherPos::Left,
+            launcher_dock_mode: false,
+            launcher_glass_tiles: false,
+            panel_pos: PanelPos::Top,
+            dash_layout_mode: DashLayoutMode::Classic,
+            dash_metro_info_tiles: true,
+            show_panel_weather: true,
+            accent_rgb: (0xDD as f64 / 255.0, 0x48 as f64 / 255.0, 0x14 as f64 / 255.0),
+            accent_mode_chameleon: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct WeatherInfo {
+    pub temp_text: String,
+    pub condition: String,
+    pub location: String,
+    pub glyph: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SystemTelemetry {
+    pub cpu_pct: f64,
+    pub ram_pct: f64,
+    pub ram_used_gb: f64,
+    pub ram_total_gb: f64,
+    pub bat_pct: Option<i32>,
+    pub bat_status: String,
+    pub prev_cpu_total: u64,
+    pub prev_cpu_idle: u64,
+}
+
 pub struct UnityAssets {
     // Real Unity 7.8 Launcher squircle layers
     pub sq_shadow: Option<ImageSurface>,
@@ -75,7 +143,9 @@ pub struct UnityAssets {
     pub sq_shine: Option<ImageSurface>,
     pub sq_edge: Option<ImageSurface>,
     pub sq_glow: Option<ImageSurface>,
+    #[allow(dead_code)]
     pub pip_running: Option<ImageSurface>,
+    #[allow(dead_code)]
     pub arrow_active: Option<ImageSurface>,
 
     // Real Unity 7.8 Dash layers
@@ -102,10 +172,15 @@ pub struct UnityAssets {
     pub ind_vol: Option<ImageSurface>,
     pub ind_session: Option<ImageSurface>,
 
-    // Dynamic wallpaper & chameleon color
+    // Dynamic wallpaper, chameleon color, live shell preferences & telemetry
     pub wallpaper_path: String,
     pub wallpaper: Option<ImageSurface>,
+    pub raw_wallpaper_rgb: (f64, f64, f64),
     pub chameleon: (f64, f64, f64),
+    pub prefs: ShellPrefs,
+    pub weather: Option<WeatherInfo>,
+    pub telemetry: SystemTelemetry,
+    pub host_os_title: String,
 
     // Launcher favorites & app index
     pub launcher_tiles: Vec<LauncherTile>,
@@ -211,9 +286,9 @@ pub fn resolve_icon_path(name: &str, prefer_panel: bool) -> Option<String> {
     }
 
     let themes: &[&str] = if prefer_panel {
-        &["ubuntu-mono-dark", "Humanity-Dark", "Yaru", "Adwaita", "hicolor"]
+        &["ubuntu-mono-dark", "Unity-Mono-Flat", "Humanity-Dark", "Yaru", "Adwaita", "hicolor"]
     } else {
-        &["Humanity", "Yaru", "ubuntu-mono-dark", "Adwaita", "hicolor"]
+        &["Unity-Mono-Flat", "Humanity", "Yaru", "ubuntu-mono-dark", "Adwaita", "hicolor"]
     };
     let sizes: &[&str] = if prefer_panel {
         &["22", "24", "16", "scalable", "22x22", "24x24", "16x16"]
@@ -600,7 +675,12 @@ impl UnityAssets {
             .collect();
 
         let wp_path = read_wallpaper_path();
-        let (wallpaper, chameleon) = Self::load_wallpaper_and_chameleon(&wp_path);
+        let (wallpaper, raw_rgb, chameleon) = Self::load_wallpaper_and_chameleon(&wp_path);
+        let prefs = read_shell_prefs(raw_rgb);
+        let weather = read_weather_cache();
+        let mut telemetry = SystemTelemetry::default();
+        telemetry.refresh();
+        let host_os_title = read_host_os_desktop_title();
         let (launcher_tiles, trash_tile) = load_launcher_tiles();
         let apps_index = load_all_apps();
 
@@ -646,7 +726,12 @@ impl UnityAssets {
 
             wallpaper_path: wp_path,
             wallpaper,
+            raw_wallpaper_rgb: raw_rgb,
             chameleon,
+            prefs,
+            weather,
+            telemetry,
+            host_os_title,
             launcher_tiles,
             trash_tile,
             apps_index,
@@ -654,27 +739,36 @@ impl UnityAssets {
         }
     }
 
-    fn load_wallpaper_and_chameleon(path: &str) -> (Option<ImageSurface>, (f64, f64, f64)) {
+    fn load_wallpaper_and_chameleon(path: &str) -> (Option<ImageSurface>, (f64, f64, f64), (f64, f64, f64)) {
         if !path.is_empty() && Path::new(path).is_file() {
             if let Ok(pb) = Pixbuf::from_file(path) {
-                let (r, g, b) = compute_pixbuf_avg_color(&pb, (0.38, 0.08, 0.34));
-                let cham = (r * 0.50 + 0.04, g * 0.44 + 0.02, b * 0.52 + 0.05);
-                return (pixbuf_to_surface(&pb), cham);
+                let raw = compute_pixbuf_avg_color(&pb, (0.38, 0.08, 0.34));
+                let cham = (raw.0 * 0.50 + 0.04, raw.1 * 0.44 + 0.02, raw.2 * 0.52 + 0.05);
+                return (pixbuf_to_surface(&pb), raw, cham);
             }
         }
-        (None, (0.38, 0.06, 0.33))
+        let raw = (0.38, 0.08, 0.34);
+        (None, raw, (0.38, 0.06, 0.33))
     }
 
     pub fn reload_wallpaper_if_changed(&mut self) -> bool {
         let next = read_wallpaper_path();
         if next != self.wallpaper_path {
             self.wallpaper_path = next.clone();
-            let (wp, cham) = Self::load_wallpaper_and_chameleon(&next);
+            let (wp, raw, cham) = Self::load_wallpaper_and_chameleon(&next);
             self.wallpaper = wp;
+            self.raw_wallpaper_rgb = raw;
             self.chameleon = cham;
+            self.prefs = read_shell_prefs(self.raw_wallpaper_rgb);
             return true;
         }
         false
+    }
+
+    pub fn reload_live_state(&mut self) {
+        self.prefs = read_shell_prefs(self.raw_wallpaper_rgb);
+        self.weather = read_weather_cache();
+        self.telemetry.refresh();
     }
 
     pub fn get_icon(&mut self, name: &str, size: i32) -> Option<&ImageSurface> {
@@ -823,4 +917,274 @@ pub fn set_volume_pct(pct: i32) {
     let _ = Command::new("pactl")
         .args(["set-sink-volume", "@DEFAULT_SINK@", &format!("{}%", pct.clamp(0, 120))])
         .spawn();
+}
+
+fn rgb_to_hsv(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    let maxc = r.max(g).max(b);
+    let minc = r.min(g).min(b);
+    let v = maxc;
+    if (maxc - minc).abs() < 1e-12 {
+        return (0.0, 0.0, v);
+    }
+    let s = (maxc - minc) / maxc;
+    let rc = (maxc - r) / (maxc - minc);
+    let gc = (maxc - g) / (maxc - minc);
+    let bc = (maxc - b) / (maxc - minc);
+    let mut h = if (r - maxc).abs() < 1e-12 {
+        bc - gc
+    } else if (g - maxc).abs() < 1e-12 {
+        2.0 + rc - bc
+    } else {
+        4.0 + gc - rc
+    };
+    h = (h / 6.0).rem_euclid(1.0);
+    (h, s, v)
+}
+
+fn hsv_to_rgb(h: f64, s: f64, v: f64) -> (f64, f64, f64) {
+    if s <= 0.0 {
+        return (v, v, v);
+    }
+    let h6 = h.rem_euclid(1.0) * 6.0;
+    let i = h6.floor() as i32;
+    let f = h6 - i as f64;
+    let p = v * (1.0 - s);
+    let q = v * (1.0 - s * f);
+    let t = v * (1.0 - s * (1.0 - f));
+    match i % 6 {
+        0 => (v, t, p),
+        1 => (q, v, p),
+        2 => (p, v, t),
+        3 => (p, q, v),
+        4 => (t, p, v),
+        _ => (v, p, q),
+    }
+}
+
+fn parse_hex_rgb(hex: &str) -> Option<(f64, f64, f64)> {
+    let s = hex.trim().trim_start_matches('#');
+    let exp: String = if s.len() == 3 {
+        s.chars().flat_map(|c| [c, c]).collect()
+    } else {
+        s.to_string()
+    };
+    if exp.len() == 6 {
+        let r = u8::from_str_radix(&exp[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&exp[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&exp[4..6], 16).ok()?;
+        return Some((r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0));
+    }
+    None
+}
+
+pub fn compute_chameleon_accent((r, g, b): (f64, f64, f64)) -> (f64, f64, f64) {
+    let (h, s, v) = rgb_to_hsv(r, g, b);
+    if s < 0.08 {
+        return (0x4A as f64 / 255.0, 0x90 as f64 / 255.0, 0xD9 as f64 / 255.0);
+    }
+    let acc_s = (s * 1.15).clamp(0.60, 0.86);
+    let acc_v = (v * 1.65).clamp(0.74, 0.88);
+    hsv_to_rgb(h, acc_s, acc_v)
+}
+
+pub fn read_host_os_desktop_title() -> String {
+    if let Ok(txt) = fs::read_to_string("/etc/os-release") {
+        for line in txt.lines() {
+            if let Some(v) = line.strip_prefix("NAME=") {
+                let clean = v.trim().trim_matches('"').trim_matches('\'');
+                if !clean.is_empty() {
+                    return format!("{clean} Desktop");
+                }
+            }
+        }
+    }
+    "Unity 7.8 Desktop".to_string()
+}
+
+pub fn read_shell_prefs(raw_wp_rgb: (f64, f64, f64)) -> ShellPrefs {
+    let mut p = ShellPrefs::default();
+
+    // 1. Read ~/.config/unity-7.8/tweak.json (shared with Unity Control Center & MUA apps)
+    let home = std::env::var("HOME").unwrap_or_default();
+    let cfg_path = format!("{home}/.config/unity-7.8/tweak.json");
+    if let Ok(raw) = fs::read_to_string(&cfg_path) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(obj) = val.as_object() {
+                if let Some(m) = obj.get("accent_mode").and_then(|v| v.as_str()) {
+                    if m.eq_ignore_ascii_case("chameleon") {
+                        p.accent_mode_chameleon = true;
+                        p.accent_rgb = compute_chameleon_accent(raw_wp_rgb);
+                    }
+                }
+                if !p.accent_mode_chameleon {
+                    if let Some(c) = obj.get("accent_color").and_then(|v| v.as_str()) {
+                        if let Some(rgb) = parse_hex_rgb(c) {
+                            p.accent_rgb = rgb;
+                        }
+                    }
+                }
+                if let Some(v) = obj.get("launcher_glass_tiles").and_then(|v| v.as_bool()) {
+                    p.launcher_glass_tiles = v;
+                }
+                if let Some(v) = obj.get("launcher_dock_mode").and_then(|v| v.as_bool()) {
+                    p.launcher_dock_mode = v;
+                }
+                if let Some(v) = obj.get("panel_weather_enabled").and_then(|v| v.as_bool()) {
+                    p.show_panel_weather = v;
+                }
+                if let Some(v) = obj.get("launcher_position").and_then(|v| v.as_str()) {
+                    match v.to_lowercase().as_str() {
+                        "bottom" => p.launcher_pos = LauncherPos::Bottom,
+                        "right" => p.launcher_pos = LauncherPos::Right,
+                        _ => p.launcher_pos = LauncherPos::Left,
+                    }
+                }
+                if let Some(v) = obj.get("panel_position").and_then(|v| v.as_str()) {
+                    if v.eq_ignore_ascii_case("bottom") {
+                        p.panel_pos = PanelPos::Bottom;
+                    }
+                }
+                if let Some(v) = obj.get("dash_layout_mode").and_then(|v| v.as_str()) {
+                    if v.eq_ignore_ascii_case("metro") {
+                        p.dash_layout_mode = DashLayoutMode::Metro;
+                    }
+                }
+                if let Some(v) = obj.get("dash_metro_info_tiles").and_then(|v| v.as_bool()) {
+                    p.dash_metro_info_tiles = v;
+                }
+            }
+        }
+    }
+
+    // 2. Live GSettings overrides (matches Unity 7.8 C++ schemas)
+    let lpos = read_gsettings_string("com.canonical.Unity.Launcher", "launcher-position");
+    match lpos.to_lowercase().as_str() {
+        "bottom" => p.launcher_pos = LauncherPos::Bottom,
+        "right" => p.launcher_pos = LauncherPos::Right,
+        "left" => p.launcher_pos = LauncherPos::Left,
+        _ => {}
+    }
+    let dock = read_gsettings_string("com.canonical.Unity.Launcher", "launcher-dock-mode");
+    if dock == "true" {
+        p.launcher_dock_mode = true;
+    } else if dock == "false" {
+        p.launcher_dock_mode = false;
+    }
+    let ppos = read_gsettings_string("com.canonical.Unity.Panel", "panel-position");
+    if ppos.eq_ignore_ascii_case("bottom") {
+        p.panel_pos = PanelPos::Bottom;
+    } else if ppos.eq_ignore_ascii_case("top") {
+        p.panel_pos = PanelPos::Top;
+    }
+    let dmode = read_gsettings_string("com.canonical.Unity.Dash", "layout-mode");
+    if dmode.eq_ignore_ascii_case("metro") {
+        p.dash_layout_mode = DashLayoutMode::Metro;
+    } else if dmode.eq_ignore_ascii_case("classic") {
+        p.dash_layout_mode = DashLayoutMode::Classic;
+    }
+    let minfo = read_gsettings_string("com.canonical.Unity.Dash", "metro-live-info-tiles");
+    if minfo == "true" {
+        p.dash_metro_info_tiles = true;
+    } else if minfo == "false" {
+        p.dash_metro_info_tiles = false;
+    }
+
+    p
+}
+
+pub fn read_weather_cache() -> Option<WeatherInfo> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let path = format!("{home}/.cache/unity-7.8/weather-cache.json");
+    let raw = fs::read_to_string(&path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let temp = val
+        .get("temp_c")
+        .or_else(|| val.get("temperature"))
+        .and_then(|v| v.as_f64())
+        .map(|t| format!("{}°C", t.round() as i32))
+        .or_else(|| val.get("temp_str").and_then(|v| v.as_str()).map(|s| s.to_string()))?;
+    let cond = val
+        .get("condition")
+        .or_else(|| val.get("description"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("Clear")
+        .to_string();
+    let loc = val
+        .get("location")
+        .or_else(|| val.get("city"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("Local")
+        .to_string();
+    let lc = cond.to_lowercase();
+    let glyph = if lc.contains("rain") || lc.contains("drizzle") {
+        "🌧"
+    } else if lc.contains("storm") || lc.contains("thunder") {
+        "⛈"
+    } else if lc.contains("snow") {
+        "❄"
+    } else if lc.contains("cloud") || lc.contains("overcast") {
+        "☁"
+    } else if lc.contains("fog") || lc.contains("mist") {
+        "🌫"
+    } else {
+        "☀"
+    }
+    .to_string();
+    Some(WeatherInfo {
+        temp_text: temp,
+        condition: cond,
+        location: loc,
+        glyph,
+    })
+}
+
+impl SystemTelemetry {
+    pub fn refresh(&mut self) {
+        // CPU usage from /proc/stat
+        if let Ok(stat) = fs::read_to_string("/proc/stat") {
+            if let Some(first) = stat.lines().next() {
+                let nums: Vec<u64> = first
+                    .split_whitespace()
+                    .skip(1)
+                    .filter_map(|s| s.parse::<u64>().ok())
+                    .collect();
+                if nums.len() >= 4 {
+                    let idle = nums[3] + nums.get(4).copied().unwrap_or(0);
+                    let total: u64 = nums.iter().sum();
+                    if self.prev_cpu_total > 0 && total > self.prev_cpu_total {
+                        let dt = (total - self.prev_cpu_total) as f64;
+                        let di = idle.saturating_sub(self.prev_cpu_idle) as f64;
+                        self.cpu_pct = ((1.0 - di / dt) * 100.0).clamp(0.0, 100.0);
+                    }
+                    self.prev_cpu_total = total;
+                    self.prev_cpu_idle = idle;
+                }
+            }
+        }
+        // Memory usage from /proc/meminfo
+        if let Ok(mem) = fs::read_to_string("/proc/meminfo") {
+            let (mut total_kb, mut avail_kb) = (0u64, 0u64);
+            for line in mem.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:") {
+                    total_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                    avail_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                }
+            }
+            if total_kb > 0 {
+                let used_kb = total_kb.saturating_sub(avail_kb);
+                self.ram_pct = (used_kb as f64 / total_kb as f64 * 100.0).clamp(0.0, 100.0);
+                self.ram_used_gb = used_kb as f64 / (1024.0 * 1024.0);
+                self.ram_total_gb = total_kb as f64 / (1024.0 * 1024.0);
+            }
+        }
+        // Battery
+        if let Some((cap, st)) = read_battery() {
+            self.bat_pct = Some(cap);
+            self.bat_status = st;
+        } else {
+            self.bat_pct = None;
+            self.bat_status = "AC Power".to_string();
+        }
+    }
 }

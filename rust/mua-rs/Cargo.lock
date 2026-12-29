@@ -768,6 +768,37 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
+name = "union-ctl"
+version = "7.8.1"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "union-dm"
+version = "7.8.1"
+dependencies = [
+ "libloading",
+ "serde_json",
+]
+
+[[package]]
+name = "union-greeter"
+version = "7.8.1"
+dependencies = [
+ "cairo-rs",
+ "gdk",
+ "gdk-pixbuf",
+ "gio",
+ "glib",
+ "gtk",
+ "mua-chameleon",
+ "mua-theme",
+ "pango",
+ "serde_json",
+]
+
+[[package]]
 name = "unity-clock"
 version = "0.1.0"
 dependencies = [

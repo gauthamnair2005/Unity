@@ -5,11 +5,11 @@
 
 use crate::assets::{
     query_scope_daemon, running_comm_set, search_local_files, set_backlight_pct, set_volume_pct,
-    spawn_detached, DashSection, ScopeItem, TileKind, UnityAssets,
+    spawn_detached, DashLayoutMode, DashSection, ScopeItem, TileKind, UnityAssets,
 };
 use crate::ui::{
-    render_shell_overlay, render_wallpaper_buffer, render_window_frame, IndicatorMenu, UiHitAction,
-    UiShellState, BORDER_W, LAUNCHER_W, PANEL_H, TITLEBAR_H,
+    render_shell_overlay, render_wallpaper_buffer, render_window_frame, work_area, IndicatorMenu,
+    UiHitAction, UiShellState, BORDER_W, TITLEBAR_H,
 };
 use cairo::{Context, Format, ImageSurface};
 use smithay::backend::allocator::dmabuf::Dmabuf;
@@ -125,8 +125,10 @@ pub struct UnityState {
     pub popups: PopupManager,
 
     // Host-Unity mode: hosts REAL unmodified /opt/unity-7.8 (Compiz/Nux/Panel/Indicators/HUD/Dash)
-    // inside hardware-accelerated fullscreen GLAMOR Xwayland on top of our Rust Wayland compositor!
+    // inside hardware-accelerated fullscreen GLAMOR Xwayland on top of Unite!
     pub host_unity_mode: bool,
+    // Pure-Wayland Union Greeter mode: hosts fullscreen `union-greeter` directly on Unite with zero shell chrome!
+    pub greeter_mode: bool,
     pub hosted_x_display: Option<String>,
     pub hosted_x_auth: Option<String>,
     pub host_xwl_has_pointer: bool,
@@ -218,6 +220,7 @@ impl UnityState {
 
         let assets = UnityAssets::load();
         let mut ui = UiShellState::default();
+        ui.active_title = assets.host_os_title.clone();
         ui.running_bins = running_comm_set();
 
         let mut state = Self {
@@ -236,6 +239,7 @@ impl UnityState {
             data_device_state,
             popups: PopupManager::default(),
             host_unity_mode: false,
+            greeter_mode: false,
             hosted_x_display: None,
             hosted_x_auth: None,
             host_xwl_has_pointer: false,
@@ -354,11 +358,14 @@ impl UnityState {
 
         if self.last_status_tick.elapsed() >= Duration::from_secs(2) {
             self.last_status_tick = Instant::now();
-            self.ui.running_bins = running_comm_set();
-            if self.assets.reload_wallpaper_if_changed() {
-                self.wallpaper_dirty = true;
+            if !self.host_unity_mode && !self.greeter_mode {
+                self.ui.running_bins = running_comm_set();
+                if self.assets.reload_wallpaper_if_changed() {
+                    self.wallpaper_dirty = true;
+                }
+                self.assets.reload_live_state();
+                self.overlay_dirty = true;
             }
-            self.overlay_dirty = true;
         }
     }
 
@@ -394,9 +401,9 @@ impl UnityState {
 
     /// Builds the full layered Unity 7.8.1 frame for Smithay's GLES2 renderer (top-to-bottom).
     pub fn build_render_elements(&mut self, renderer: &mut GlesRenderer) -> Vec<UnityRenderElement> {
-        // In --host-unity mode, render the cursor on top and the hardware-accelerated fullscreen
-        // Xwayland surface directly at (0,0) with zero custom chrome — 100% real Unity 7.8 C++ UI!
-        if self.host_unity_mode {
+        // In --host-unity or --greeter-cmd (Union) mode, render the cursor on top and the
+        // hardware-accelerated fullscreen Wayland/Xwayland surface directly at (0,0) with zero shell chrome!
+        if self.host_unity_mode || self.greeter_mode {
             let mut elems: Vec<UnityRenderElement> = Vec::new();
 
             // 1. Topmost layer: Xwayland cursor surface (arrow, I-beam, resize, hand, etc.)
@@ -522,7 +529,8 @@ impl UnityState {
                 if desktop != self.ui.current_desktop || minimized {
                     continue;
                 }
-                let loc = self.space.element_location(&win).unwrap_or((LAUNCHER_W + 60, PANEL_H + 50).into());
+                let (wax, way, _, _) = work_area(&self.assets.prefs, self.screen_size.w, self.screen_size.h);
+                let loc = self.space.element_location(&win).unwrap_or((wax + 60, way + 50).into());
                 let geo = win.geometry();
                 let cw = geo.size.w.max(200);
                 let ch = geo.size.h.max(120);
@@ -658,7 +666,7 @@ impl UnityState {
         if let Some(w) = top {
             self.ui.active_title = Self::window_title(&w);
         } else {
-            self.ui.active_title = "Ubuntu Desktop".to_string();
+            self.ui.active_title = self.assets.host_os_title.clone();
         }
     }
 
@@ -857,7 +865,7 @@ impl UnityState {
                 let state = event.state();
 
                 if let Some(kb) = self.seat.get_keyboard() {
-                    let host_mode = self.host_unity_mode;
+                    let passthrough_mode = self.host_unity_mode || self.greeter_mode;
                     let mut intercept_action: Option<String> = None;
                     let mut typed_char: Option<char> = None;
                     let mut is_backspace = false;
@@ -913,15 +921,24 @@ impl UnityState {
                                 spawn_detached(&format!("/opt/unity-7.8/libexec/unity-78-media-keys {}", mact));
                                 return FilterResult::Intercept(());
                             }
-                            // In --host-unity mode, forward ALL other keys (Super, Alt, HUD, Dash, shortcuts,
-                            // plus Super+V / Super+. / Fn-Lock F-row handled cleanly inside X11)
-                            // directly to the real Unity 7.8 Compiz + Nux session!
-                            if host_mode {
+                            // In --host-unity or --greeter-cmd mode, forward ALL other keys directly
+                            // to the fullscreen Unity / Union Greeter surface!
+                            if passthrough_mode {
                                 return FilterResult::Forward;
                             }
                             // Super_L toggles Dash
                             if sym == Keysym::Super_L {
                                 intercept_action = Some("toggle-dash".into());
+                                return FilterResult::Intercept(());
+                            }
+                            // Super+R opens native Rust MUA Run Command dialog (`unity-run`)
+                            if mods.logo && sym == Keysym::r {
+                                intercept_action = Some("run-dialog".into());
+                                return FilterResult::Intercept(());
+                            }
+                            // Super+L locks the screen
+                            if mods.logo && sym == Keysym::l {
+                                intercept_action = Some("lock-screen".into());
                                 return FilterResult::Intercept(());
                             }
                             // Alt+Space or Super+H toggles HUD
@@ -1069,7 +1086,7 @@ impl UnityState {
                     self.active_drag = None;
                 }
 
-                if st == ButtonState::Pressed && btn == 0x110 && !self.host_unity_mode {
+                if st == ButtonState::Pressed && btn == 0x110 && !self.host_unity_mode && !self.greeter_mode {
                     // 1. Check Unity Shell chrome hit regions first
                     if self.try_handle_shell_click(self.pointer_pos.x, self.pointer_pos.y) {
                         return;
@@ -1106,6 +1123,25 @@ impl UnityState {
                 }
             }
             InputEvent::PointerAxis { event, .. } => {
+                // In Pure-Wayland Metro Dash mode, mouse wheel / touchpad scrolls the Metro tiles horizontally!
+                if !self.host_unity_mode
+                    && !self.greeter_mode
+                    && self.ui.dash_open
+                    && self.assets.prefs.dash_layout_mode == DashLayoutMode::Metro
+                {
+                    let delta = event
+                        .amount(Axis::Horizontal)
+                        .filter(|v| v.abs() > 0.01)
+                        .or_else(|| event.amount(Axis::Vertical))
+                        .unwrap_or(0.0);
+                    if delta.abs() > 0.01 {
+                        let step = (delta * 6.0).round() as i32;
+                        self.ui.dash_scroll_x =
+                            (self.ui.dash_scroll_x + step).clamp(0, self.ui.dash_max_scroll_x);
+                        self.overlay_dirty = true;
+                        return;
+                    }
+                }
                 let source = event.source();
                 let mut frame = AxisFrame::new(Event::time_msec(&event)).source(source);
                 if let Some(v) = event.amount(Axis::Vertical) {
@@ -1192,17 +1228,15 @@ impl UnityState {
     fn update_pointer(&mut self, x: f64, y: f64, time: u32) {
         self.pointer_pos = (x, y).into();
 
-        if self.host_unity_mode {
+        if self.host_unity_mode || self.greeter_mode {
             let serial = SERIAL_COUNTER.next_serial();
             // Always deliver pointer enter/motion/button directly to the fullscreen Xwayland
-            // surface at (0, 0) — never let bbox/input-region mismatches drop clicks!
+            // or Union Greeter surface at (0, 0) — never let bbox/input-region mismatches drop clicks!
             let under = self.space.elements().last().and_then(|win| {
                 win.toplevel()
                     .map(|t| (t.wl_surface().clone(), Point::<f64, Logical>::from((0.0, 0.0))))
             });
             if let Some(ptr) = self.seat.get_pointer() {
-                // If Xwayland bound wl_pointer AFTER initial focus was set, force a clean leave+enter
-                // so wl_pointer.enter is guaranteed to be sent over the wire to Xwayland!
                 if self.host_pointer_reenter && under.is_some() {
                     self.host_pointer_reenter = false;
                     ptr.motion(self, None, &MotionEvent { location: self.pointer_pos, serial: SERIAL_COUNTER.next_serial(), time });
@@ -1214,16 +1248,14 @@ impl UnityState {
             return;
         }
 
-        // Update Launcher hover tooltip
+        // Update Launcher hover tooltip across Left/Right/Bottom/Dock hit rects
         let mut next_hov = None;
-        if x < LAUNCHER_W as f64 && y >= PANEL_H as f64 {
-            for r in &self.ui.hit_rects {
-                if r.contains(x, y) {
-                    match r.action {
-                        UiHitAction::LauncherTile(i) => next_hov = Some(i as i32),
-                        UiHitAction::LauncherTrash => next_hov = Some(-2),
-                        _ => {}
-                    }
+        for r in &self.ui.hit_rects {
+            if r.contains(x, y) {
+                match r.action {
+                    UiHitAction::LauncherTile(i) => next_hov = Some(i as i32),
+                    UiHitAction::LauncherTrash => next_hov = Some(-2),
+                    _ => {}
                 }
             }
         }
@@ -1234,10 +1266,11 @@ impl UnityState {
 
         // Window dragging via Ambiance titlebar
         if let Some(ref drag) = self.active_drag {
+            let (wax, way, _, _) = work_area(&self.assets.prefs, self.screen_size.w, self.screen_size.h);
             let dx = (x - drag.start_pointer.x) as i32;
             let dy = (y - drag.start_pointer.y) as i32;
-            let nx = (drag.start_win_loc.x + dx).max(LAUNCHER_W + BORDER_W);
-            let ny = (drag.start_win_loc.y + dy).max(PANEL_H + TITLEBAR_H);
+            let nx = (drag.start_win_loc.x + dx).max(wax + BORDER_W);
+            let ny = (drag.start_win_loc.y + dy).max(way + TITLEBAR_H);
             self.space.map_element(drag.window.clone(), (nx, ny), false);
             return;
         }
@@ -1264,7 +1297,13 @@ impl UnityState {
     }
 
     fn surface_under(&self, pos: Point<f64, Logical>) -> Option<(WlSurface, Point<f64, Logical>)> {
-        if pos.x < LAUNCHER_W as f64 || pos.y < PANEL_H as f64 || self.show_desktop {
+        let (wax, way, waw, wah) = work_area(&self.assets.prefs, self.screen_size.w, self.screen_size.h);
+        if pos.x < wax as f64
+            || pos.x > (wax + waw) as f64
+            || pos.y < way as f64
+            || pos.y > (way + wah) as f64
+            || self.show_desktop
+        {
             return None;
         }
         for win in self.space.elements().rev() {
@@ -1340,6 +1379,39 @@ impl UnityState {
                     "gdbus call --session --dest org.mpris.MediaPlayer2.UnityDashMusic --object-path /org/mpris/MediaPlayer2 --method org.mpris.MediaPlayer2.Player.OpenUri '{}'",
                     uri.replace('\'', "'\\''")
                 ));
+            }
+            UiHitAction::DashScrollBy(delta) => {
+                self.ui.dash_scroll_x =
+                    (self.ui.dash_scroll_x + delta).clamp(0, self.ui.dash_max_scroll_x);
+                self.overlay_dirty = true;
+            }
+            UiHitAction::ToggleDashLayout => {
+                self.assets.prefs.dash_layout_mode = match self.assets.prefs.dash_layout_mode {
+                    DashLayoutMode::Classic => DashLayoutMode::Metro,
+                    DashLayoutMode::Metro => DashLayoutMode::Classic,
+                };
+                let mode_str = match self.assets.prefs.dash_layout_mode {
+                    DashLayoutMode::Classic => "classic",
+                    DashLayoutMode::Metro => "metro",
+                };
+                self.ui.dash_scroll_x = 0;
+                spawn_detached(&format!(
+                    "gsettings set com.canonical.Unity.Dash layout-mode '{mode_str}'"
+                ));
+                self.overlay_dirty = true;
+            }
+            UiHitAction::OpenCommand(cmd) => {
+                if self.ui.dash_open {
+                    self.toggle_dash();
+                }
+                self.ui.open_menu = IndicatorMenu::None;
+                spawn_detached(&cmd);
+                self.overlay_dirty = true;
+            }
+            UiHitAction::PeekDesktop => {
+                self.show_desktop = !self.show_desktop;
+                self.ui.open_menu = IndicatorMenu::None;
+                self.overlay_dirty = true;
             }
             UiHitAction::HudItem(idx) => {
                 if let Some((_, cmd)) = self.ui.hud_items.get(idx).cloned() {
@@ -1429,9 +1501,10 @@ impl UnityState {
 
     fn toggle_maximize_window(&mut self, win: &Window) {
         let wid = Self::window_id(win);
-        let work_w = self.screen_size.w - LAUNCHER_W - BORDER_W * 2;
-        let work_h = self.screen_size.h - PANEL_H - TITLEBAR_H - BORDER_W;
-        let cur_loc = self.space.element_location(win).unwrap_or((LAUNCHER_W + 40, PANEL_H + 40).into());
+        let (wax, way, waw, wah) = work_area(&self.assets.prefs, self.screen_size.w, self.screen_size.h);
+        let work_w = waw - BORDER_W * 2;
+        let work_h = wah - TITLEBAR_H - BORDER_W;
+        let cur_loc = self.space.element_location(win).unwrap_or((wax + 40, way + 40).into());
         let cur_sz = win.geometry().size;
 
         let entry = self.window_meta.entry(wid).or_insert(WindowMeta {
@@ -1455,7 +1528,7 @@ impl UnityState {
                 });
                 top.send_configure();
             }
-            self.space.map_element(win.clone(), (LAUNCHER_W + BORDER_W, PANEL_H + TITLEBAR_H), true);
+            self.space.map_element(win.clone(), (wax + BORDER_W, way + TITLEBAR_H), true);
         } else {
             let sloc = entry.saved_loc;
             let ssz = entry.saved_size;
@@ -1558,8 +1631,10 @@ impl UnityState {
             "logout" => self.running = false,
             "toggle-dash" => self.toggle_dash(),
             "toggle-hud" => self.toggle_hud(),
-            "toggle-expo" => self.toggle_expo(),
-            "terminal" => spawn_detached("gnome-terminal"),
+            "toggle-expo" | "expo" | "overview" => self.toggle_expo(),
+            "run-dialog" => spawn_detached("/opt/unity-7.8/bin/unity-run"),
+            "lock-screen" => spawn_detached("/opt/unity-7.8/bin/unity-78-lock"),
+            "terminal" => spawn_detached("/opt/unity-7.8/bin/unity-terminal"),
             "desktop-next" => self.switch_desktop((self.ui.current_desktop + 1) % self.ui.desktops_count),
             "desktop-prev" => self.switch_desktop((self.ui.current_desktop + self.ui.desktops_count - 1) % self.ui.desktops_count),
             "show-desktop" => {
@@ -1573,7 +1648,7 @@ impl UnityState {
                     }
                 }
             }
-            "cycle-window" => {
+            "cycle-window" | "next-window" | "prev-window" => {
                 let desk_wins: Vec<Window> = self
                     .space
                     .elements()
@@ -1598,18 +1673,19 @@ impl UnityState {
             }
             "snap-left" | "snap-right" => {
                 if let Some(w) = self.space.elements().last().cloned() {
-                    let half_w = (self.screen_size.w - LAUNCHER_W) / 2 - BORDER_W * 2;
-                    let full_h = self.screen_size.h - PANEL_H - TITLEBAR_H - BORDER_W;
+                    let (wax, way, waw, wah) = work_area(&self.assets.prefs, self.screen_size.w, self.screen_size.h);
+                    let half_w = waw / 2 - BORDER_W * 2;
+                    let full_h = wah - TITLEBAR_H - BORDER_W;
                     let nx = if act == "snap-left" {
-                        LAUNCHER_W + BORDER_W
+                        wax + BORDER_W
                     } else {
-                        LAUNCHER_W + (self.screen_size.w - LAUNCHER_W) / 2 + BORDER_W
+                        wax + waw / 2 + BORDER_W
                     };
                     if let Some(top) = w.toplevel() {
                         top.with_pending_state(|s| s.size = Some((half_w, full_h).into()));
                         top.send_configure();
                     }
-                    self.space.map_element(w, (nx, PANEL_H + TITLEBAR_H), true);
+                    self.space.map_element(w, (nx, way + TITLEBAR_H), true);
                 }
             }
             "toggle-max" => {
@@ -1661,7 +1737,7 @@ impl CompositorHandler for UnityState {
                     top.send_configure();
                 }
             }
-            if self.host_unity_mode {
+            if self.host_unity_mode || self.greeter_mode {
                 let serial = SERIAL_COUNTER.next_serial();
                 if let Some(kb) = self.seat.get_keyboard() {
                     if kb.current_focus().is_none() {
@@ -1721,7 +1797,7 @@ impl XdgShellHandler for UnityState {
     }
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
-        if self.host_unity_mode {
+        if self.host_unity_mode || self.greeter_mode {
             let sz = self.screen_size;
             surface.with_pending_state(|s| {
                 s.size = Some(sz);
@@ -1735,8 +1811,6 @@ impl XdgShellHandler for UnityState {
             if let Some(kb) = self.seat.get_keyboard() {
                 kb.set_focus(self, Some(surface.wl_surface().clone()), serial);
             }
-            // Do NOT prematurely call ptr.motion() here before Xwayland binds wl_seat.get_pointer(),
-            // otherwise Smithay caches current_focus=Some(...) without sending wl_pointer.enter!
             self.host_pointer_reenter = true;
             return;
         }
@@ -1745,8 +1819,9 @@ impl XdgShellHandler for UnityState {
         });
         let win = Window::new_wayland_window(surface.clone());
         let wid = Self::window_id(&win);
+        let (wax, way, _, _) = work_area(&self.assets.prefs, self.screen_size.w, self.screen_size.h);
         let offset = ((self.space.elements().count() as i32) % 6) * 28;
-        let loc: Point<i32, Logical> = (LAUNCHER_W + 80 + offset, PANEL_H + TITLEBAR_H + 30 + offset).into();
+        let loc: Point<i32, Logical> = (wax + 80 + offset, way + TITLEBAR_H + 30 + offset).into();
         self.window_meta.insert(
             wid,
             WindowMeta {

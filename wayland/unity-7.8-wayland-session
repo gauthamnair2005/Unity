@@ -18,4 +18,4 @@ export SUDO_ASKPASS="${PREFIX}/bin/unity-askpass"
 export SSH_ASKPASS="${PREFIX}/bin/unity-askpass"
 export RUST_LOG="${RUST_LOG:-info}"
 
-exec "${PREFIX}/bin/unity-compositor" --drm --host-unity
+exec "${PREFIX}/bin/unite" --drm --host-unity

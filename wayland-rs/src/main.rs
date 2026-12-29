@@ -1,9 +1,11 @@
-//! Unity 7.8.1 Native Rust Wayland Compositor Entry Point
+//! Unite — Native Pure-Wayland Rust Compositor for Unity 7.8.1 (Smithay 0.7 + Cairo/GLES2)
 //! Modes:
-//!   unity-compositor                       -> Auto-select DRM/KMS on TTY or nested Winit inside X11/Wayland
-//!   unity-compositor --drm                 -> Force native DRM/KMS + GBM + EGL + libseat + libinput
-//!   unity-compositor --nested              -> Force nested Winit window
-//!   unity-compositor --render-preview PNG  -> Render pixel-exact 1366x768 composite frame to PNG for visual QA
+//!   unite                                  -> Auto-select DRM/KMS on TTY or nested Winit
+//!   unite --drm --native-shell             -> Pure-Wayland Unity 7.8 + MUA shell (zero XWayland!)
+//!   unite --drm --host-unity               -> Hardware DRM/KMS hosting classic C++ Unity 7.8
+//!   unite --drm --greeter-cmd <CMD>        -> Pure-Wayland Union Greeter compositor mode
+//!   unite --nested                         -> Nested Winit Wayland window
+//!   unite --render-preview PNG [--dash] [--metro] [--dock] [--right] [--bottom-panel] [--menu]
 
 mod assets;
 mod drm_backend;
@@ -11,17 +13,39 @@ mod state;
 mod ui;
 mod winit_backend;
 
-use assets::{running_comm_set, ScopeItem, UnityAssets};
+use assets::{running_comm_set, DashLayoutMode, LauncherPos, PanelPos, ScopeItem, UnityAssets};
 use cairo::{Context, Format, ImageSurface};
 use std::fs::File;
 use ui::{
-    render_shell_overlay, render_wallpaper_buffer, render_window_frame, IndicatorMenu,
-    UiShellState, BORDER_W, LAUNCHER_W, PANEL_H, TITLEBAR_H,
+    render_shell_overlay, render_wallpaper_buffer, render_window_frame, work_area, IndicatorMenu,
+    UiShellState, BORDER_W, TITLEBAR_H,
 };
 
-fn render_preview_png(out_path: &str, show_dash: bool, show_menu: bool) -> anyhow::Result<()> {
+fn render_preview_png(
+    out_path: &str,
+    show_dash: bool,
+    show_menu: bool,
+    metro: bool,
+    dock: bool,
+    right_launcher: bool,
+    bottom_panel: bool,
+) -> anyhow::Result<()> {
     let (w, h) = (1366, 768);
     let mut assets = UnityAssets::load();
+    if metro {
+        assets.prefs.dash_layout_mode = DashLayoutMode::Metro;
+    } else if show_dash {
+        assets.prefs.dash_layout_mode = DashLayoutMode::Classic;
+    }
+    if dock {
+        assets.prefs.launcher_dock_mode = true;
+    }
+    if right_launcher {
+        assets.prefs.launcher_pos = LauncherPos::Right;
+    }
+    if bottom_panel {
+        assets.prefs.panel_pos = PanelPos::Bottom;
+    }
     let mut ui_state = UiShellState::default();
     ui_state.running_bins = running_comm_set();
     ui_state.active_title = "System Settings".to_string();
@@ -36,7 +60,7 @@ fn render_preview_png(out_path: &str, show_dash: bool, show_menu: bool) -> anyho
             items: assets
                 .apps_index
                 .iter()
-                .take(12)
+                .take(18)
                 .map(|a| ScopeItem {
                     title: a.name.clone(),
                     subtitle: a.comment.clone(),
@@ -56,6 +80,8 @@ fn render_preview_png(out_path: &str, show_dash: bool, show_menu: bool) -> anyho
     let win_surf = ImageSurface::create_for_data(win_bytes, Format::ARgb32, fw, fh, fw * 4)?;
     let ov_surf = ImageSurface::create_for_data(ov_bytes, Format::ARgb32, w, h, w * 4)?;
 
+    let (wax, way, _, _) = work_area(&assets.prefs, w, h);
+
     let out = ImageSurface::create(Format::ARgb32, w, h)?;
     {
         let cr = Context::new(&out)?;
@@ -63,29 +89,26 @@ fn render_preview_png(out_path: &str, show_dash: bool, show_menu: bool) -> anyho
         cr.set_source_surface(&wp_surf, 0.0, 0.0)?;
         cr.paint()?;
 
-        // 2. Sample Ambiance System Settings window (matches X11 screenshot placement)
-        let wx = (LAUNCHER_W + 225) as f64;
-        let wy = (PANEL_H + 8) as f64;
-        // Soft drop shadow
+        // 2. Sample Ambiance System Settings window inside active work area
+        let wx = (wax + 225) as f64;
+        let wy = (way + 8) as f64;
         cr.set_source_rgba(0.0, 0.0, 0.0, 0.35);
         cr.rectangle(wx + 4.0, wy + 6.0, fw as f64, fh as f64);
         cr.fill()?;
-        // Light Ambiance client interior
         cr.set_source_rgb(0.949, 0.945, 0.941);
         cr.rectangle(wx + BORDER_W as f64, wy + TITLEBAR_H as f64, 760.0, 560.0);
         cr.fill()?;
-        // Ambiance SSD titlebar + border
         cr.set_source_surface(&win_surf, wx, wy)?;
         cr.paint()?;
 
-        // 3. Shell overlay (24px Top Panel + 65px Launcher + optional Dash/Menu)
+        // 3. Unite Unity 7.8 Shell Overlay
         cr.set_source_surface(&ov_surf, 0.0, 0.0)?;
         cr.paint()?;
     }
 
     let mut file = File::create(out_path)?;
     out.write_to_png(&mut file)?;
-    println!("Rendered Unity 7.8.1 Rust Wayland preview -> {out_path} ({w}x{h})");
+    println!("Rendered Unite (Unity 7.8.1 Pure Wayland) preview -> {out_path} ({w}x{h})");
     Ok(())
 }
 
@@ -98,23 +121,37 @@ fn main() -> anyhow::Result<()> {
         .init();
 
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("unite 7.8.1 (Unity 7.8 Native Pure-Wayland Rust Compositor)");
+        return Ok(());
+    }
     if let Some(pos) = args.iter().position(|a| a == "--render-preview") {
-        let out = args.get(pos + 1).map(|s| s.as_str()).unwrap_or("/tmp/unity_wl_preview.png");
+        let out = args.get(pos + 1).map(|s| s.as_str()).unwrap_or("/tmp/unite_preview.png");
         let dash = args.iter().any(|a| a == "--dash");
         let menu = args.iter().any(|a| a == "--menu");
-        return render_preview_png(out, dash, menu);
+        let metro = args.iter().any(|a| a == "--metro");
+        let dock = args.iter().any(|a| a == "--dock");
+        let right = args.iter().any(|a| a == "--right");
+        let bottom_panel = args.iter().any(|a| a == "--bottom-panel");
+        return render_preview_png(out, dash, menu, metro, dock, right, bottom_panel);
     }
 
+    let greeter_cmd = args
+        .iter()
+        .position(|a| a == "--greeter-cmd")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
     let force_nested = args.iter().any(|a| a == "--nested");
     let force_drm = args.iter().any(|a| a == "--drm");
     let native_shell = args.iter().any(|a| a == "--native-shell");
-    let host_unity = args.iter().any(|a| a == "--host-unity") || (!native_shell && force_drm);
+    let host_unity = args.iter().any(|a| a == "--host-unity")
+        || (!native_shell && greeter_cmd.is_none() && force_drm);
     let has_parent_display =
         std::env::var("DISPLAY").is_ok() || std::env::var("WAYLAND_DISPLAY").is_ok();
 
     if force_nested || (!force_drm && has_parent_display) {
-        winit_backend::run_winit(host_unity)
+        winit_backend::run_winit(host_unity, greeter_cmd)
     } else {
-        drm_backend::run_drm(host_unity)
+        drm_backend::run_drm(host_unity, greeter_cmd)
     }
 }

@@ -9,6 +9,9 @@ members = [
     "apps/unity-run",
     "apps/unity-logs",
     "apps/unity-clock",
+    "union/union-dm",
+    "union/union-greeter",
+    "union/union-ctl",
 ]
 
 [workspace.package]
