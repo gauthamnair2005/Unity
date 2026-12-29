@@ -10,10 +10,14 @@ GPU Chameleon Blurred Glass Basic, Scientific, Programmer & Unit Converter Calcu
   - Styled purely via the single canonical `/opt/unity-7.8/share/mua/mua.css` runtime stylesheet
 """
 
+import datetime
 import json
 import math
 import os
 import sys
+import threading
+import time
+import urllib.request
 
 for _p in ("/opt/unity-7.8/lib/mua", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mua")):
     if os.path.isdir(_p) and _p not in sys.path:
@@ -29,7 +33,99 @@ from mua import MuaDialog, MuaGlassCard, MuaLensBar, MuaWindow
 
 CFG_DIR = os.path.join(GLib.get_user_config_dir(), "unity-7.8")
 HISTORY_PATH = os.path.join(CFG_DIR, "calculator-history.json")
+CURRENCY_CACHE_PATH = os.path.join(CFG_DIR, "currency-rates.json")
+CURRENCY_TTL_SECONDS = 4 * 3600
 MAX_HISTORY = 40
+
+# Curated major ISO-4217 currencies (code -> display label) + baseline offline fallback rates (per 1 USD)
+CURRENCY_LABELS = {
+    "USD": "USD — US Dollar ($)",
+    "EUR": "EUR — Euro (€)",
+    "GBP": "GBP — British Pound (£)",
+    "INR": "INR — Indian Rupee (₹)",
+    "JPY": "JPY — Japanese Yen (¥)",
+    "CNY": "CNY — Chinese Yuan (¥)",
+    "AUD": "AUD — Australian Dollar (A$)",
+    "CAD": "CAD — Canadian Dollar (C$)",
+    "CHF": "CHF — Swiss Franc (CHF)",
+    "SGD": "SGD — Singapore Dollar (S$)",
+    "AED": "AED — UAE Dirham (د.إ)",
+    "SAR": "SAR — Saudi Riyal (﷼)",
+    "KRW": "KRW — South Korean Won (₩)",
+    "HKD": "HKD — Hong Kong Dollar (HK$)",
+    "NZD": "NZD — New Zealand Dollar (NZ$)",
+    "SEK": "SEK — Swedish Krona (kr)",
+    "NOK": "NOK — Norwegian Krone (kr)",
+    "DKK": "DKK — Danish Krone (kr)",
+    "PLN": "PLN — Polish Zloty (zł)",
+    "BRL": "BRL — Brazilian Real (R$)",
+    "MXN": "MXN — Mexican Peso (Mex$)",
+    "ZAR": "ZAR — South African Rand (R)",
+    "TRY": "TRY — Turkish Lira (₺)",
+    "IDR": "IDR — Indonesian Rupiah (Rp)",
+    "MYR": "MYR — Malaysian Ringgit (RM)",
+    "THB": "THB — Thai Baht (฿)",
+    "PHP": "PHP — Philippine Peso (₱)",
+    "VND": "VND — Vietnamese Dong (₫)",
+    "PKR": "PKR — Pakistani Rupee (₨)",
+    "BDT": "BDT — Bangladeshi Taka (৳)",
+    "LKR": "LKR — Sri Lankan Rupee (Rs)",
+}
+
+FALLBACK_USD_RATES = {
+    "USD": 1.0, "EUR": 0.92, "GBP": 0.79, "INR": 84.50, "JPY": 154.0, "CNY": 7.25,
+    "AUD": 1.54, "CAD": 1.40, "CHF": 0.88, "SGD": 1.34, "AED": 3.6725, "SAR": 3.75,
+    "KRW": 1395.0, "HKD": 7.78, "NZD": 1.69, "SEK": 10.85, "NOK": 11.05, "DKK": 6.88,
+    "PLN": 4.05, "BRL": 5.80, "MXN": 20.20, "ZAR": 18.10, "TRY": 34.50, "IDR": 15850.0,
+    "MYR": 4.45, "THB": 34.60, "PHP": 58.60, "VND": 25400.0, "PKR": 278.0, "BDT": 119.5,
+    "LKR": 292.0,
+}
+
+
+def load_cached_currency_rates():
+    """Return (rates_dict, fetched_ts, source_label) from disk cache or fallback."""
+    try:
+        if os.path.isfile(CURRENCY_CACHE_PATH):
+            data = json.load(open(CURRENCY_CACHE_PATH, "r", encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("rates"), dict) and "USD" in data["rates"]:
+                return data["rates"], float(data.get("timestamp", 0.0)), str(data.get("source", "Cached"))
+    except Exception:
+        pass
+    return dict(FALLBACK_USD_RATES), 0.0, "Offline baseline"
+
+
+def fetch_live_currency_rates(timeout=6.0):
+    """Fetch live USD-based exchange rates from open public endpoints (no API key required)."""
+    endpoints = [
+        ("https://open.er-api.com/v6/latest/USD", "ExchangeRate-API"),
+        ("https://api.frankfurter.app/latest?from=USD", "ECB / Frankfurter"),
+    ]
+    last_err = None
+    for url, src_name in endpoints:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Unity78-Calculator/1.0"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            raw_rates = payload.get("rates")
+            if isinstance(raw_rates, dict) and len(raw_rates) >= 10:
+                merged = dict(FALLBACK_USD_RATES)
+                merged["USD"] = 1.0
+                for k, v in raw_rates.items():
+                    if isinstance(v, (int, float)) and v > 0:
+                        merged[str(k).upper()] = float(v)
+                ts = time.time()
+                try:
+                    os.makedirs(CFG_DIR, exist_ok=True)
+                    tmp = CURRENCY_CACHE_PATH + ".tmp"
+                    with open(tmp, "w", encoding="utf-8") as f:
+                        json.dump({"timestamp": ts, "source": src_name, "rates": merged}, f, indent=2)
+                    os.replace(tmp, CURRENCY_CACHE_PATH)
+                except Exception:
+                    pass
+                return merged, ts, src_name
+        except Exception as e:
+            last_err = e
+    raise RuntimeError(f"Offline ({last_err})")
 
 
 class CalcError(Exception):
@@ -338,56 +434,154 @@ def format_number(val: float) -> str:
     return f"{val:.10g}"
 
 
-# Offline Unit Converter definitions: category -> {unit_name: factor_to_base}
+# Comprehensive Unit Converter definitions: category -> {unit_name: factor_to_base}
 CONVERTER_UNITS = {
+    "Currency (Live)": {label: code for code, label in CURRENCY_LABELS.items()},
+    "Data (Binary & SI)": {
+        "Bits (b)": 0.125,
+        "Bytes (B)": 1.0,
+        "Kilobits (Kb)": 125.0,
+        "Kilobytes — SI (KB, 10³)": 1000.0,
+        "Kibibytes — Binary (KiB, 2¹⁰)": 1024.0,
+        "Megabits (Mb)": 125_000.0,
+        "Megabytes — SI (MB, 10⁶)": 1_000_000.0,
+        "Mebibytes — Binary (MiB, 2²⁰)": float(1024 ** 2),
+        "Gigabits (Gb)": 125_000_000.0,
+        "Gigabytes — SI (GB, 10⁹)": 1_000_000_000.0,
+        "Gibibytes — Binary (GiB, 2³⁰)": float(1024 ** 3),
+        "Terabits (Tb)": 125_000_000_000.0,
+        "Terabytes — SI (TB, 10¹²)": 1_000_000_000_000.0,
+        "Tebibytes — Binary (TiB, 2⁴⁰)": float(1024 ** 4),
+        "Petabytes — SI (PB, 10¹⁵)": 1_000_000_000_000_000.0,
+        "Pebibytes — Binary (PiB, 2⁵⁰)": float(1024 ** 5),
+    },
+    "Data Transfer Rate": {
+        "Bits/sec (bps)": 1.0,
+        "Kilobits/sec (Kbps)": 1_000.0,
+        "Megabits/sec (Mbps)": 1_000_000.0,
+        "Gigabits/sec (Gbps)": 1_000_000_000.0,
+        "Terabits/sec (Tbps)": 1_000_000_000_000.0,
+        "Bytes/sec (B/s)": 8.0,
+        "Kilobytes/sec (KB/s)": 8_000.0,
+        "Megabytes/sec (MB/s)": 8_000_000.0,
+        "Gigabytes/sec (GB/s)": 8_000_000_000.0,
+        "Kibibytes/sec (KiB/s)": 8.0 * 1024.0,
+        "Mebibytes/sec (MiB/s)": 8.0 * (1024.0 ** 2),
+        "Gibibytes/sec (GiB/s)": 8.0 * (1024.0 ** 3),
+    },
     "Length": {
+        "Nanometers (nm)": 1e-9,
+        "Micrometers (µm)": 1e-6,
+        "Millimeters (mm)": 0.001,
+        "Centimeters (cm)": 0.01,
         "Meters (m)": 1.0,
         "Kilometers (km)": 1000.0,
-        "Centimeters (cm)": 0.01,
-        "Millimeters (mm)": 0.001,
-        "Miles (mi)": 1609.344,
-        "Yards (yd)": 0.9144,
-        "Feet (ft)": 0.3048,
         "Inches (in)": 0.0254,
+        "Feet (ft)": 0.3048,
+        "Yards (yd)": 0.9144,
+        "Miles (mi)": 1609.344,
+        "Nautical Miles (nmi)": 1852.0,
     },
     "Mass": {
-        "Kilograms (kg)": 1.0,
-        "Grams (g)": 0.001,
+        "Micrograms (µg)": 1e-9,
         "Milligrams (mg)": 1e-6,
+        "Grams (g)": 0.001,
+        "Kilograms (kg)": 1.0,
         "Metric Tons (t)": 1000.0,
-        "Pounds (lb)": 0.45359237,
         "Ounces (oz)": 0.028349523125,
-    },
-    "Data": {
-        "Bytes (B)": 1.0,
-        "Kilobytes (KB)": 1024.0,
-        "Megabytes (MB)": 1024.0 ** 2,
-        "Gigabytes (GB)": 1024.0 ** 3,
-        "Terabytes (TB)": 1024.0 ** 4,
-        "Bits (b)": 0.125,
-    },
-    "Speed": {
-        "Meters/sec (m/s)": 1.0,
-        "Kilometers/hr (km/h)": 1.0 / 3.6,
-        "Miles/hr (mph)": 0.44704,
-        "Knots (kn)": 0.514444444,
-    },
-    "Area": {
-        "Square Meters (m²)": 1.0,
-        "Square Kilometers (km²)": 1e6,
-        "Hectares (ha)": 1e4,
-        "Acres (ac)": 4046.8564224,
-        "Square Feet (ft²)": 0.09290304,
+        "Pounds (lb)": 0.45359237,
+        "Stones (st)": 6.35029318,
     },
     "Temperature": {
         "Celsius (°C)": None,
         "Fahrenheit (°F)": None,
         "Kelvin (K)": None,
     },
+    "Time": {
+        "Microseconds (µs)": 1e-6,
+        "Milliseconds (ms)": 0.001,
+        "Seconds (s)": 1.0,
+        "Minutes (min)": 60.0,
+        "Hours (hr)": 3600.0,
+        "Days (d)": 86400.0,
+        "Weeks (wk)": 604800.0,
+        "Months (30.44 d)": 2629746.0,
+        "Years (365.25 d)": 31557600.0,
+    },
+    "Volume": {
+        "Milliliters (mL)": 0.001,
+        "Liters (L)": 1.0,
+        "Cubic Meters (m³)": 1000.0,
+        "Teaspoons — US (tsp)": 0.00492892159375,
+        "Tablespoons — US (tbsp)": 0.01478676478125,
+        "Fluid Ounces — US (fl oz)": 0.0295735295625,
+        "Cups — US (cup)": 0.2365882365,
+        "Pints — US (pt)": 0.473176473,
+        "Quarts — US (qt)": 0.946352946,
+        "Gallons — US (gal)": 3.785411784,
+    },
+    "Area": {
+        "Square Millimeters (mm²)": 1e-6,
+        "Square Centimeters (cm²)": 1e-4,
+        "Square Meters (m²)": 1.0,
+        "Hectares (ha)": 1e4,
+        "Square Kilometers (km²)": 1e6,
+        "Square Inches (in²)": 0.00064516,
+        "Square Feet (ft²)": 0.09290304,
+        "Square Yards (yd²)": 0.83612736,
+        "Acres (ac)": 4046.8564224,
+        "Square Miles (mi²)": 2_589_988.110336,
+    },
+    "Speed": {
+        "Meters/sec (m/s)": 1.0,
+        "Kilometers/hr (km/h)": 1.0 / 3.6,
+        "Miles/hr (mph)": 0.44704,
+        "Feet/sec (ft/s)": 0.3048,
+        "Knots (kn)": 0.514444444,
+        "Mach (sea level)": 340.29,
+    },
+    "Energy": {
+        "Joules (J)": 1.0,
+        "Kilojoules (kJ)": 1000.0,
+        "Calories (cal)": 4.184,
+        "Kilocalories (kcal)": 4184.0,
+        "Watt-hours (Wh)": 3600.0,
+        "Kilowatt-hours (kWh)": 3_600_000.0,
+        "Electronvolts (eV)": 1.602176634e-19,
+        "British Thermal Units (BTU)": 1055.05585262,
+    },
+    "Power": {
+        "Watts (W)": 1.0,
+        "Kilowatts (kW)": 1000.0,
+        "Megawatts (MW)": 1_000_000.0,
+        "Horsepower — mech (hp)": 745.699871582,
+        "BTU/hour (BTU/h)": 0.29307107,
+    },
+    "Pressure": {
+        "Pascals (Pa)": 1.0,
+        "Kilopascals (kPa)": 1000.0,
+        "Bar (bar)": 100_000.0,
+        "Atmospheres (atm)": 101_325.0,
+        "PSI (psi)": 6894.757293168,
+        "Millimeters of Hg (mmHg)": 133.322387415,
+    },
+    "Angle": {
+        "Degrees (°)": 1.0,
+        "Radians (rad)": 180.0 / math.pi,
+        "Gradians (grad)": 0.9,
+        "Turns (rev)": 360.0,
+    },
 }
 
 
-def convert_unit(category: str, val: float, from_u: str, to_u: str) -> float:
+def convert_unit(category: str, val: float, from_u: str, to_u: str, currency_rates=None) -> float:
+    if category == "Currency (Live)":
+        rates = currency_rates or FALLBACK_USD_RATES
+        c_from = CONVERTER_UNITS[category][from_u]
+        c_to = CONVERTER_UNITS[category][to_u]
+        r_from = float(rates.get(c_from, FALLBACK_USD_RATES.get(c_from, 1.0)))
+        r_to = float(rates.get(c_to, FALLBACK_USD_RATES.get(c_to, 1.0)))
+        return (val / r_from) * r_to
     if category == "Temperature":
         if from_u.startswith("Celsius"):
             c = val
@@ -415,6 +609,8 @@ class MuaCalculatorWindow(MuaWindow):
         self.last_ans = 0.0
         self.history = self._load_history()
         self._current_mode = "basic"
+        self.currency_rates, self.currency_ts, self.currency_src = load_cached_currency_rates()
+        self._fetching_rates = False
 
         self._build_menus()
         self._build_header_controls()
@@ -662,17 +858,25 @@ class MuaCalculatorWindow(MuaWindow):
         return box
 
     def _build_converter_page(self) -> Gtk.Box:
-        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         page.set_margin_start(14)
         page.set_margin_end(14)
-        page.set_margin_top(12)
-        page.set_margin_bottom(12)
+        page.set_margin_top(10)
+        page.set_margin_bottom(10)
 
-        hdr = Gtk.Label(label="Unit Converter", xalign=0)
+        hdr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hdr = Gtk.Label(label="Unit & Currency Converter", xalign=0)
         hdr.get_style_context().add_class("mua-title")
-        page.pack_start(hdr, False, False, 0)
+        hdr_row.pack_start(hdr, True, True, 0)
 
-        card = MuaGlassCard(spacing=10)
+        self.conv_refresh_btn = Gtk.Button(label="↻ Rates")
+        self.conv_refresh_btn.get_style_context().add_class("calc-mini-btn")
+        self.conv_refresh_btn.set_tooltip_text("Fetch latest live exchange rates from the internet")
+        self.conv_refresh_btn.connect("clicked", lambda *_: self._refresh_currency_async(force=True))
+        hdr_row.pack_end(self.conv_refresh_btn, False, False, 0)
+        page.pack_start(hdr_row, False, False, 0)
+
+        card = MuaGlassCard(spacing=9)
 
         cat_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         cl = Gtk.Label(label="Category", xalign=0)
@@ -708,8 +912,17 @@ class MuaCalculatorWindow(MuaWindow):
 
         self.conv_result_lbl = Gtk.Label(label="0", xalign=1.0)
         self.conv_result_lbl.set_selectable(True)
+        self.conv_result_lbl.set_ellipsize(Pango.EllipsizeMode.END)
         self.conv_result_lbl.get_style_context().add_class("calc-conv-out")
-        card.pack_start(self.conv_result_lbl, False, False, 4)
+        card.pack_start(self.conv_result_lbl, False, False, 2)
+
+        self.conv_rate_lbl = Gtk.Label(label="", xalign=1.0)
+        self.conv_rate_lbl.get_style_context().add_class("mua-dim")
+        card.pack_start(self.conv_rate_lbl, False, False, 0)
+
+        self.conv_status_lbl = Gtk.Label(label="", xalign=0.0)
+        self.conv_status_lbl.get_style_context().add_class("mua-dim")
+        card.pack_start(self.conv_status_lbl, False, False, 0)
 
         btn_copy_conv = Gtk.Button(label="Copy Converted Value")
         btn_copy_conv.get_style_context().add_class("mua-btn-accent")
@@ -731,6 +944,7 @@ class MuaCalculatorWindow(MuaWindow):
         if m == "converter":
             self.mode_stack.set_visible_child_name("converter")
             self.deg_btn.set_visible(False)
+            self._maybe_refresh_currency()
             self.conv_from_entry.grab_focus()
         else:
             self.mode_stack.set_visible_child_name("calc")
@@ -739,8 +953,58 @@ class MuaCalculatorWindow(MuaWindow):
             self.expr_entry.grab_focus()
             self.expr_entry.set_position(-1)
 
+    def _maybe_refresh_currency(self):
+        if (time.time() - self.currency_ts) > CURRENCY_TTL_SECONDS:
+            self._refresh_currency_async(force=False)
+
+    def _refresh_currency_async(self, force=False):
+        if self._fetching_rates:
+            return
+        self._fetching_rates = True
+        self.conv_status_lbl.set_text("Fetching live exchange rates…")
+        self.conv_refresh_btn.set_sensitive(False)
+
+        def _worker():
+            try:
+                rates, ts, src = fetch_live_currency_rates()
+                GLib.idle_add(self._on_currency_fetched, rates, ts, src, None, force)
+            except Exception as e:
+                GLib.idle_add(self._on_currency_fetched, None, 0.0, None, str(e), force)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_currency_fetched(self, rates, ts, src, err, force):
+        self._fetching_rates = False
+        self.conv_refresh_btn.set_sensitive(True)
+        if rates:
+            self.currency_rates = rates
+            self.currency_ts = ts
+            self.currency_src = src
+            self._update_converter()
+            if force:
+                self.show_toast(f"Rates updated ({src})")
+        else:
+            self._update_currency_status(offline_note=err)
+            if force:
+                self.show_toast("Using cached/offline rates")
+        return False
+
+    def _update_currency_status(self, offline_note=None):
+        cat = self.conv_cat.get_active_text() or ""
+        is_curr = cat == "Currency (Live)"
+        self.conv_refresh_btn.set_visible(is_curr)
+        self.conv_status_lbl.set_visible(is_curr)
+        if not is_curr:
+            return
+        if self.currency_ts > 0:
+            tstr = datetime.datetime.fromtimestamp(self.currency_ts).strftime("%Y-%m-%d %H:%M")
+            suffix = " (offline cache)" if offline_note else ""
+            self.conv_status_lbl.set_text(f"Live rates · {self.currency_src} · {tstr}{suffix}")
+        else:
+            self.conv_status_lbl.set_text("Offline baseline rates — click ↻ Rates when online")
+
     def _populate_conv_units(self):
-        cat = self.conv_cat.get_active_text() or "Length"
+        cat = self.conv_cat.get_active_text() or "Currency (Live)"
         units = list(CONVERTER_UNITS[cat].keys())
         self.conv_from_unit.remove_all()
         self.conv_to_unit.remove_all()
@@ -748,11 +1012,21 @@ class MuaCalculatorWindow(MuaWindow):
             self.conv_from_unit.append_text(u)
             self.conv_to_unit.append_text(u)
         self.conv_from_unit.set_active(0)
-        self.conv_to_unit.set_active(min(1, len(units) - 1))
+        # Sensible defaults: USD -> INR for Currency, GB -> GiB for Data, else 0 -> 1
+        if cat == "Currency (Live)" and len(units) > 3:
+            self.conv_to_unit.set_active(3)  # USD -> INR
+        elif cat == "Data (Binary & SI)" and len(units) > 10:
+            self.conv_from_unit.set_active(9)   # GB (SI)
+            self.conv_to_unit.set_active(10)    # GiB (Binary)
+        else:
+            self.conv_to_unit.set_active(min(1, len(units) - 1))
+        self._update_currency_status()
         self._update_converter()
 
     def _on_conv_cat_changed(self, *_args):
         self._populate_conv_units()
+        if (self.conv_cat.get_active_text() or "") == "Currency (Live)":
+            self._maybe_refresh_currency()
 
     def _swap_conv_units(self, *_args):
         a = self.conv_from_unit.get_active()
@@ -766,15 +1040,30 @@ class MuaCalculatorWindow(MuaWindow):
         fu = self.conv_from_unit.get_active_text()
         tu = self.conv_to_unit.get_active_text()
         raw = self.conv_from_entry.get_text().strip()
+        self._update_currency_status()
         if not cat or not fu or not tu or not raw:
             self.conv_result_lbl.set_text("—")
+            self.conv_rate_lbl.set_text("")
             return
         try:
             v = ExprParser(raw, self.deg_mode, self.last_ans).evaluate()
-            out = convert_unit(cat, v, fu, tu)
-            self.conv_result_lbl.set_text(format_number(out))
+            out = convert_unit(cat, v, fu, tu, currency_rates=self.currency_rates)
+            if cat == "Currency (Live)":
+                c_from = CONVERTER_UNITS[cat][fu]
+                c_to = CONVERTER_UNITS[cat][tu]
+                unit_r = convert_unit(cat, 1.0, fu, tu, currency_rates=self.currency_rates)
+                self.conv_result_lbl.set_text(f"{out:,.4f}".rstrip("0").rstrip(".") + f" {c_to}")
+                self.conv_rate_lbl.set_text(f"1 {c_from} = {unit_r:.4f} {c_to}")
+            else:
+                self.conv_result_lbl.set_text(format_number(out))
+                if cat != "Temperature":
+                    unit_r = convert_unit(cat, 1.0, fu, tu)
+                    self.conv_rate_lbl.set_text(f"1 unit = {format_number(unit_r)}")
+                else:
+                    self.conv_rate_lbl.set_text("")
         except CalcError:
             self.conv_result_lbl.set_text("Invalid input")
+            self.conv_rate_lbl.set_text("")
 
     def _copy_conv_result(self, *_args):
         val = self.conv_result_lbl.get_text()

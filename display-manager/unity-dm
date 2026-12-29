@@ -1,0 +1,647 @@
+#!/usr/bin/env python3
+"""
+Unity 7.8 Standalone Display Manager Daemon (`unity-dm`)
+Complete standalone display manager replacing LightDM / GDM for Unity 7.8:
+  - Runs as system service (`unity-dm.service`, `Alias=display-manager.service`)
+  - Allocates VT & Xorg greeter server with fresh MIT-MAGIC-COOKIE Xauthority
+  - Serves private JSON-RPC Unix socket (`/run/unity-dm/greeter.sock`) to `unity-78-greeter`
+  - Authenticates users via real system PAM (`pam_start("unity-dm")`, `pam_authenticate`,
+    `pam_acct_mgmt`, `pam_setcred`, `pam_open_session`) for full `systemd-logind` seats
+  - Discovers all `/usr/share/wayland-sessions/*.desktop` and `/usr/share/xsessions/*.desktop`
+  - Launches Wayland DRM/KMS sessions (releasing greeter DRM master first) OR X11 sessions
+  - Returns cleanly to the MUA Greeter on user logout
+"""
+
+import configparser
+import ctypes
+import ctypes.util
+import grp
+import json
+import os
+import pwd
+import secrets
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+PREFIX = os.environ.get("UNITY_78_PREFIX", "/opt/unity-7.8")
+CONF_PATH = os.path.join(PREFIX, "etc", "unity-dm.conf")
+RUN_DIR = "/run/unity-dm"
+SOCK_PATH = os.path.join(RUN_DIR, "greeter.sock")
+STATE_DIR = "/var/lib/unity-dm"
+STATE_FILE = os.path.join(STATE_DIR, "state.json")
+GREETER_BIN = os.path.join(PREFIX, "libexec", "unity-78-greeter")
+
+# ── ctypes libpam bindings ──────────────────────────────────────────────────
+
+PAM_SUCCESS = 0
+PAM_PROMPT_ECHO_OFF = 1
+PAM_PROMPT_ECHO_ON = 2
+PAM_ESTABLISH_CRED = 0x0002
+PAM_DELETE_CRED = 0x0004
+PAM_SILENT = 0x8000
+
+
+class _PamMessage(ctypes.Structure):
+    _fields_ = [("msg_style", ctypes.c_int), ("msg", ctypes.c_char_p)]
+
+
+class _PamResponse(ctypes.Structure):
+    _fields_ = [("resp", ctypes.c_char_p), ("resp_retcode", ctypes.c_int)]
+
+
+_CONV_FUNC = ctypes.CFUNCTYPE(
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.POINTER(ctypes.POINTER(_PamMessage)),
+    ctypes.POINTER(ctypes.POINTER(_PamResponse)),
+    ctypes.c_void_p,
+)
+
+
+class _PamConv(ctypes.Structure):
+    _fields_ = [("conv", _CONV_FUNC), ("appdata_ptr", ctypes.c_void_p)]
+
+
+class PamSession:
+    """Full PAM authentication + session lifecycle wrapper for unity-dm."""
+
+    def __init__(self, service: str, username: str, password: str):
+        self.service = service
+        self.username = username
+        self.password = password
+        self.handle = ctypes.c_void_p()
+        self.opened = False
+        self.cred_set = False
+
+        self.libpam = ctypes.CDLL(ctypes.util.find_library("pam") or "libpam.so.0")
+        self.libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6")
+        self.libc.calloc.restype = ctypes.c_void_p
+        self.libc.calloc.argtypes = [ctypes.c_size_t, ctypes.c_size_t]
+        self.libc.strdup.restype = ctypes.c_void_p
+        self.libc.strdup.argtypes = [ctypes.c_char_p]
+
+        self.libpam.pam_start.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(_PamConv), ctypes.POINTER(ctypes.c_void_p)]
+        self.libpam.pam_start.restype = ctypes.c_int
+        self.libpam.pam_authenticate.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self.libpam.pam_authenticate.restype = ctypes.c_int
+        self.libpam.pam_acct_mgmt.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self.libpam.pam_acct_mgmt.restype = ctypes.c_int
+        self.libpam.pam_setcred.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self.libpam.pam_setcred.restype = ctypes.c_int
+        self.libpam.pam_open_session.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self.libpam.pam_open_session.restype = ctypes.c_int
+        self.libpam.pam_close_session.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self.libpam.pam_close_session.restype = ctypes.c_int
+        self.libpam.pam_putenv.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        self.libpam.pam_putenv.restype = ctypes.c_int
+        self.libpam.pam_getenvlist.argtypes = [ctypes.c_void_p]
+        self.libpam.pam_getenvlist.restype = ctypes.POINTER(ctypes.c_char_p)
+        self.libpam.pam_end.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self.libpam.pam_end.restype = ctypes.c_int
+        self.libpam.pam_strerror.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self.libpam.pam_strerror.restype = ctypes.c_char_p
+
+        pw_bytes = password.encode("utf-8")
+
+        def _conv(n_msg, msg_ptr, resp_ptr, _appdata):
+            buf = self.libc.calloc(n_msg, ctypes.sizeof(_PamResponse))
+            if not buf:
+                return 19
+            resps = ctypes.cast(buf, ctypes.POINTER(_PamResponse))
+            for i in range(n_msg):
+                if msg_ptr[i].contents.msg_style in (PAM_PROMPT_ECHO_OFF, PAM_PROMPT_ECHO_ON):
+                    dup = self.libc.strdup(pw_bytes)
+                    resps[i].resp = ctypes.cast(dup, ctypes.c_char_p)
+                    resps[i].resp_retcode = 0
+            resp_ptr[0] = resps
+            return PAM_SUCCESS
+
+        self._c_conv = _CONV_FUNC(_conv)
+        self._conv_struct = _PamConv(self._c_conv, None)
+
+    def _err(self, rc: int) -> str:
+        s = self.libpam.pam_strerror(self.handle, rc)
+        return s.decode("utf-8", errors="ignore") if s else f"PAM error {rc}"
+
+    def authenticate(self) -> tuple[bool, str]:
+        svc = self.service
+        if not os.path.isfile(f"/etc/pam.d/{svc}"):
+            svc = "login"
+        rc = self.libpam.pam_start(svc.encode("utf-8"), self.username.encode("utf-8"), ctypes.byref(self._conv_struct), ctypes.byref(self.handle))
+        if rc != PAM_SUCCESS:
+            return False, "Failed to start PAM"
+        rc = self.libpam.pam_authenticate(self.handle, 0)
+        if rc != PAM_SUCCESS:
+            msg = self._err(rc)
+            self.end(rc)
+            return False, msg
+        rc = self.libpam.pam_acct_mgmt(self.handle, 0)
+        if rc not in (PAM_SUCCESS, 12):
+            msg = self._err(rc)
+            self.end(rc)
+            return False, msg
+        return True, ""
+
+    def putenv(self, key: str, value: str):
+        if self.handle:
+            self.libpam.pam_putenv(self.handle, f"{key}={value}".encode("utf-8"))
+
+    def open_session(self) -> dict[str, str]:
+        if self.libpam.pam_setcred(self.handle, PAM_ESTABLISH_CRED) == PAM_SUCCESS:
+            self.cred_set = True
+        rc = self.libpam.pam_open_session(self.handle, 0)
+        if rc != PAM_SUCCESS:
+            raise RuntimeError(f"pam_open_session failed: {self._err(rc)}")
+        self.opened = True
+        env = {}
+        ptr = self.libpam.pam_getenvlist(self.handle)
+        if ptr:
+            i = 0
+            while ptr[i]:
+                item = ptr[i].decode("utf-8", errors="ignore")
+                if "=" in item:
+                    k, v = item.split("=", 1)
+                    env[k] = v
+                i += 1
+        return env
+
+    def end(self, status: int = PAM_SUCCESS):
+        if not self.handle:
+            return
+        try:
+            if self.opened:
+                self.libpam.pam_close_session(self.handle, PAM_SILENT)
+                self.opened = False
+            if self.cred_set:
+                self.libpam.pam_setcred(self.handle, PAM_DELETE_CRED | PAM_SILENT)
+                self.cred_set = False
+            self.libpam.pam_end(self.handle, status)
+        finally:
+            self.handle = ctypes.c_void_p()
+
+
+# ── System Discovery: Users, Sessions, Config & State ───────────────────────
+
+
+def load_config() -> dict:
+    cfg = {
+        "vt": 7,
+        "default_session": "unity-7.8-wayland",
+        "greeter_user": "",
+        "auto_login_user": "",
+        "auto_login_session": "",
+        "wallpaper": "",
+    }
+    if os.path.isfile(CONF_PATH):
+        cp = configparser.ConfigParser()
+        try:
+            cp.read(CONF_PATH, encoding="utf-8")
+            sec = cp["unity-dm"] if "unity-dm" in cp else {}
+            if "vt" in sec:
+                cfg["vt"] = max(1, min(12, int(sec["vt"])))
+            for k in ("default_session", "greeter_user", "auto_login_user", "auto_login_session", "wallpaper"):
+                if k in sec:
+                    cfg[k] = sec[k].strip()
+        except Exception:
+            pass
+    return cfg
+
+
+def load_state() -> dict:
+    try:
+        if os.path.isfile(STATE_FILE):
+            return json.load(open(STATE_FILE, "r", encoding="utf-8"))
+    except Exception:
+        pass
+    return {"last_user": "", "user_sessions": {}}
+
+
+def save_state(state: dict):
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2)
+        os.replace(tmp, STATE_FILE)
+    except Exception:
+        pass
+
+
+def discover_users() -> list[dict]:
+    users = []
+    min_uid = 1000
+    max_uid = 60000
+    try:
+        for line in open("/etc/login.defs", "r", encoding="utf-8"):
+            s = line.strip()
+            if s.startswith("UID_MIN"):
+                min_uid = int(s.split()[1])
+            elif s.startswith("UID_MAX"):
+                max_uid = int(s.split()[1])
+    except Exception:
+        pass
+
+    for pw in pwd.getpwall():
+        if pw.pw_uid < min_uid or pw.pw_uid > max_uid:
+            continue
+        shell = (pw.pw_shell or "").strip()
+        if not shell or shell.endswith(("nologin", "false", "/sync")):
+            continue
+        fullname = (pw.pw_gecos or "").split(",")[0].strip() or pw.pw_name
+        avatar = ""
+        for cand in (
+            f"/var/lib/AccountsService/icons/{pw.pw_name}",
+            os.path.join(pw.pw_dir, ".face"),
+            os.path.join(pw.pw_dir, ".face.icon"),
+        ):
+            if os.path.isfile(cand):
+                avatar = cand
+                break
+        users.append({
+            "username": pw.pw_name,
+            "fullname": fullname,
+            "home": pw.pw_dir,
+            "uid": pw.pw_uid,
+            "avatar": avatar,
+        })
+    users.sort(key=lambda u: u["username"])
+    return users
+
+
+def discover_sessions() -> list[dict]:
+    sessions = []
+    seen = set()
+    search_dirs = [
+        ("/usr/share/wayland-sessions", "wayland"),
+        ("/usr/local/share/wayland-sessions", "wayland"),
+        ("/usr/share/xsessions", "x11"),
+        ("/usr/local/share/xsessions", "x11"),
+    ]
+    for sdir, stype in search_dirs:
+        if not os.path.isdir(sdir):
+            continue
+        for fn in sorted(os.listdir(sdir)):
+            if not fn.endswith(".desktop"):
+                continue
+            sid = fn[:-8]
+            key = f"{stype}:{sid}"
+            if key in seen:
+                continue
+            full = os.path.join(sdir, fn)
+            cp = configparser.ConfigParser(interpolation=None)
+            try:
+                cp.read(full, encoding="utf-8")
+                if "Desktop Entry" not in cp:
+                    continue
+                de = cp["Desktop Entry"]
+                if de.get("Hidden", "").lower() == "true" or de.get("NoDisplay", "").lower() == "true":
+                    continue
+                exec_cmd = de.get("Exec", "").strip()
+                if not exec_cmd:
+                    continue
+                try_exec = de.get("TryExec", "").strip()
+                if try_exec and not (os.path.isfile(try_exec) or shutil.which(try_exec)):
+                    continue
+                name = de.get("Name", sid).strip()
+                desktop_names = de.get("DesktopNames", "").strip()
+                seen.add(key)
+                sessions.append({
+                    "id": sid,
+                    "name": name,
+                    "exec": exec_cmd,
+                    "type": stype,
+                    "desktop_names": desktop_names or sid,
+                    "comment": de.get("Comment", "").strip(),
+                })
+            except Exception:
+                continue
+
+    def _rank(s):
+        sid = s["id"].lower()
+        if sid == "unity-7.8-wayland":
+            return (0, s["name"])
+        if sid == "unity-7.8-x11":
+            return (1, s["name"])
+        if "unity" in sid:
+            return (2, s["name"])
+        return (3, s["name"])
+
+    sessions.sort(key=_rank)
+    return sessions
+
+
+def find_free_display() -> str:
+    for n in range(0, 32):
+        if not os.path.exists(f"/tmp/.X11-unix/X{n}") and not os.path.exists(f"/tmp/.X{n}-lock"):
+            return f":{n}"
+    return ":0"
+
+
+def find_xorg_bin() -> str:
+    for p in ("/usr/lib/xorg/Xorg", "/usr/bin/Xorg", "/usr/bin/X"):
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return shutil.which("Xorg") or "/usr/bin/Xorg"
+
+
+def resolve_greeter_account(preferred: str = "") -> tuple[int, int, str]:
+    for cand in (preferred, "unity-dm", "lightdm", "gdm", "sddm", "nobody"):
+        if not cand:
+            continue
+        try:
+            pw = pwd.getpwnam(cand)
+            return pw.pw_uid, pw.pw_gid, pw.pw_name
+        except KeyError:
+            continue
+    return 65534, 65534, "nobody"
+
+
+def generate_xauth(auth_path: str, display: str, uid: int, gid: int):
+    cookie = secrets.token_hex(16)
+    try:
+        if os.path.exists(auth_path):
+            os.unlink(auth_path)
+    except Exception:
+        pass
+    subprocess.run(
+        ["xauth", "-f", auth_path, "add", display, "MIT-MAGIC-COOKIE-1", cookie],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    try:
+        os.chown(auth_path, uid, gid)
+        os.chmod(auth_path, 0o600)
+    except Exception:
+        pass
+
+
+def start_xorg(display: str, vt: int, auth_path: str) -> subprocess.Popen:
+    xorg = find_xorg_bin()
+    cmd = [xorg, display, f"vt{vt}", "-auth", auth_path, "-nolisten", "tcp", "-noreset", "-novtswitch"]
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    disp_num = display.lstrip(":")
+    sock = f"/tmp/.X11-unix/X{disp_num}"
+    for _ in range(100):
+        if os.path.exists(sock):
+            break
+        if proc.poll() is not None:
+            break
+        time.sleep(0.05)
+    return proc
+
+
+def stop_proc(proc: subprocess.Popen | None):
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=4)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+
+
+# ── Main Display Manager Controller ─────────────────────────────────────────
+
+
+class UnityDisplayManager:
+    def __init__(self):
+        self.cfg = load_config()
+        self.state = load_state()
+        self.running = True
+        self.xorg_proc: subprocess.Popen | None = None
+        self.greeter_proc: subprocess.Popen | None = None
+        signal.signal(signal.SIGTERM, self._on_sig)
+        signal.signal(signal.SIGINT, self._on_sig)
+
+    def _on_sig(self, *_args):
+        self.running = False
+        stop_proc(self.greeter_proc)
+        stop_proc(self.xorg_proc)
+
+    def _prepare_runtime(self, g_uid: int, g_gid: int) -> tuple[str, str]:
+        os.makedirs(RUN_DIR, mode=0o755, exist_ok=True)
+        ghome = os.path.join(RUN_DIR, "greeter-home")
+        os.makedirs(ghome, mode=0o700, exist_ok=True)
+        os.chown(ghome, g_uid, g_gid)
+        xauth = os.path.join(RUN_DIR, "greeter.Xauthority")
+        return ghome, xauth
+
+    def run_greeter_round(self) -> tuple[PamSession | None, dict | None]:
+        """Start greeter Xorg + unity-78-greeter and return (authenticated_pam, chosen_session)."""
+        g_uid, g_gid, g_user = resolve_greeter_account(self.cfg["greeter_user"])
+        ghome, xauth = self._prepare_runtime(g_uid, g_gid)
+        vt = self.cfg["vt"]
+        subprocess.run(["chvt", str(vt)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+        display = find_free_display()
+        generate_xauth(xauth, display, g_uid, g_gid)
+        self.xorg_proc = start_xorg(display, vt, xauth)
+
+        # Open IPC socket for unity-78-greeter
+        if os.path.exists(SOCK_PATH):
+            os.unlink(SOCK_PATH)
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(SOCK_PATH)
+        os.chown(SOCK_PATH, 0, g_gid)
+        os.chmod(SOCK_PATH, 0o660)
+        srv.listen(4)
+        srv.settimeout(0.5)
+
+        sessions = discover_sessions()
+        users = discover_users()
+
+        env = {
+            "PATH": f"{PREFIX}/bin:/usr/local/bin:/usr/bin:/bin",
+            "LD_LIBRARY_PATH": f"{PREFIX}/lib",
+            "DISPLAY": display,
+            "XAUTHORITY": xauth,
+            "HOME": ghome,
+            "USER": g_user,
+            "XDG_CONFIG_HOME": os.path.join(ghome, ".config"),
+            "XDG_CACHE_HOME": os.path.join(ghome, ".cache"),
+            "XDG_DATA_DIRS": f"{PREFIX}/share:/usr/local/share:/usr/share",
+            "GTK_THEME": "Unity-Chameleon",
+            "UNITY_78_PREFIX": PREFIX,
+        }
+
+        def _drop_greeter():
+            os.setsid()
+            os.setgid(g_gid)
+            os.setuid(g_uid)
+
+        self.greeter_proc = subprocess.Popen(
+            ["/usr/bin/python3", GREETER_BIN, "--socket", SOCK_PATH],
+            env=env,
+            preexec_fn=_drop_greeter,
+        )
+
+        authed_pam = None
+        chosen_session = None
+
+        try:
+            while self.running and self.greeter_proc.poll() is None and authed_pam is None:
+                try:
+                    conn, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                with conn:
+                    raw = b""
+                    while not raw.endswith(b"\n"):
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        raw += chunk
+                    if not raw:
+                        continue
+                    try:
+                        req = json.loads(raw.decode("utf-8"))
+                    except Exception:
+                        continue
+                    cmd = req.get("cmd")
+                    if cmd == "get_state":
+                        resp = {
+                            "ok": True,
+                            "users": users,
+                            "sessions": sessions,
+                            "last_user": self.state.get("last_user", ""),
+                            "user_sessions": self.state.get("user_sessions", {}),
+                            "default_session": self.cfg["default_session"],
+                            "hostname": socket.gethostname(),
+                            "wallpaper": self.cfg["wallpaper"],
+                        }
+                        conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                    elif cmd == "authenticate":
+                        uname = str(req.get("username", "")).strip()
+                        pw_txt = str(req.get("password", ""))
+                        sid = str(req.get("session_id", "")).strip()
+                        pam = PamSession("unity-dm", uname, pw_txt)
+                        ok, err = pam.authenticate()
+                        if ok:
+                            sess = next((s for s in sessions if s["id"] == sid), sessions[0] if sessions else None)
+                            if sess is None:
+                                pam.end()
+                                conn.sendall((json.dumps({"ok": False, "error": "No desktop sessions found"}) + "\n").encode("utf-8"))
+                            else:
+                                authed_pam = pam
+                                chosen_session = sess
+                                self.state["last_user"] = uname
+                                self.state.setdefault("user_sessions", {})[uname] = sess["id"]
+                                save_state(self.state)
+                                conn.sendall((json.dumps({"ok": True}) + "\n").encode("utf-8"))
+                        else:
+                            conn.sendall((json.dumps({"ok": False, "error": err or "Incorrect password"}) + "\n").encode("utf-8"))
+                    elif cmd == "power":
+                        act = req.get("action")
+                        if act in ("poweroff", "reboot", "suspend", "hibernate"):
+                            conn.sendall((json.dumps({"ok": True}) + "\n").encode("utf-8"))
+                            subprocess.Popen(["systemctl", act], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        else:
+                            conn.sendall((json.dumps({"ok": False, "error": "Invalid power action"}) + "\n").encode("utf-8"))
+        finally:
+            srv.close()
+            try:
+                os.unlink(SOCK_PATH)
+            except Exception:
+                pass
+            stop_proc(self.greeter_proc)
+            self.greeter_proc = None
+            stop_proc(self.xorg_proc)
+            self.xorg_proc = None
+
+        return authed_pam, chosen_session
+
+    def launch_user_session(self, pam: PamSession, session: dict):
+        """Open PAM/systemd-logind session and execute either a Wayland or X11 desktop session."""
+        pw = pwd.getpwnam(pam.username)
+        vt = self.cfg["vt"]
+        stype = session.get("type", "wayland")
+        user_xorg = None
+        user_xauth = os.path.join(pw.pw_dir, ".Xauthority")
+        display = None
+
+        try:
+            if stype == "x11":
+                display = find_free_display()
+                generate_xauth(user_xauth, display, pw.pw_uid, pw.pw_gid)
+                user_xorg = start_xorg(display, vt, user_xauth)
+
+            pam.putenv("XDG_SEAT", "seat0")
+            pam.putenv("XDG_VTNR", str(vt))
+            pam.putenv("XDG_SESSION_CLASS", "user")
+            pam.putenv("XDG_SESSION_TYPE", stype)
+            pam.putenv("XDG_SESSION_DESKTOP", session["id"])
+            pam.putenv("XDG_CURRENT_DESKTOP", session.get("desktop_names", session["id"]).replace(";", ":"))
+            if display:
+                pam.putenv("DISPLAY", display)
+                pam.putenv("XAUTHORITY", user_xauth)
+
+            pam_env = pam.open_session()
+            env = {
+                "HOME": pw.pw_dir,
+                "USER": pw.pw_name,
+                "LOGNAME": pw.pw_name,
+                "SHELL": pw.pw_shell or "/bin/bash",
+                "PATH": f"{PREFIX}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                "XDG_SEAT": "seat0",
+                "XDG_VTNR": str(vt),
+                "XDG_SESSION_CLASS": "user",
+                "XDG_SESSION_TYPE": stype,
+                "XDG_SESSION_DESKTOP": session["id"],
+                "XDG_CURRENT_DESKTOP": session.get("desktop_names", session["id"]).replace(";", ":"),
+                "XDG_RUNTIME_DIR": pam_env.get("XDG_RUNTIME_DIR", f"/run/user/{pw.pw_uid}"),
+            }
+            env.update(pam_env)
+            if display:
+                env["DISPLAY"] = display
+                env["XAUTHORITY"] = user_xauth
+
+            cmd = shlex.split(session["exec"])
+
+            def _drop_user():
+                os.setsid()
+                os.initgroups(pw.pw_name, pw.pw_gid)
+                os.setgid(pw.pw_gid)
+                os.setuid(pw.pw_uid)
+                os.chdir(pw.pw_dir)
+
+            sess_proc = subprocess.Popen(cmd, env=env, preexec_fn=_drop_user)
+            sess_proc.wait()
+        finally:
+            stop_proc(user_xorg)
+            pam.end()
+
+    def run_forever(self):
+        while self.running:
+            pam, sess = self.run_greeter_round()
+            if pam is not None and sess is not None and self.running:
+                try:
+                    self.launch_user_session(pam, sess)
+                except Exception as e:
+                    sys.stderr.write(f"unity-dm session error: {e}\n")
+                    pam.end()
+            else:
+                time.sleep(0.5)
+
+
+def main():
+    if os.geteuid() != 0 and "--dump-discovery" not in sys.argv:
+        sys.stderr.write("unity-dm must be run as root (via unity-dm.service). Use unity-78-greeter --preview to preview UI.\n")
+        sys.exit(1)
+    if "--dump-discovery" in sys.argv:
+        print(json.dumps({"users": discover_users(), "sessions": discover_sessions(), "config": load_config()}, indent=2))
+        return
+    UnityDisplayManager().run_forever()
+
+
+if __name__ == "__main__":
+    main()

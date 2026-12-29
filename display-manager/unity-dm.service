@@ -1,0 +1,18 @@
+[Unit]
+Description=Unity 7.8 Standalone Display Manager (unity-dm)
+Documentation=https://github.com/gauthamnair2005/Unity
+Conflicts=getty@tty1.service
+After=systemd-user-sessions.service getty@tty1.service plymouth-quit.service systemd-logind.service
+
+[Service]
+Type=simple
+Environment=UNITY_78_PREFIX=/opt/unity-7.8
+Environment=PATH=/opt/unity-7.8/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/bin/python3 /opt/unity-7.8/sbin/unity-dm
+Restart=always
+RestartSec=2
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+Alias=display-manager.service

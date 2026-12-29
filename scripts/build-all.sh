@@ -295,6 +295,17 @@ install -m 755 "$ROOT/apps/unity-clipboard-emoji/unity-clipboard-emoji" "$STAGE/
 install -m 755 "$ROOT/apps/unity-panel-shell/unity-78-panel-shell" "$STAGE/libexec/unity-78-panel-shell"
 install -m 755 "$ROOT/apps/unity-osk/unity-78-osk" "$STAGE/libexec/unity-78-osk"
 install -m 755 "$ROOT/apps/unity-media-monitor/unity-78-media-monitor" "$STAGE/libexec/unity-78-media-monitor"
+install -m 755 "$ROOT/apps/unity-lockscreen/unity-78-lockscreen" "$STAGE/libexec/unity-78-lockscreen"
+install -m 755 "$ROOT/apps/unity-lockscreen/unity-78-lock" "$STAGE/bin/unity-78-lock"
+
+# Standalone Unity 7.8 Display Manager (`unity-dm`) & MUA Greeter (`unity-78-greeter`)
+install -d "$STAGE/sbin" "$STAGE/etc" "$STAGE/share/unity-dm"
+install -m 755 "$ROOT/display-manager/unity-dm" "$STAGE/sbin/unity-dm"
+install -m 755 "$ROOT/display-manager/unity-78-greeter" "$STAGE/libexec/unity-78-greeter"
+install -m 755 "$ROOT/display-manager/unity-dm-ctl" "$STAGE/bin/unity-dm-ctl"
+install -m 644 "$ROOT/display-manager/unity-dm.conf" "$STAGE/etc/unity-dm.conf"
+install -m 644 "$ROOT/display-manager/unity-dm.service" "$STAGE/share/unity-dm/unity-dm.service"
+install -m 644 "$ROOT/display-manager/pam.d/unity-dm" "$STAGE/share/unity-dm/pam-unity-dm"
 
 install -m 644 "$ROOT/apps/applications"/unity-*.desktop "$STAGE/share/applications/"
 install -m 644 "$ROOT/apps/unity-notes/unity-notes.desktop" "$STAGE/share/applications/"

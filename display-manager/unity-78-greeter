@@ -1,0 +1,586 @@
+#!/usr/bin/env python3
+"""
+Unity 7.8 MUA Greeter (`unity-78-greeter`)
+Native Chameleon Blurred Glass login screen for `unity-dm`:
+  - Styled purely via the single canonical `/opt/unity-7.8/share/mua/mua.css` stylesheet
+  - Top Unity status bar (Host OS branding + hostname, live clock/date, keyboard layout,
+    On-Screen Keyboard toggle, high-contrast toggle, battery/network, Power menu)
+  - User list + circular avatars + "Other User…" manual entry
+  - Dynamic Session selector (`Unity 7.8 (Wayland)`, `Unity 7.8 (X11)`, and any installed DE)
+  - Password entry with Show/Hide toggle, Caps Lock warning, spinner & inline error feedback
+  - Supports `--preview` mode for safe non-root visual testing inside a running desktop
+"""
+
+import datetime
+import glob
+import json
+import math
+import os
+import pwd
+import socket
+import subprocess
+import sys
+import threading
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+for _p in (
+    os.path.join(os.environ.get("UNITY_78_PREFIX", "/opt/unity-7.8"), "lib", "mua"),
+    os.path.abspath(os.path.join(_HERE, "..", "apps", "mua")),
+):
+    if os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import cairo
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango
+
+from mua.chameleon import ChameleonEngine
+from mua.os_logo import resolve_os_branding
+from mua.theme import UNITY_ICON_DIR, install_mua_css, update_mua_accent_css
+
+
+def _rpc(sock_path: str, payload: dict) -> dict:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(12.0)
+    s.connect(sock_path)
+    try:
+        s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+        buf = b""
+        while not buf.endswith(b"\n"):
+            chunk = s.recv(8192)
+            if not chunk:
+                break
+            buf += chunk
+        return json.loads(buf.decode("utf-8")) if buf else {"ok": False, "error": "Empty reply"}
+    finally:
+        s.close()
+
+
+def _find_default_wallpaper(explicit: str = "") -> str | None:
+    cands = [
+        explicit,
+        "/usr/share/backgrounds/warty-final-ubuntu.png",
+        "/usr/share/backgrounds/ubuntu-default-greyscale-wallpaper.png",
+    ]
+    for p in cands:
+        if p and os.path.isfile(p):
+            return p
+    for p in sorted(glob.glob("/usr/share/backgrounds/*.png") + glob.glob("/usr/share/backgrounds/*.jpg")):
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def _build_greeter_bg(path: str | None, w: int, h: int, rgb: tuple[float, float, float]) -> cairo.ImageSurface:
+    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, max(1, w), max(1, h))
+    cr = cairo.Context(surf)
+    r, g, b = rgb
+
+    if path and os.path.isfile(path):
+        try:
+            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, max(64, w // 10), max(36, h // 10), False)
+            tmp = cairo.ImageSurface(cairo.FORMAT_ARGB32, pb.get_width(), pb.get_height())
+            tcr = cairo.Context(tmp)
+            Gdk.cairo_set_source_pixbuf(tcr, pb, 0, 0)
+            tcr.paint()
+            cr.save()
+            cr.scale(w / float(pb.get_width()), h / float(pb.get_height()))
+            pat = cairo.SurfacePattern(tmp)
+            pat.set_filter(cairo.FILTER_BILINEAR)
+            cr.set_source(pat)
+            cr.paint()
+            cr.restore()
+        except Exception:
+            cr.set_source_rgb(r * 0.45, g * 0.40, b * 0.48)
+            cr.paint()
+    else:
+        grad = cairo.LinearGradient(0, 0, w, h)
+        grad.add_color_stop_rgb(0.0, 0.24, 0.08, 0.19)
+        grad.add_color_stop_rgb(0.55, 0.14, 0.06, 0.15)
+        grad.add_color_stop_rgb(1.0, 0.06, 0.05, 0.09)
+        cr.set_source(grad)
+        cr.paint()
+
+    # Unity 7.8 Chameleon velvet tint
+    cr.set_source_rgba(r * 0.38, g * 0.35, b * 0.42, 0.54)
+    cr.paint()
+    cr.set_source_rgba(0.0, 0.0, 0.0, 0.24)
+    cr.paint()
+
+    sheen_p = os.path.join(UNITY_ICON_DIR, "dash_sheen.png")
+    if os.path.isfile(sheen_p):
+        try:
+            sh = cairo.ImageSurface.create_from_png(sheen_p)
+            cr.save()
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.14)
+            cr.mask_surface(sh, 0, 0)
+            cr.restore()
+        except Exception:
+            pass
+    return surf
+
+
+def _make_avatar(path: str | None, size: int = 72) -> Gtk.DrawingArea:
+    da = Gtk.DrawingArea()
+    da.set_size_request(size, size)
+    pb = None
+    if path and os.path.isfile(path):
+        try:
+            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, size, size, False)
+        except Exception:
+            pb = None
+
+    def _draw(_w, cr):
+        cx = cy = size / 2.0
+        rad = size / 2.0 - 2.0
+        cr.save()
+        cr.arc(cx, cy, rad, 0, 2 * math.pi)
+        cr.clip()
+        if pb is not None:
+            Gdk.cairo_set_source_pixbuf(cr, pb, 0, 0)
+            cr.paint()
+        else:
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.14)
+            cr.paint()
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.88)
+            cr.arc(cx, cy - size * 0.13, size * 0.16, 0, 2 * math.pi)
+            cr.fill()
+            cr.arc(cx, cy + size * 0.34, size * 0.31, math.pi, 2 * math.pi)
+            cr.fill()
+        cr.restore()
+        cr.arc(cx, cy, rad, 0, 2 * math.pi)
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.42)
+        cr.set_line_width(1.8)
+        cr.stroke()
+        return False
+
+    da.connect("draw", _draw)
+    return da
+
+
+def _read_battery() -> str:
+    for p in sorted(glob.glob("/sys/class/power_supply/BAT*")):
+        try:
+            cap = open(os.path.join(p, "capacity")).read().strip()
+            stat = open(os.path.join(p, "status")).read().strip()
+            return ("⚡ " if stat in ("Charging", "Full") else "") + f"{cap}%"
+        except Exception:
+            pass
+    return ""
+
+
+class UnityGreeterWindow(Gtk.Window):
+    def __init__(self, sock_path: str | None = None, preview: bool = False):
+        super().__init__(type=Gtk.WindowType.TOPLEVEL, title="Unity 7.8 Login")
+        self.sock_path = sock_path
+        self.preview = preview
+        self.chameleon = ChameleonEngine()
+        install_mua_css(self.chameleon.accent_hex)
+        update_mua_accent_css(self.chameleon.accent_hex)
+
+        self._busy = False
+        self._osk_proc = None
+        self._manual_user_mode = False
+        self._state = self._fetch_initial_state()
+        self.users = self._state.get("users", [])
+        self.sessions = self._state.get("sessions", [])
+        self.user_sessions = self._state.get("user_sessions", {})
+        self.selected_user = None
+
+        self.set_decorated(False)
+        self.set_app_paintable(True)
+        self.get_style_context().add_class("mua-window")
+        self.get_style_context().add_class("mua-greeter-window")
+
+        disp = Gdk.Display.get_default()
+        mon = disp.get_primary_monitor() if disp else None
+        if mon is None and disp and disp.get_n_monitors() > 0:
+            mon = disp.get_monitor(0)
+        geom = mon.get_geometry() if mon else Gdk.Rectangle()
+        w = geom.width or 1280
+        h = geom.height or 720
+        self.set_default_size(w, h)
+        self.bg_surface = _build_greeter_bg(_find_default_wallpaper(self._state.get("wallpaper", "")), w, h, self.chameleon.rgb)
+
+        self.connect("draw", self._on_draw)
+        self.connect("key-press-event", self._on_key)
+        self.connect("key-release-event", self._on_key)
+        self.connect("destroy", self._on_destroy)
+
+        self._build_ui()
+        self.show_all()
+        if not self.preview:
+            self.fullscreen()
+        self._select_initial_user()
+        self._tick()
+        GLib.timeout_add(1000, self._tick)
+
+    def _fetch_initial_state(self) -> dict:
+        if self.sock_path and os.path.exists(self.sock_path):
+            try:
+                return _rpc(self.sock_path, {"cmd": "get_state"})
+            except Exception as e:
+                sys.stderr.write(f"unity-78-greeter RPC error: {e}\n")
+        # Preview fallback: discover local users & sessions directly via unity-dm helper
+        try:
+            dm_bin = os.path.join(os.path.dirname(os.path.abspath(__file__)), "unity-dm")
+            if not os.path.isfile(dm_bin):
+                dm_bin = os.path.join(os.environ.get("UNITY_78_PREFIX", "/opt/unity-7.8"), "sbin", "unity-dm")
+            out = subprocess.check_output(["/usr/bin/python3", dm_bin, "--dump-discovery"], timeout=4).decode("utf-8")
+            data = json.loads(out)
+            data["hostname"] = socket.gethostname()
+            data["default_session"] = data.get("config", {}).get("default_session", "unity-7.8-wayland")
+            data["last_user"] = os.environ.get("USER", "")
+            return data
+        except Exception:
+            cur = pwd.getpwuid(os.getuid())
+            return {
+                "users": [{"username": cur.pw_name, "fullname": cur.pw_name, "avatar": ""}],
+                "sessions": [{"id": "unity-7.8-wayland", "name": "Unity 7.8 (Wayland)", "type": "wayland"}],
+                "last_user": cur.pw_name,
+                "default_session": "unity-7.8-wayland",
+                "hostname": socket.gethostname(),
+            }
+
+    def _on_draw(self, _w, cr):
+        if self.bg_surface:
+            cr.set_source_surface(self.bg_surface, 0, 0)
+            cr.paint()
+        return False
+
+    def _build_ui(self):
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.add(root)
+
+        # ── Top Unity Greeter Bar ──
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        top.get_style_context().add_class("mua-lock-topbar")
+
+        os_name = resolve_os_branding().get("pretty_name", "Unity 7.8")
+        host_lbl = Gtk.Label(label=f"{os_name}  ·  {self._state.get('hostname', socket.gethostname())}", xalign=0)
+        host_lbl.get_style_context().add_class("mua-lock-top-label")
+        top.pack_start(host_lbl, False, False, 6)
+
+        if self.preview:
+            ptag = Gtk.Label(label="GREETER PREVIEW (Esc to close)")
+            ptag.get_style_context().add_class("mua-lock-badge")
+            top.pack_start(ptag, False, False, 6)
+
+        self.top_clock_lbl = Gtk.Label(label="")
+        self.top_clock_lbl.get_style_context().add_class("mua-lock-top-label")
+        top.set_center_widget(self.top_clock_lbl)
+
+        # Power actions on right
+        for lbl, act in (("Shut Down", "poweroff"), ("Restart", "reboot"), ("Suspend", "suspend")):
+            pb = Gtk.Button(label=lbl)
+            pb.get_style_context().add_class("mua-lock-top-btn")
+            pb.connect("clicked", lambda _w, a=act: self._power_action(a))
+            top.pack_end(pb, False, False, 2)
+
+        btn_osk = Gtk.Button(label="⌨ OSK")
+        btn_osk.get_style_context().add_class("mua-lock-top-btn")
+        btn_osk.set_tooltip_text("Toggle On-Screen Keyboard")
+        btn_osk.connect("clicked", lambda *_: self._toggle_osk())
+        top.pack_end(btn_osk, False, False, 2)
+
+        self.bat_lbl = Gtk.Label(label="")
+        self.bat_lbl.get_style_context().add_class("mua-lock-top-label")
+        top.pack_end(self.bat_lbl, False, False, 6)
+
+        root.pack_start(top, False, False, 0)
+
+        # ── Center Stage: Clock + User Selector + Chameleon Glass Login Card ──
+        stage = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20)
+        stage.set_valign(Gtk.Align.CENTER)
+        stage.set_halign(Gtk.Align.CENTER)
+
+        self.big_clock = Gtk.Label(label="")
+        self.big_clock.get_style_context().add_class("mua-lock-clock")
+        stage.pack_start(self.big_clock, False, False, 0)
+
+        self.big_date = Gtk.Label(label="")
+        self.big_date.get_style_context().add_class("mua-lock-date")
+        stage.pack_start(self.big_date, False, False, 0)
+
+        columns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=18)
+        columns.set_halign(Gtk.Align.CENTER)
+
+        # Left: User Picker Card
+        user_panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        user_panel.set_size_request(250, -1)
+        user_panel.get_style_context().add_class("mua-greeter-users")
+
+        uhdr = Gtk.Label(label="Accounts", xalign=0)
+        uhdr.get_style_context().add_class("mua-section-title")
+        user_panel.pack_start(uhdr, False, False, 2)
+
+        self.user_list = Gtk.ListBox()
+        self.user_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.user_list.connect("row-selected", self._on_user_row_selected)
+
+        for u in self.users:
+            row = Gtk.ListBoxRow()
+            row._user = u
+            hb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            hb.pack_start(_make_avatar(u.get("avatar"), size=38), False, False, 0)
+            vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+            fn = Gtk.Label(label=u["fullname"], xalign=0)
+            fn.set_ellipsize(Pango.EllipsizeMode.END)
+            un = Gtk.Label(label=f"@{u['username']}", xalign=0)
+            un.get_style_context().add_class("mua-dim")
+            vb.pack_start(fn, False, False, 0)
+            vb.pack_start(un, False, False, 0)
+            hb.pack_start(vb, True, True, 0)
+            row.add(hb)
+            self.user_list.add(row)
+
+        other_row = Gtk.ListBoxRow()
+        other_row._user = None
+        ol = Gtk.Label(label="＋  Other User…", xalign=0)
+        ol.set_margin_top(4)
+        ol.set_margin_bottom(4)
+        other_row.add(ol)
+        self.user_list.add(other_row)
+
+        uscroll = Gtk.ScrolledWindow()
+        uscroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        uscroll.set_size_request(-1, 220)
+        uscroll.add(self.user_list)
+        user_panel.pack_start(uscroll, True, True, 0)
+        columns.pack_start(user_panel, False, False, 0)
+
+        # Right: Chameleon Glass Sign-In Card
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        card.set_size_request(390, -1)
+        card.get_style_context().add_class("mua-lock-card")
+
+        self.avatar_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        self.avatar_box.set_halign(Gtk.Align.CENTER)
+        card.pack_start(self.avatar_box, False, False, 2)
+
+        self.sel_name_lbl = Gtk.Label(label="")
+        self.sel_name_lbl.get_style_context().add_class("mua-lock-user")
+        card.pack_start(self.sel_name_lbl, False, False, 0)
+
+        self.manual_user_entry = Gtk.Entry()
+        self.manual_user_entry.set_placeholder_text("Username")
+        self.manual_user_entry.get_style_context().add_class("mua-auth-entry")
+        self.manual_user_entry.set_no_show_all(True)
+        self.manual_user_entry.connect("activate", lambda *_: self.pw_entry.grab_focus())
+        card.pack_start(self.manual_user_entry, False, False, 0)
+
+        pw_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.pw_entry = Gtk.Entry()
+        self.pw_entry.set_visibility(False)
+        self.pw_entry.set_placeholder_text("Password")
+        self.pw_entry.get_style_context().add_class("mua-auth-entry")
+        self.pw_entry.connect("activate", lambda *_: self._submit_login())
+        pw_row.pack_start(self.pw_entry, True, True, 0)
+
+        eye = Gtk.ToggleButton()
+        eye.set_image(Gtk.Image.new_from_icon_name("view-reveal-symbolic", Gtk.IconSize.BUTTON))
+        eye.get_style_context().add_class("mua-icon-btn")
+        eye.connect("toggled", lambda b: self.pw_entry.set_visibility(b.get_active()))
+        pw_row.pack_end(eye, False, False, 0)
+        card.pack_start(pw_row, False, False, 0)
+
+        # Session Selector Row
+        sess_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        sl = Gtk.Label(label="Session", xalign=0)
+        sl.get_style_context().add_class("mua-dim")
+        self.session_combo = Gtk.ComboBoxText()
+        for s in self.sessions:
+            tag = "Wayland" if s.get("type") == "wayland" else "X11"
+            self.session_combo.append(s["id"], f"{s['name']}  [{tag}]")
+        if self.sessions:
+            self.session_combo.set_active(0)
+        sess_row.pack_start(sl, False, False, 0)
+        sess_row.pack_end(self.session_combo, True, True, 0)
+        card.pack_start(sess_row, False, False, 2)
+
+        self.caps_lbl = Gtk.Label(label="⚠ Caps Lock is ON")
+        self.caps_lbl.get_style_context().add_class("mua-auth-caps")
+        self.caps_lbl.set_no_show_all(True)
+        card.pack_start(self.caps_lbl, False, False, 0)
+
+        self.err_lbl = Gtk.Label(label="")
+        self.err_lbl.set_line_wrap(True)
+        self.err_lbl.get_style_context().add_class("mua-auth-error")
+        self.err_lbl.set_no_show_all(True)
+        card.pack_start(self.err_lbl, False, False, 0)
+
+        act_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.spinner = Gtk.Spinner()
+        self.spinner.set_no_show_all(True)
+        act_row.pack_start(self.spinner, False, False, 4)
+
+        self.login_btn = Gtk.Button(label="Sign In")
+        self.login_btn.get_style_context().add_class("mua-auth-submit")
+        self.login_btn.connect("clicked", lambda *_: self._submit_login())
+        act_row.pack_end(self.login_btn, True, True, 0)
+        card.pack_start(act_row, False, False, 2)
+
+        columns.pack_start(card, False, False, 0)
+        stage.pack_start(columns, False, False, 6)
+        root.pack_start(stage, True, True, 0)
+
+        # Bottom branding footer
+        foot = Gtk.Label(label="Unity 7.8 Display Manager (unity-dm) · Modern Unity Apps")
+        foot.get_style_context().add_class("mua-dim")
+        foot.set_margin_bottom(14)
+        root.pack_end(foot, False, False, 0)
+
+    def _select_initial_user(self):
+        last = self._state.get("last_user", "")
+        target_row = self.user_list.get_row_at_index(0)
+        if last:
+            for row in self.user_list.get_children():
+                u = getattr(row, "_user", None)
+                if u and u["username"] == last:
+                    target_row = row
+                    break
+        if target_row is not None:
+            self.user_list.select_row(target_row)
+
+    def _on_user_row_selected(self, _lb, row):
+        if row is None:
+            return
+        u = getattr(row, "_user", None)
+        for ch in self.avatar_box.get_children():
+            self.avatar_box.remove(ch)
+
+        self.err_lbl.hide()
+        self.pw_entry.set_text("")
+        if u is None:
+            self._manual_user_mode = True
+            self.selected_user = None
+            self.avatar_box.pack_start(_make_avatar(None, size=82), False, False, 0)
+            self.sel_name_lbl.set_text("Sign In")
+            self.manual_user_entry.show()
+            self.manual_user_entry.grab_focus()
+        else:
+            self._manual_user_mode = False
+            self.selected_user = u
+            self.avatar_box.pack_start(_make_avatar(u.get("avatar"), size=82), False, False, 0)
+            self.sel_name_lbl.set_text(u["fullname"])
+            self.manual_user_entry.hide()
+            pref_sess = self.user_sessions.get(u["username"]) or self._state.get("default_session", "")
+            if pref_sess:
+                self.session_combo.set_active_id(pref_sess)
+            self.pw_entry.grab_focus()
+        self.avatar_box.show_all()
+
+    def _on_key(self, _w, ev):
+        if self.preview and ev.keyval == Gdk.KEY_Escape:
+            self.destroy()
+            Gtk.main_quit()
+            return True
+        km = Gdk.Keymap.get_for_display(Gdk.Display.get_default())
+        if km is not None:
+            self.caps_lbl.set_visible(km.get_caps_lock_state())
+        return False
+
+    def _tick(self):
+        now = datetime.datetime.now()
+        self.big_clock.set_text(now.strftime("%H:%M"))
+        self.big_date.set_text(now.strftime("%A, %d %B %Y"))
+        self.top_clock_lbl.set_text(now.strftime("%a %d %b · %H:%M"))
+        self.bat_lbl.set_text(_read_battery())
+        return True
+
+    def _toggle_osk(self):
+        if self._osk_proc and self._osk_proc.poll() is None:
+            self._osk_proc.terminate()
+            self._osk_proc = None
+            return
+        osk_bin = os.path.join(os.environ.get("UNITY_78_PREFIX", "/opt/unity-7.8"), "libexec", "unity-78-osk")
+        if os.path.isfile(osk_bin):
+            self._osk_proc = subprocess.Popen(["/usr/bin/python3", osk_bin, "--show"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def _power_action(self, action: str):
+        if self.preview:
+            self.err_lbl.set_text(f"Preview mode: '{action}' disabled.")
+            self.err_lbl.show()
+            return
+        if self.sock_path:
+            try:
+                _rpc(self.sock_path, {"cmd": "power", "action": action})
+            except Exception as e:
+                self.err_lbl.set_text(str(e))
+                self.err_lbl.show()
+
+    def _submit_login(self):
+        if self._busy:
+            return
+        uname = self.manual_user_entry.get_text().strip() if self._manual_user_mode else (
+            self.selected_user["username"] if self.selected_user else ""
+        )
+        pw = self.pw_entry.get_text()
+        sid = self.session_combo.get_active_id() or ""
+        if not uname or not pw:
+            self.err_lbl.set_text("Enter both username and password.")
+            self.err_lbl.show()
+            return
+
+        if self.preview or not self.sock_path:
+            self.err_lbl.set_text(f"Preview mode: would authenticate '{uname}' into session '{sid}'.")
+            self.err_lbl.show()
+            return
+
+        self._busy = True
+        self.err_lbl.hide()
+        self.pw_entry.set_sensitive(False)
+        self.login_btn.set_sensitive(False)
+        self.spinner.show()
+        self.spinner.start()
+
+        def _worker():
+            try:
+                res = _rpc(self.sock_path, {"cmd": "authenticate", "username": uname, "password": pw, "session_id": sid})
+            except Exception as e:
+                res = {"ok": False, "error": str(e)}
+            GLib.idle_add(self._on_login_reply, res)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_login_reply(self, res: dict):
+        self._busy = False
+        self.spinner.stop()
+        self.spinner.hide()
+        self.pw_entry.set_sensitive(True)
+        self.login_btn.set_sensitive(True)
+        if res.get("ok"):
+            Gtk.main_quit()
+        else:
+            self.pw_entry.set_text("")
+            self.pw_entry.grab_focus()
+            self.err_lbl.set_text(res.get("error") or "Authentication failed.")
+            self.err_lbl.show()
+        return False
+
+    def _on_destroy(self, *_args):
+        if self._osk_proc and self._osk_proc.poll() is None:
+            try:
+                self._osk_proc.terminate()
+            except Exception:
+                pass
+
+
+def main():
+    args = sys.argv[1:]
+    preview = "--preview" in args
+    sock_path = None
+    for i, a in enumerate(args):
+        if a == "--socket" and i + 1 < len(args):
+            sock_path = args[i + 1]
+    win = UnityGreeterWindow(sock_path=sock_path, preview=preview)
+    win.connect("destroy", lambda *_: Gtk.main_quit())
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

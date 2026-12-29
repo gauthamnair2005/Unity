@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Unity 7.8 Display Manager Control CLI (`unity-dm-ctl`)
+# Lightweight equivalent to `dm-tool` for Unity 7.8's standalone `unity-dm`.
+set -euo pipefail
+
+PREFIX="${UNITY_78_PREFIX:-/opt/unity-7.8}"
+cmd="${1:-status}"
+
+case "$cmd" in
+  lock)
+    exec "$PREFIX/bin/unity-78-lock"
+    ;;
+  switch-to-greeter)
+    # Lock current session and switch VT to unity-dm's greeter if active
+    "$PREFIX/bin/unity-78-lock" >/dev/null 2>&1 || true
+    if command -v loginctl >/dev/null 2>&1; then
+      loginctl lock-session >/dev/null 2>&1 || true
+    fi
+    ;;
+  preview-greeter)
+    exec /usr/bin/python3 "$PREFIX/libexec/unity-78-greeter" --preview
+    ;;
+  preview-lock)
+    exec "$PREFIX/bin/unity-78-lock" --preview
+    ;;
+  status)
+    systemctl is-active unity-dm.service 2>/dev/null || echo "inactive"
+    ;;
+  *)
+    echo "Usage: unity-dm-ctl {lock|switch-to-greeter|preview-greeter|preview-lock|status}"
+    exit 1
+    ;;
+esac

@@ -1573,7 +1573,9 @@ class ControlCenterPopup(BaseGlassPopup):
     def _session_action(self, action):
         self.dismiss(immediate=True)
         if action == "lock":
-            subprocess.Popen(["loginctl", "lock-session"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            lock_bin = "/opt/unity-7.8/bin/unity-78-lock"
+            cmd = [lock_bin] if os.path.isfile(lock_bin) else ["loginctl", "lock-session"]
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         elif action == "suspend":
             subprocess.Popen(["systemctl", "suspend"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         elif action == "reboot":

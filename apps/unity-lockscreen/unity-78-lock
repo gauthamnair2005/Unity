@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""
+Unity 7.8 Lock Screen Trigger CLI (`unity-78-lock`)
+Locks the current Unity 7.8 session via `org.unity78.LockScreen`, or supports
+`--preview` for safe non-grabbing lock screen preview.
+"""
+
+import os
+import subprocess
+import sys
+
+import gi
+
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio
+
+PREFIX = os.environ.get("UNITY_78_PREFIX", "/opt/unity-7.8")
+DAEMON_BIN = os.path.join(PREFIX, "libexec", "unity-78-lockscreen")
+
+
+def main():
+    if "--preview" in sys.argv[1:]:
+        os.execv("/usr/bin/python3", ["/usr/bin/python3", DAEMON_BIN, "--preview"])
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        bus.call_sync(
+            "org.unity78.LockScreen",
+            "/org/unity78/LockScreen",
+            "org.unity78.LockScreen",
+            "Lock",
+            None,
+            None,
+            Gio.DBusCallFlags.NONE,
+            1500,
+            None,
+        )
+        return
+    except Exception:
+        pass
+    # Fallback: launch lock screen directly if daemon is not yet running
+    if os.path.isfile(DAEMON_BIN):
+        subprocess.Popen(["/usr/bin/python3", DAEMON_BIN, "--lock-now"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        subprocess.Popen(["loginctl", "lock-session"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+if __name__ == "__main__":
+    main()

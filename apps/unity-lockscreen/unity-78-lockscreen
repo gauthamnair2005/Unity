@@ -1,0 +1,933 @@
+#!/usr/bin/env python3
+"""
+Unity 7.8 MUA Lock Screen Daemon (`unity-78-lockscreen`)
+Native Chameleon Blurred Glass fullscreen lock screen for Unity 7.8:
+  - Owns `org.unity78.LockScreen`, `org.gnome.ScreenSaver`, and `org.freedesktop.ScreenSaver`
+  - Listens to `org.freedesktop.login1.Session` Lock/Unlock & `PrepareForSleep` (auto-lock on suspend)
+  - Full multi-monitor blurred wallpaper + Unity Chameleon glass overlay + dash_sheen.png
+  - Authentic PAM password verification (libpam.so.0 via pam_unix / unix_chkpwd), Caps Lock warning,
+    password visibility toggle, MPRIS Now Playing controls, OSK toggle, Switch User & Power menu
+  - Styled purely via the single canonical `/opt/unity-7.8/share/mua/mua.css` runtime stylesheet
+"""
+
+import ctypes
+import ctypes.util
+import datetime
+import glob
+import math
+import os
+import pwd
+import socket
+import subprocess
+import sys
+import threading
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+for _p in (
+    os.path.join(os.environ.get("UNITY_78_PREFIX", "/opt/unity-7.8"), "lib", "mua"),
+    os.path.abspath(os.path.join(_HERE, "..", "mua")),
+):
+    if os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import cairo
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
+
+from mua.chameleon import ChameleonEngine
+from mua.os_logo import resolve_os_branding
+from mua.theme import UNITY_ICON_DIR, install_mua_css, update_mua_accent_css
+
+# ── PAM Authentication via libpam.so.0 ──────────────────────────────────────
+
+PAM_SUCCESS = 0
+PAM_PROMPT_ECHO_OFF = 1
+PAM_PROMPT_ECHO_ON = 2
+
+
+class _PamMessage(ctypes.Structure):
+    _fields_ = [("msg_style", ctypes.c_int), ("msg", ctypes.c_char_p)]
+
+
+class _PamResponse(ctypes.Structure):
+    _fields_ = [("resp", ctypes.c_char_p), ("resp_retcode", ctypes.c_int)]
+
+
+_CONV_FUNC = ctypes.CFUNCTYPE(
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.POINTER(ctypes.POINTER(_PamMessage)),
+    ctypes.POINTER(ctypes.POINTER(_PamResponse)),
+    ctypes.c_void_p,
+)
+
+
+class _PamConv(ctypes.Structure):
+    _fields_ = [("conv", _CONV_FUNC), ("appdata_ptr", ctypes.c_void_p)]
+
+
+def verify_pam_password(username: str, password: str, service: str = "login") -> tuple[bool, str]:
+    """Authenticate `username` + `password` using system PAM (libpam.so.0)."""
+    libpam_name = ctypes.util.find_library("pam") or "libpam.so.0"
+    libc_name = ctypes.util.find_library("c") or "libc.so.6"
+    try:
+        libpam = ctypes.CDLL(libpam_name)
+        libc = ctypes.CDLL(libc_name)
+        libc.calloc.restype = ctypes.c_void_p
+        libc.calloc.argtypes = [ctypes.c_size_t, ctypes.c_size_t]
+        libc.strdup.restype = ctypes.c_void_p
+        libc.strdup.argtypes = [ctypes.c_char_p]
+    except Exception as e:
+        return False, f"PAM library unavailable: {e}"
+
+    pw_bytes = password.encode("utf-8")
+
+    def _conv(n_msg, msg_ptr, resp_ptr, _appdata):
+        buf = libc.calloc(n_msg, ctypes.sizeof(_PamResponse))
+        if not buf:
+            return 19  # PAM_CONV_ERR
+        resps = ctypes.cast(buf, ctypes.POINTER(_PamResponse))
+        for i in range(n_msg):
+            style = msg_ptr[i].contents.msg_style
+            if style in (PAM_PROMPT_ECHO_OFF, PAM_PROMPT_ECHO_ON):
+                dup = libc.strdup(pw_bytes)
+                resps[i].resp = ctypes.cast(dup, ctypes.c_char_p)
+                resps[i].resp_retcode = 0
+        resp_ptr[0] = resps
+        return PAM_SUCCESS
+
+    c_conv = _CONV_FUNC(_conv)
+    conv_struct = _PamConv(c_conv, None)
+    handle = ctypes.c_void_p()
+
+    libpam.pam_start.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(_PamConv), ctypes.POINTER(ctypes.c_void_p)]
+    libpam.pam_start.restype = ctypes.c_int
+    libpam.pam_authenticate.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    libpam.pam_authenticate.restype = ctypes.c_int
+    libpam.pam_acct_mgmt.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    libpam.pam_acct_mgmt.restype = ctypes.c_int
+    libpam.pam_end.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    libpam.pam_end.restype = ctypes.c_int
+    libpam.pam_strerror.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    libpam.pam_strerror.restype = ctypes.c_char_p
+
+    # Try unity-dm PAM stack first if installed, otherwise fall back to standard login/common-auth
+    chosen_service = service
+    if not os.path.isfile(f"/etc/pam.d/{chosen_service}"):
+        for cand in ("unity-dm", "login", "common-auth", "system-auth"):
+            if os.path.isfile(f"/etc/pam.d/{cand}"):
+                chosen_service = cand
+                break
+
+    rc = libpam.pam_start(chosen_service.encode("utf-8"), username.encode("utf-8"), ctypes.byref(conv_struct), ctypes.byref(handle))
+    if rc != PAM_SUCCESS:
+        return False, "Authentication initialization failed"
+    try:
+        rc = libpam.pam_authenticate(handle, 0)
+        if rc != PAM_SUCCESS:
+            err = libpam.pam_strerror(handle, rc)
+            return False, (err.decode("utf-8", errors="ignore") if err else "Incorrect password")
+        acct_rc = libpam.pam_acct_mgmt(handle, 0)
+        if acct_rc not in (PAM_SUCCESS, 12):  # 12 = PAM_NEW_AUTHTOK_REQD
+            err = libpam.pam_strerror(handle, acct_rc)
+            return False, (err.decode("utf-8", errors="ignore") if err else "Account access denied")
+        return True, ""
+    finally:
+        libpam.pam_end(handle, rc)
+
+
+# ── Helpers: User Info, Wallpaper Blur, System Status, MPRIS ────────────────
+
+
+def get_current_user_info():
+    pw = pwd.getpwuid(os.getuid())
+    username = pw.pw_name
+    fullname = (pw.pw_gecos or "").split(",")[0].strip() or username
+    avatar = None
+    for cand in (
+        os.path.join(pw.pw_dir, ".face"),
+        os.path.join(pw.pw_dir, ".face.icon"),
+        f"/var/lib/AccountsService/icons/{username}",
+    ):
+        if os.path.isfile(cand):
+            avatar = cand
+            break
+    return username, fullname, avatar
+
+
+def get_wallpaper_path() -> str | None:
+    try:
+        s = Gio.Settings.new("org.gnome.desktop.background")
+        for key in ("picture-uri-dark", "picture-uri"):
+            try:
+                uri = s.get_string(key)
+            except Exception:
+                continue
+            if uri and uri.startswith("file://"):
+                p = GLib.filename_from_uri(uri)[0]
+                if p and os.path.isfile(p):
+                    return p
+            elif uri and os.path.isfile(uri):
+                return uri
+    except Exception:
+        pass
+    for fallback in (
+        "/usr/share/backgrounds/warty-final-ubuntu.png",
+        "/usr/share/backgrounds/ubuntu-default-greyscale-wallpaper.png",
+    ):
+        if os.path.isfile(fallback):
+            return fallback
+    return None
+
+
+def build_blurred_wallpaper_surface(path: str | None, width: int, height: int, rgb: tuple[float, float, float]) -> cairo.ImageSurface:
+    """Pre-render a smooth frosted-glass blurred wallpaper Cairo surface (0% CPU during idle redraw)."""
+    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, max(1, width), max(1, height))
+    cr = cairo.Context(surf)
+    r, g, b = rgb
+
+    if path and os.path.isfile(path):
+        try:
+            # Downscale to ~1/12th for fast Gaussian-like box blur, then smooth-upscale with CAIRO_FILTER_BILINEAR
+            small_w = max(48, width // 12)
+            small_h = max(27, height // 12)
+            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, small_w, small_h, False)
+            tmp = cairo.ImageSurface(cairo.FORMAT_ARGB32, pb.get_width(), pb.get_height())
+            tcr = cairo.Context(tmp)
+            Gdk.cairo_set_source_pixbuf(tcr, pb, 0, 0)
+            tcr.paint()
+
+            cr.save()
+            cr.scale(width / float(pb.get_width()), height / float(pb.get_height()))
+            pat = cairo.SurfacePattern(tmp)
+            pat.set_filter(cairo.FILTER_BILINEAR)
+            cr.set_source(pat)
+            cr.paint()
+            cr.restore()
+        except Exception:
+            cr.set_source_rgb(r * 0.45, g * 0.45, b * 0.45)
+            cr.paint()
+    else:
+        grad = cairo.LinearGradient(0, 0, width, height)
+        grad.add_color_stop_rgb(0.0, r * 0.55 + 0.04, g * 0.45 + 0.03, b * 0.55 + 0.06)
+        grad.add_color_stop_rgb(1.0, r * 0.25, g * 0.22, b * 0.28)
+        cr.set_source(grad)
+        cr.paint()
+
+    # Chameleon frosted velvet overlay
+    cr.set_source_rgba(r * 0.42, g * 0.42, b * 0.42, 0.56)
+    cr.paint()
+    cr.set_source_rgba(0.0, 0.0, 0.0, 0.24)
+    cr.paint()
+
+    # Unity Dash top-left specular sheen
+    sheen_p = os.path.join(UNITY_ICON_DIR, "dash_sheen.png")
+    if os.path.isfile(sheen_p):
+        try:
+            sh = cairo.ImageSurface.create_from_png(sheen_p)
+            cr.save()
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.14)
+            cr.mask_surface(sh, 0, 0)
+            cr.restore()
+        except Exception:
+            pass
+    return surf
+
+
+def make_circular_avatar(path: str | None, size: int = 92) -> Gtk.DrawingArea:
+    da = Gtk.DrawingArea()
+    da.set_size_request(size, size)
+    pixbuf = None
+    if path and os.path.isfile(path):
+        try:
+            pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, size, size, False)
+        except Exception:
+            pixbuf = None
+
+    def _draw(_w, cr):
+        cx = cy = size / 2.0
+        rad = size / 2.0 - 2.0
+        cr.save()
+        cr.arc(cx, cy, rad, 0, 2 * math.pi)
+        cr.clip()
+        if pixbuf is not None:
+            Gdk.cairo_set_source_pixbuf(cr, pixbuf, 0, 0)
+            cr.paint()
+        else:
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.14)
+            cr.paint()
+            # Clean monochrome silhouette
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.88)
+            cr.arc(cx, cy - size * 0.13, size * 0.16, 0, 2 * math.pi)
+            cr.fill()
+            cr.arc(cx, cy + size * 0.34, size * 0.31, math.pi, 2 * math.pi)
+            cr.fill()
+        cr.restore()
+        cr.arc(cx, cy, rad, 0, 2 * math.pi)
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.45)
+        cr.set_line_width(2.0)
+        cr.stroke()
+        return False
+
+    da.connect("draw", _draw)
+    return da
+
+
+def read_battery_label() -> str:
+    for p in sorted(glob.glob("/sys/class/power_supply/BAT*")):
+        try:
+            cap = open(os.path.join(p, "capacity")).read().strip()
+            stat = open(os.path.join(p, "status")).read().strip()
+            bolt = "⚡ " if stat in ("Charging", "Full") else ""
+            return f"{bolt}{cap}%"
+        except Exception:
+            pass
+    return ""
+
+
+def read_network_label() -> str:
+    try:
+        out = subprocess.check_output(
+            ["nmcli", "-t", "-f", "TYPE,STATE,CONNECTION", "dev"],
+            timeout=1.5,
+            stderr=subprocess.DEVNULL,
+        ).decode("utf-8", errors="ignore")
+        for line in out.splitlines():
+            parts = line.split(":")
+            if len(parts) >= 3 and parts[1] == "connected":
+                return parts[2] or parts[0].title()
+    except Exception:
+        pass
+    return ""
+
+
+def query_mpris_now_playing():
+    """Return (bus_name, title, artist, status) for the first active MPRIS player, or None."""
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        names = bus.call_sync(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "ListNames",
+            None,
+            GLib.VariantType("(as)"),
+            Gio.DBusCallFlags.NONE,
+            500,
+            None,
+        ).unpack()[0]
+        for n in names:
+            if not n.startswith("org.mpris.MediaPlayer2."):
+                continue
+            try:
+                props = bus.call_sync(
+                    n,
+                    "/org/mpris/MediaPlayer2",
+                    "org.freedesktop.DBus.Properties",
+                    "GetAll",
+                    GLib.Variant("(s)", ("org.mpris.MediaPlayer2.Player",)),
+                    GLib.VariantType("(a{sv})"),
+                    Gio.DBusCallFlags.NONE,
+                    500,
+                    None,
+                ).unpack()[0]
+                status = str(props.get("PlaybackStatus", "Stopped"))
+                if status not in ("Playing", "Paused"):
+                    continue
+                meta = props.get("Metadata", {})
+                title = str(meta.get("xesam:title", "")).strip()
+                artists = meta.get("xesam:artist", [])
+                artist = ", ".join(artists) if isinstance(artists, (list, tuple)) else str(artists or "")
+                if title:
+                    return (n, title, artist, status)
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return None
+
+
+def send_mpris_action(bus_name: str, method: str):
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        bus.call_sync(
+            bus_name,
+            "/org/mpris/MediaPlayer2",
+            "org.mpris.MediaPlayer2.Player",
+            method,
+            None,
+            None,
+            Gio.DBusCallFlags.NONE,
+            800,
+            None,
+        )
+    except Exception:
+        pass
+
+
+# ── Lock Screen Windows ─────────────────────────────────────────────────────
+
+
+class LockCurtainWindow(Gtk.Window):
+    """Blurred Chameleon wallpaper window for secondary monitors (or primary backdrop)."""
+
+    def __init__(self, monitor_geom: Gdk.Rectangle, bg_surface: cairo.ImageSurface, primary: bool = False):
+        super().__init__(type=Gtk.WindowType.TOPLEVEL, title="Unity 7.8 Lock Screen")
+        self.bg_surface = bg_surface
+        self.monitor_geom = monitor_geom
+        self.set_decorated(False)
+        self.set_skip_taskbar_hint(True)
+        self.set_skip_pager_hint(True)
+        self.set_keep_above(True)
+        self.set_app_paintable(True)
+        self.stick()
+        self.set_default_size(monitor_geom.width, monitor_geom.height)
+        self.move(monitor_geom.x, monitor_geom.y)
+        self.resize(monitor_geom.width, monitor_geom.height)
+        self.get_style_context().add_class("mua-window")
+        self.get_style_context().add_class("mua-lock-window")
+        self.connect("draw", self._on_draw)
+        self.connect("delete-event", lambda *_: True)  # Never close via WM close while locked
+
+    def _on_draw(self, _widget, cr):
+        if self.bg_surface is not None:
+            cr.set_source_surface(self.bg_surface, 0, 0)
+            cr.paint()
+        return False
+
+
+class LockScreenController:
+    def __init__(self, preview: bool = False, exit_on_unlock: bool = False, on_state_change=None):
+        self.preview = preview
+        self.exit_on_unlock = exit_on_unlock
+        self.on_state_change = on_state_change
+        self.chameleon = ChameleonEngine()
+        install_mua_css(self.chameleon.accent_hex)
+        self.chameleon.connect("changed", lambda *_: update_mua_accent_css(self.chameleon.accent_hex))
+
+        self.active = False
+        self.windows: list[Gtk.Window] = []
+        self.primary_win: LockCurtainWindow | None = None
+        self._tick_id = 0
+        self._busy = False
+        self._mpris_bus = None
+
+    def lock(self):
+        if self.active:
+            if self.primary_win:
+                self.primary_win.present()
+            return
+        self.active = True
+        if self.on_state_change:
+            self.on_state_change(True)
+
+        username, fullname, avatar_path = get_current_user_info()
+        self.username = username
+        wp_path = get_wallpaper_path()
+        display = Gdk.Display.get_default()
+        n_mon = display.get_n_monitors() if display else 1
+        prim_mon = display.get_primary_monitor() if display else None
+
+        self.windows = []
+        primary_idx = 0
+        for i in range(n_mon):
+            mon = display.get_monitor(i)
+            if prim_mon is not None and mon == prim_mon:
+                primary_idx = i
+
+        for i in range(n_mon):
+            mon = display.get_monitor(i)
+            geom = mon.get_geometry()
+            bg = build_blurred_wallpaper_surface(wp_path, geom.width, geom.height, self.chameleon.rgb)
+            is_prim = (i == primary_idx)
+            win = LockCurtainWindow(geom, bg, primary=is_prim)
+            if is_prim:
+                self.primary_win = win
+                self._build_primary_ui(win, username, fullname, avatar_path)
+            self.windows.append(win)
+
+        for w in self.windows:
+            w.show_all()
+            w.move(w.monitor_geom.x, w.monitor_geom.y)
+            w.resize(w.monitor_geom.width, w.monitor_geom.height)
+            w.fullscreen()
+
+        if self.primary_win:
+            self.primary_win.present()
+            self.pw_entry.grab_focus()
+            if not self.preview:
+                GLib.timeout_add(120, self._grab_input)
+
+        self._tick_clock()
+        self._tick_id = GLib.timeout_add(1000, self._tick_clock)
+
+    def _grab_input(self):
+        if not self.active or not self.primary_win:
+            return False
+        gdk_win = self.primary_win.get_window()
+        if gdk_win is None:
+            return True
+        display = self.primary_win.get_display()
+        seat = display.get_default_seat()
+        if seat is not None:
+            status = seat.grab(
+                gdk_win,
+                Gdk.SeatCapabilities.ALL,
+                True,
+                None,
+                None,
+                None,
+            )
+            if status != Gdk.GrabStatus.SUCCESS:
+                return True  # retry until compositor releases previous grab
+        self.pw_entry.grab_focus()
+        return False
+
+    def _build_primary_ui(self, win: Gtk.Window, username: str, fullname: str, avatar_path: str | None):
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        win.add(root)
+
+        # ── Top Unity Lock Status Strip ──
+        top_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        top_bar.get_style_context().add_class("mua-lock-topbar")
+
+        os_name = resolve_os_branding().get("pretty_name", "Unity 7.8")
+        host_lbl = Gtk.Label(label=f"{os_name}  ·  {socket.gethostname()}", xalign=0)
+        host_lbl.get_style_context().add_class("mua-lock-top-label")
+        top_bar.pack_start(host_lbl, False, False, 4)
+
+        if self.preview:
+            prev_tag = Gtk.Label(label="PREVIEW MODE (Esc to close)")
+            prev_tag.get_style_context().add_class("mua-lock-badge")
+            top_bar.pack_start(prev_tag, False, False, 8)
+
+        self.status_lbl = Gtk.Label(label="", xalign=1)
+        self.status_lbl.get_style_context().add_class("mua-lock-top-label")
+        top_bar.pack_end(self.status_lbl, False, False, 6)
+
+        btn_osk = Gtk.Button(label="⌨ Keyboard")
+        btn_osk.get_style_context().add_class("mua-lock-top-btn")
+        btn_osk.connect("clicked", lambda *_: self._toggle_osk())
+        top_bar.pack_end(btn_osk, False, False, 2)
+
+        btn_switch = Gtk.Button(label="Switch User")
+        btn_switch.get_style_context().add_class("mua-lock-top-btn")
+        btn_switch.connect("clicked", lambda *_: self._switch_user())
+        top_bar.pack_end(btn_switch, False, False, 2)
+
+        btn_susp = Gtk.Button(label="Suspend")
+        btn_susp.get_style_context().add_class("mua-lock-top-btn")
+        btn_susp.connect("clicked", lambda *_: subprocess.Popen(["systemctl", "suspend"]))
+        top_bar.pack_end(btn_susp, False, False, 2)
+
+        root.pack_start(top_bar, False, False, 0)
+
+        # ── Center Clock + Chameleon Glass Unlock Card ──
+        center = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        center.set_valign(Gtk.Align.CENTER)
+        center.set_halign(Gtk.Align.CENTER)
+
+        self.clock_lbl = Gtk.Label(label="")
+        self.clock_lbl.get_style_context().add_class("mua-lock-clock")
+        center.pack_start(self.clock_lbl, False, False, 0)
+
+        self.date_lbl = Gtk.Label(label="")
+        self.date_lbl.get_style_context().add_class("mua-lock-date")
+        center.pack_start(self.date_lbl, False, False, 0)
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        card.set_size_request(380, -1)
+        card.get_style_context().add_class("mua-lock-card")
+
+        avatar_wrap = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        avatar_wrap.set_halign(Gtk.Align.CENTER)
+        avatar_wrap.pack_start(make_circular_avatar(avatar_path, size=92), False, False, 0)
+        card.pack_start(avatar_wrap, False, False, 2)
+
+        name_lbl = Gtk.Label(label=fullname)
+        name_lbl.get_style_context().add_class("mua-lock-user")
+        card.pack_start(name_lbl, False, False, 0)
+
+        sub_lbl = Gtk.Label(label=f"@{username}")
+        sub_lbl.get_style_context().add_class("mua-dim")
+        card.pack_start(sub_lbl, False, False, 0)
+
+        # Password input + visibility toggle
+        pw_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.pw_entry = Gtk.Entry()
+        self.pw_entry.set_visibility(False)
+        self.pw_entry.set_placeholder_text("Enter password to unlock…")
+        self.pw_entry.get_style_context().add_class("mua-auth-entry")
+        self.pw_entry.connect("activate", lambda *_: self._attempt_unlock())
+        pw_row.pack_start(self.pw_entry, True, True, 0)
+
+        self.eye_btn = Gtk.ToggleButton()
+        self.eye_btn.set_image(Gtk.Image.new_from_icon_name("view-reveal-symbolic", Gtk.IconSize.BUTTON))
+        self.eye_btn.set_tooltip_text("Show / Hide password")
+        self.eye_btn.get_style_context().add_class("mua-icon-btn")
+        self.eye_btn.connect("toggled", lambda b: self.pw_entry.set_visibility(b.get_active()))
+        pw_row.pack_end(self.eye_btn, False, False, 0)
+        card.pack_start(pw_row, False, False, 2)
+
+        self.caps_lbl = Gtk.Label(label="⚠ Caps Lock is ON")
+        self.caps_lbl.get_style_context().add_class("mua-auth-caps")
+        self.caps_lbl.set_no_show_all(True)
+        card.pack_start(self.caps_lbl, False, False, 0)
+
+        self.err_lbl = Gtk.Label(label="")
+        self.err_lbl.set_line_wrap(True)
+        self.err_lbl.get_style_context().add_class("mua-auth-error")
+        self.err_lbl.set_no_show_all(True)
+        card.pack_start(self.err_lbl, False, False, 0)
+
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.spinner = Gtk.Spinner()
+        self.spinner.set_no_show_all(True)
+        btn_row.pack_start(self.spinner, False, False, 4)
+
+        self.unlock_btn = Gtk.Button(label="Unlock")
+        self.unlock_btn.get_style_context().add_class("mua-auth-submit")
+        self.unlock_btn.connect("clicked", lambda *_: self._attempt_unlock())
+        btn_row.pack_end(self.unlock_btn, True, True, 0)
+        card.pack_start(btn_row, False, False, 2)
+
+        center.pack_start(card, False, False, 6)
+
+        # ── Live MPRIS Now Playing Pill ──
+        self.media_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.media_box.get_style_context().add_class("mua-lock-media")
+        self.media_box.set_no_show_all(True)
+
+        self.media_lbl = Gtk.Label(label="", xalign=0)
+        self.media_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        self.media_lbl.set_max_width_chars(34)
+        self.media_box.pack_start(self.media_lbl, True, True, 0)
+
+        for icon_name, m_cmd in (
+            ("media-skip-backward-symbolic", "Previous"),
+            ("media-playback-start-symbolic", "PlayPause"),
+            ("media-skip-forward-symbolic", "Next"),
+        ):
+            mb = Gtk.Button()
+            mb.set_image(Gtk.Image.new_from_icon_name(icon_name, Gtk.IconSize.MENU))
+            mb.get_style_context().add_class("mua-icon-btn")
+            mb.connect("clicked", lambda _w, c=m_cmd: self._mpris_btn(c))
+            self.media_box.pack_start(mb, False, False, 0)
+            mb.show_all()
+        self.media_lbl.show()
+        center.pack_start(self.media_box, False, False, 0)
+
+        root.pack_start(center, True, True, 0)
+
+        win.connect("key-press-event", self._on_key_event)
+        win.connect("key-release-event", self._on_key_event)
+
+    def _on_key_event(self, _w, ev):
+        if self.preview and ev.keyval == Gdk.KEY_Escape:
+            self.unlock()
+            return True
+        km = Gdk.Keymap.get_for_display(Gdk.Display.get_default())
+        if km is not None:
+            self.caps_lbl.set_visible(km.get_caps_lock_state())
+        return False
+
+    def _tick_clock(self):
+        if not self.active:
+            return False
+        now = datetime.datetime.now()
+        self.clock_lbl.set_text(now.strftime("%H:%M"))
+        self.date_lbl.set_text(now.strftime("%A, %d %B %Y"))
+
+        bits = [b for b in (read_network_label(), read_battery_label()) if b]
+        self.status_lbl.set_text("   ·   ".join(bits))
+
+        mpris = query_mpris_now_playing()
+        if mpris:
+            bus_n, title, artist, status = mpris
+            self._mpris_bus = bus_n
+            sym = "▶" if status == "Playing" else "⏸"
+            txt = f"{sym}  {title}" + (f" — {artist}" if artist else "")
+            self.media_lbl.set_text(txt)
+            self.media_box.show()
+        else:
+            self._mpris_bus = None
+            self.media_box.hide()
+        return True
+
+    def _mpris_btn(self, cmd: str):
+        if self._mpris_bus:
+            send_mpris_action(self._mpris_bus, cmd)
+            GLib.timeout_add(250, self._tick_clock)
+
+    def _toggle_osk(self):
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            bus.call_sync(
+                "org.unity78.OSK",
+                "/org/unity78/OSK",
+                "org.unity78.OSK",
+                "Toggle",
+                None,
+                None,
+                Gio.DBusCallFlags.NONE,
+                600,
+                None,
+            )
+        except Exception:
+            pass
+
+    def _switch_user(self):
+        for cmd in (["unity-dm-ctl", "switch-to-greeter"], ["dm-tool", "switch-to-greeter"]):
+            try:
+                subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return
+            except FileNotFoundError:
+                continue
+
+    def _attempt_unlock(self):
+        if self._busy:
+            return
+        pw = self.pw_entry.get_text()
+        if not pw:
+            self.err_lbl.set_text("Please enter your password.")
+            self.err_lbl.show()
+            return
+
+        self._busy = True
+        self.err_lbl.hide()
+        self.pw_entry.set_sensitive(False)
+        self.unlock_btn.set_sensitive(False)
+        self.spinner.show()
+        self.spinner.start()
+
+        def _worker():
+            ok, msg = verify_pam_password(self.username, pw)
+            GLib.idle_add(self._on_auth_result, ok, msg)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_auth_result(self, ok: bool, msg: str):
+        self._busy = False
+        self.spinner.stop()
+        self.spinner.hide()
+        self.pw_entry.set_sensitive(True)
+        self.unlock_btn.set_sensitive(True)
+        if ok:
+            self.unlock()
+        else:
+            self.pw_entry.set_text("")
+            self.pw_entry.grab_focus()
+            self.err_lbl.set_text(msg or "Incorrect password. Please try again.")
+            self.err_lbl.show()
+        return False
+
+    def unlock(self):
+        if not self.active:
+            return
+        self.active = False
+        if self._tick_id:
+            try:
+                GLib.source_remove(self._tick_id)
+            except Exception:
+                pass
+            self._tick_id = 0
+        display = Gdk.Display.get_default()
+        if display:
+            seat = display.get_default_seat()
+            if seat:
+                seat.ungrab()
+        for w in self.windows:
+            try:
+                w.destroy()
+            except Exception:
+                pass
+        self.windows = []
+        self.primary_win = None
+        if self.on_state_change:
+            self.on_state_change(False)
+        if self.exit_on_unlock:
+            Gtk.main_quit()
+
+
+# ── D-Bus ScreenSaver & logind Service Daemon ───────────────────────────────
+
+SCREENSAVER_XML = """
+<node>
+  <interface name="org.unity78.LockScreen">
+    <method name="Lock"/>
+    <method name="Unlock"/>
+    <method name="GetActive">
+      <arg type="b" name="active" direction="out"/>
+    </method>
+    <signal name="ActiveChanged">
+      <arg type="b" name="active"/>
+    </signal>
+  </interface>
+  <interface name="org.gnome.ScreenSaver">
+    <method name="Lock"/>
+    <method name="SetActive">
+      <arg type="b" name="active" direction="in"/>
+    </method>
+    <method name="GetActive">
+      <arg type="b" name="active" direction="out"/>
+    </method>
+    <method name="GetActiveTime">
+      <arg type="u" name="seconds" direction="out"/>
+    </method>
+    <method name="SimulateUserActivity"/>
+    <signal name="ActiveChanged">
+      <arg type="b" name="active"/>
+    </signal>
+  </interface>
+  <interface name="org.freedesktop.ScreenSaver">
+    <method name="Lock"/>
+    <method name="SetActive">
+      <arg type="b" name="active" direction="in"/>
+    </method>
+    <method name="GetActive">
+      <arg type="b" name="active" direction="out"/>
+    </method>
+    <method name="SimulateUserActivity"/>
+    <signal name="ActiveChanged">
+      <arg type="b" name="active"/>
+    </signal>
+  </interface>
+</node>
+"""
+
+
+class LockScreenDaemon:
+    def __init__(self):
+        self._bus = None
+        self.ctrl = LockScreenController(preview=False, exit_on_unlock=False, on_state_change=self._emit_active)
+        self._register_dbus()
+        self._subscribe_logind()
+
+    def _emit_active(self, active: bool):
+        if self._bus is None:
+            return
+        for obj_path, iface in (
+            ("/org/unity78/LockScreen", "org.unity78.LockScreen"),
+            ("/org/gnome/ScreenSaver", "org.gnome.ScreenSaver"),
+            ("/org/freedesktop/ScreenSaver", "org.freedesktop.ScreenSaver"),
+        ):
+            try:
+                self._bus.emit_signal(None, obj_path, iface, "ActiveChanged", GLib.Variant("(b)", (active,)))
+            except Exception:
+                pass
+
+    def _handle_call(self, _conn, _sender, _obj_path, _iface, method, params, inv):
+        if method == "Lock":
+            GLib.idle_add(self.ctrl.lock)
+            inv.return_value(None)
+        elif method == "Unlock":
+            GLib.idle_add(self.ctrl.unlock)
+            inv.return_value(None)
+        elif method == "SetActive":
+            val = bool(params.unpack()[0])
+            GLib.idle_add(self.ctrl.lock if val else self.ctrl.unlock)
+            inv.return_value(None)
+        elif method == "GetActive":
+            inv.return_value(GLib.Variant("(b)", (self.ctrl.active,)))
+        elif method == "GetActiveTime":
+            inv.return_value(GLib.Variant("(u)", (0,)))
+        elif method == "SimulateUserActivity":
+            inv.return_value(None)
+        else:
+            inv.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", f"Unknown method {method}")
+
+    def _register_dbus(self):
+        try:
+            self._bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            node = Gio.DBusNodeInfo.new_for_xml(SCREENSAVER_XML)
+            for idx, (bus_name, obj_path) in enumerate((
+                ("org.unity78.LockScreen", "/org/unity78/LockScreen"),
+                ("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver"),
+                ("org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver"),
+            )):
+                self._bus.register_object(obj_path, node.interfaces[idx], self._handle_call, None, None)
+                Gio.bus_own_name_on_connection(
+                    self._bus,
+                    bus_name,
+                    Gio.BusNameOwnerFlags.ALLOW_REPLACEMENT | Gio.BusNameOwnerFlags.REPLACE,
+                    None,
+                    None,
+                )
+        except Exception as e:
+            sys.stderr.write(f"unity-78-lockscreen D-Bus registration warning: {e}\n")
+
+    def _subscribe_logind(self):
+        """Listen to systemd-logind Lock/Unlock and PrepareForSleep signals on the system bus."""
+        try:
+            sysbus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+            sess_id = os.environ.get("XDG_SESSION_ID", "").strip()
+            sess_path = None
+            if sess_id:
+                try:
+                    sess_path = sysbus.call_sync(
+                        "org.freedesktop.login1",
+                        "/org/freedesktop/login1",
+                        "org.freedesktop.login1.Manager",
+                        "GetSession",
+                        GLib.Variant("(s)", (sess_id,)),
+                        GLib.VariantType("(o)"),
+                        Gio.DBusCallFlags.NONE,
+                        1500,
+                        None,
+                    ).unpack()[0]
+                except Exception:
+                    sess_path = None
+
+            sysbus.signal_subscribe(
+                "org.freedesktop.login1",
+                "org.freedesktop.login1.Session",
+                "Lock",
+                sess_path,
+                None,
+                Gio.DBusSignalFlags.NONE,
+                lambda *_: GLib.idle_add(self.ctrl.lock),
+            )
+            sysbus.signal_subscribe(
+                "org.freedesktop.login1",
+                "org.freedesktop.login1.Session",
+                "Unlock",
+                sess_path,
+                None,
+                Gio.DBusSignalFlags.NONE,
+                lambda *_: GLib.idle_add(self.ctrl.unlock),
+            )
+            sysbus.signal_subscribe(
+                "org.freedesktop.login1",
+                "org.freedesktop.login1.Manager",
+                "PrepareForSleep",
+                "/org/freedesktop/login1",
+                None,
+                Gio.DBusSignalFlags.NONE,
+                lambda _c, _s, _p, _i, _sig, params: GLib.idle_add(self.ctrl.lock) if params.unpack()[0] else None,
+            )
+        except Exception:
+            pass
+
+
+def main():
+    args = sys.argv[1:]
+    if "--preview" in args:
+        ctrl = LockScreenController(preview=True, exit_on_unlock=True)
+        GLib.idle_add(ctrl.lock)
+        Gtk.main()
+        return
+    if "--lock-now" in args:
+        ctrl = LockScreenController(preview=False, exit_on_unlock=True)
+        GLib.idle_add(ctrl.lock)
+        Gtk.main()
+        return
+    _daemon = LockScreenDaemon()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

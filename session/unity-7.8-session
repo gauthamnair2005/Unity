@@ -158,6 +158,8 @@ for _prof in unity unity-lowgfx; do
   gsettings set "$_cp" run-command2-key '<Super>period' 2>/dev/null || true
   gsettings set "$_cp" command3 '/usr/bin/python3 /opt/unity-7.8/libexec/unity-78-clipboard-emoji --emoji' 2>/dev/null || true
   gsettings set "$_cp" run-command3-key '<Super>semicolon' 2>/dev/null || true
+  gsettings set "$_cp" command4 '/opt/unity-7.8/bin/unity-78-lock' 2>/dev/null || true
+  gsettings set "$_cp" run-command4-key '<Super>l' 2>/dev/null || true
 done
 
 # Start isolated Unity 7.8 session target

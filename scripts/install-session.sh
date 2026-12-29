@@ -34,6 +34,17 @@ install -m 755 "$ROOT/apps/unity-auth/unity-polkit-agent" "$PREFIX/libexec/unity
 install -m 755 "$ROOT/apps/unity-auth/unity-askpass" "$PREFIX/bin/unity-askpass"
 install -m 755 "$ROOT/apps/unity-auth/unity-sudo" "$PREFIX/bin/unity-sudo"
 install -m 755 "$ROOT/apps/unity-run/unity-run" "$PREFIX/bin/unity-run"
+install -m 755 "$ROOT/apps/unity-lockscreen/unity-78-lockscreen" "$PREFIX/libexec/unity-78-lockscreen"
+install -m 755 "$ROOT/apps/unity-lockscreen/unity-78-lock" "$PREFIX/bin/unity-78-lock"
+install -d "$PREFIX/sbin" "$PREFIX/etc" /etc/pam.d /etc/systemd/system
+install -m 755 "$ROOT/display-manager/unity-dm" "$PREFIX/sbin/unity-dm"
+install -m 755 "$ROOT/display-manager/unity-78-greeter" "$PREFIX/libexec/unity-78-greeter"
+install -m 755 "$ROOT/display-manager/unity-dm-ctl" "$PREFIX/bin/unity-dm-ctl"
+if [ ! -f "$PREFIX/etc/unity-dm.conf" ]; then
+  install -m 644 "$ROOT/display-manager/unity-dm.conf" "$PREFIX/etc/unity-dm.conf"
+fi
+install -m 644 "$ROOT/display-manager/pam.d/unity-dm" /etc/pam.d/unity-dm
+install -m 644 "$ROOT/display-manager/unity-dm.service" /etc/systemd/system/unity-dm.service
 for shim in gksudo gksu kdesudo kdesu; do
   ln -sf "$PREFIX/bin/unity-sudo" "$PREFIX/bin/$shim"
 done
