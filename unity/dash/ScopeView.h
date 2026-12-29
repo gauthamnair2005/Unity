@@ -32,6 +32,7 @@
 #include <UnityCore/ConnectionManager.h>
 
 #include "FilterBar.h"
+#include "MetroInfoHub.h"
 #include "unity-shared/Introspectable.h"
 #include "PlacesGroup.h"
 #include "ResultViewGrid.h"
@@ -134,6 +135,11 @@ private:
 
   void UpdateScopeViewSize();
   void UpdateScale(double scale);
+  void ApplyLayoutMode(bool metro);
+  void UpdateMetroHubVisibility();
+  void UpdateMetroRows();
+  int ComputeMetroRows() const;
+  void ConfigureGroupRenderer(PlacesGroup::Ptr const& group, bool is_social);
 
   virtual void Draw(nux::GraphicsEngine& gfx_context, bool force_draw);
   virtual void DrawContent(nux::GraphicsEngine& gfx_context, bool force_draw);
@@ -157,11 +163,14 @@ private:
 
   nux::HLayout* layout_;
   ScopeScrollView* scroll_view_;
-  nux::VLayout* scroll_layout_;
+  nux::LinearLayout* scroll_layout_;
+  nux::ObjectPtr<MetroInfoHub> metro_info_hub_;
   ScopeScrollView* fscroll_view_;
   nux::VLayout* fscroll_layout_;
   FilterBar* filter_bar_;
   StaticCairoText* no_results_;
+  bool metro_mode_;
+  std::unordered_map<PlacesGroup::Ptr, bool> social_categories_;
 
   UBusManager ubus_manager_;
   glib::Source::UniquePtr model_updated_timeout_;

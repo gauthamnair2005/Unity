@@ -126,9 +126,17 @@ void ResultView::UpdateFontScale(double scale)
 void ResultView::SetModelRenderer(ResultRenderer* renderer)
 {
   if (renderer_ != NULL)
+  {
+    if (result_model_)
+    {
+      for (ResultIterator it(GetIteratorAtRow(0)); !it.IsLast(); ++it)
+        renderer_->Unload(*it);
+    }
     renderer_->UnReference();
+  }
 
   renderer_ = renderer;
+  renderer_->scale = scale();
   renderer->NeedsRedraw.connect([this]()
   {
     NeedRedraw();

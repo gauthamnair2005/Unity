@@ -200,6 +200,10 @@
         <description>These devices are not shown in the launcher by default.</description>
     </key>
   </schema>
+  <enum id="dash-layout-mode-enum">
+    <value nick="Classic" value="0"/>
+    <value nick="Metro" value="1"/>
+  </enum>
   <schema path="/com/canonical/unity/dash/" id="com.canonical.Unity.Dash" gettext-domain="unity">
     <key type="as" name="scopes">
       <default>[ 'home.scope', 'applications.scope', 'files.scope', 'video.scope', 'music.scope', 'photos.scope', 'social.scope' ]</default>
@@ -210,6 +214,16 @@
       <default>[ 'scope://musicaggregator', 'scope://videoaggregator' ]</default>
       <summary>List of scope queries specifying what should be displayed in the dash.</summary>
       <description>List of favorite scopes displayed in the dash.</description>
+    </key>
+    <key name="layout-mode" enum="dash-layout-mode-enum">
+      <default>'Classic'</default>
+      <summary>Dash results layout style</summary>
+      <description>Choose between Classic vertical Unity Dash layout ('Classic') and horizontal-scrolling Metro app and info tiles ('Metro').</description>
+    </key>
+    <key type="b" name="metro-live-info-tiles">
+      <default>true</default>
+      <summary>Show live Metro info tiles in Dash</summary>
+      <description>Display live Clock, Weather, and System telemetry tiles on the left side of the Metro Dash view when not searching.</description>
     </key>
   </schema>
   <schema path="/com/canonical/unity/decorations/" id="com.canonical.Unity.Decorations" gettext-domain="unity">

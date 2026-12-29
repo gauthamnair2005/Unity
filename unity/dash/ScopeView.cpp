@@ -27,10 +27,13 @@
 
 #include "ResultRendererTile.h"
 #include "ResultRendererHorizontalTile.h"
+#include "ResultRendererMetroTile.h"
+#include "unity-shared/CairoTexture.h"
 #include "unity-shared/UBusMessages.h"
 #include "unity-shared/UBusWrapper.h"
 #include "unity-shared/OverlayScrollView.h"
 #include "unity-shared/GraphicsUtils.h"
+#include "unity-shared/UnitySettings.h"
 
 #include "config.h"
 #include <glib/gi18n-lib.h>
@@ -46,9 +49,100 @@ namespace
 {
 const RawPixel CARD_VIEW_GAP_VERT  = 24_em; // pixels
 const RawPixel CARD_VIEW_GAP_HORIZ = 25_em; // pixels
+const RawPixel METRO_TILE_GAP_HORIZ = 12_em;
+const RawPixel METRO_TILE_GAP_VERT  = 12_em;
+const RawPixel METRO_GROUP_GAP      = 28_em;
+const RawPixel METRO_HBAR_HEIGHT    = 10_em;
 const RawPixel FOCUSED_OFFSET      = 30_em;
 const double DEFAULT_SCALE         = 1.0;
 }
+
+// Sleek translucent horizontal overlay scrollbar for Metro Dash mode
+class MetroHScrollBar : public nux::HScrollBar
+{
+public:
+  MetroHScrollBar(NUX_FILE_LINE_DECL)
+    : nux::HScrollBar(NUX_FILE_LINE_PARAM)
+    , scale(1.0)
+  {
+    int h = METRO_HBAR_HEIGHT.CP(scale());
+    SetMinimumHeight(h);
+    SetMaximumHeight(h);
+    _scroll_left_button->SetMinimumWidth(0);
+    _scroll_left_button->SetMaximumWidth(0);
+    _scroll_right_button->SetMinimumWidth(0);
+    _scroll_right_button->SetMaximumWidth(0);
+    _track->SetMinimumHeight(h);
+    _track->SetMaximumHeight(h);
+    _slider->SetMinimumHeight(h);
+    _slider->SetMaximumHeight(h);
+
+    scale.changed.connect([this](double s) {
+      int nh = METRO_HBAR_HEIGHT.CP(s);
+      SetMinimumHeight(nh);
+      SetMaximumHeight(nh);
+      _track->SetMinimumHeight(nh);
+      _track->SetMaximumHeight(nh);
+      _slider->SetMinimumHeight(nh);
+      _slider->SetMaximumHeight(nh);
+      slider_tex_.Release();
+      QueueDraw();
+    });
+  }
+
+  nux::Property<double> scale;
+
+  virtual void Draw(nux::GraphicsEngine& graphics_engine, bool force_draw)
+  {
+    if (content_width_ <= container_width_)
+      return;
+
+    nux::Geometry const& base = GetGeometry();
+    nux::Geometry const& slider_geo = _slider->GetGeometry();
+    if (base.width <= 0 || base.height <= 0 || slider_geo.width <= 0)
+      return;
+
+    graphics_engine.PushClippingRectangle(base);
+    unsigned int alpha = 0, src = 0, dst = 0;
+    graphics_engine.GetRenderStates().GetBlend(alpha, src, dst);
+    graphics_engine.GetRenderStates().SetBlend(true, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+
+    int pill_h = std::max(4, static_cast<int>(5 * scale()));
+    int pill_y = base.y + (base.height - pill_h) / 2;
+
+    // Subtle frosted track
+    graphics_engine.QRP_Color(base.x + 8, pill_y + 1, std::max(0, base.width - 16), std::max(2, pill_h - 2),
+                              nux::Color(0.10f, 0.10f, 0.10f, 0.10f));
+
+    // Rounded translucent pill thumb
+    int sw = std::max(24, slider_geo.width);
+    if (!slider_tex_ || slider_tex_->GetWidth() != sw || slider_tex_->GetHeight() != pill_h)
+    {
+      nux::CairoGraphics cg(CAIRO_FORMAT_ARGB32, sw, pill_h);
+      cairo_t* cr = cg.GetInternalContext();
+      cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+      cairo_paint(cr);
+      cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+      cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.52);
+      cg.DrawRoundedRectangle(cr, 1.0f, 0.0, 0.0, pill_h * 0.5, sw, pill_h, false);
+      cairo_fill(cr);
+      slider_tex_ = texture_ptr_from_cairo_graphics(cg);
+    }
+
+    if (slider_tex_)
+    {
+      nux::TexCoordXForm texxform;
+      graphics_engine.QRP_1Tex(slider_geo.x, pill_y, sw, pill_h,
+                               slider_tex_->GetDeviceTexture(), texxform, nux::color::White);
+    }
+
+    graphics_engine.GetRenderStates().SetBlend(alpha, src, dst);
+    graphics_engine.PopClippingRectangle();
+  }
+
+private:
+  nux::ObjectPtr<nux::BaseTexture> slider_tex_;
+};
 
 // This is so we can access some protected members in scrollview.
 class ScopeScrollView: public dash::ScrollView
@@ -58,7 +152,46 @@ public:
     : ScrollView(NUX_FILE_LINE_PARAM)
     , right_area_(nullptr)
     , up_area_(nullptr)
+    , horizontal_mode_(false)
+    , metro_hbar_(nullptr)
   {
+    // Swap default Nux HScrollBar with our translucent MetroHScrollBar
+    if (_hscrollbar)
+    {
+      _hscrollbar->UnParentObject();
+      _hscrollbar->UnReference();
+      _hscrollbar = nullptr;
+    }
+    metro_hbar_ = new MetroHScrollBar(NUX_TRACKER_LOCATION);
+    metro_hbar_->Reference();
+    metro_hbar_->SetParentObject(this);
+    metro_hbar_->OnScrollLeft.connect(sigc::mem_fun(this, &nux::ScrollView::ScrollLeft));
+    metro_hbar_->OnScrollRight.connect(sigc::mem_fun(this, &nux::ScrollView::ScrollRight));
+    _hscrollbar = metro_hbar_;
+
+    scale.changed.connect([this](double s) {
+      if (metro_hbar_)
+        metro_hbar_->scale = s;
+    });
+
+    // Convert vertical wheel ticks to smooth horizontal scrolling in Metro mode
+    mouse_wheel.clear();
+    mouse_wheel.connect([this](int x, int y, int wheel_delta, unsigned long button_flags, unsigned long key_flags) {
+      if (horizontal_mode_)
+      {
+        int step = std::max(64, m_MouseWheelScrollSize * 3);
+        if (wheel_delta > 0)
+          ScrollLeft(1.0f, step);
+        else if (wheel_delta < 0)
+          ScrollRight(1.0f, step);
+        QueueDraw();
+      }
+      else
+      {
+        RecvMouseWheel(x, y, wheel_delta, static_cast<long>(button_flags), key_flags);
+      }
+    });
+
     OnVisibleChanged.connect([this] (nux::Area* /*area*/, bool visible) {
       if (m_horizontal_scrollbar_enable)
         _hscrollbar->SetVisible(visible);
@@ -67,11 +200,50 @@ public:
     });
   }
 
+  void SetHorizontalMode(bool horizontal)
+  {
+    horizontal_mode_ = horizontal;
+    EnableVerticalScrollBar(!horizontal);
+    EnableHorizontalScrollBar(horizontal);
+    ResetScrollToUp();
+    ResetScrollToLeft();
+  }
+
+  bool IsHorizontalMode() const
+  {
+    return horizontal_mode_;
+  }
+
+  void PerformHorizontalPage(ScrollDir dir)
+  {
+    int page = std::max(240, static_cast<int>(GetGeometry().width * 0.75));
+    if (dir == ScrollDir::UP)
+      ScrollLeft(1.0f, page);
+    else
+      ScrollRight(1.0f, page);
+    QueueDraw();
+  }
+
   void ScrollToPosition(nux::Geometry const& position)
   {
-    // much of this code is copied from Nux/ScrollView.cpp
     nux::Geometry const& geo = GetGeometry();
 
+    if (horizontal_mode_)
+    {
+      int child_x = position.x - geo.x;
+      int child_x_diff = child_x - abs(_delta_x);
+
+      if (child_x_diff + position.width < geo.width && child_x_diff >= 0)
+        return;
+
+      if (child_x_diff < 0)
+        ScrollLeft(1, abs(child_x_diff));
+      else
+        ScrollRight(1, (child_x_diff - geo.width) + position.width);
+      return;
+    }
+
+    // much of this code is copied from Nux/ScrollView.cpp
     int child_y = position.y - geo.y;
     int child_y_diff = child_y - abs (_delta_y);
 
@@ -108,11 +280,18 @@ public:
   void EnableScrolling(bool enable_scrolling)
   {
     _vscrollbar->SetInputEventSensitivity(enable_scrolling);
+    if (_hscrollbar)
+      _hscrollbar->SetInputEventSensitivity(enable_scrolling);
   }
 
   nux::VScrollBar* GetScrollbar() const
   {
     return _vscrollbar;
+  }
+
+  nux::HScrollBar* GetHScrollbar() const
+  {
+    return _hscrollbar;
   }
 
 protected:
@@ -122,7 +301,7 @@ protected:
   {
     nux::Area* focus_area = nux::GetWindowCompositor().GetKeyFocusArea();
 
-    if (direction == nux::KEY_NAV_RIGHT && focus_area && focus_area->IsChildOf(this))
+    if (!horizontal_mode_ && direction == nux::KEY_NAV_RIGHT && focus_area && focus_area->IsChildOf(this))
       return right_area_;
     else if (direction == nux::KEY_NAV_UP && focus_area && focus_area->IsChildOf(this))
       return up_area_;
@@ -133,6 +312,8 @@ protected:
 private:
   nux::Area* right_area_;
   nux::Area* up_area_;
+  bool horizontal_mode_;
+  MetroHScrollBar* metro_hbar_;
 };
 
 
@@ -151,6 +332,8 @@ ScopeView::ScopeView(Scope::Ptr const& scope, nux::Area* show_filters)
 , scope_connected_(scope ? scope->connected : false)
 , search_on_next_connect_(false)
 , current_focus_category_position_(-1)
+, metro_info_hub_(nullptr)
+, metro_mode_(Settings::Instance().dash_layout_mode() == DashLayoutMode::METRO)
 {
   SetupViews(show_filters);
 
@@ -158,6 +341,16 @@ ScopeView::ScopeView(Scope::Ptr const& scope, nux::Area* show_filters)
   filters_expanded.changed.connect(sigc::mem_fun(this, &ScopeView::OnScopeFilterExpanded));
   view_type.changed.connect(sigc::mem_fun(this, &ScopeView::OnViewTypeChanged));
   scale.changed.connect(sigc::mem_fun(this, &ScopeView::UpdateScale));
+
+  conn_manager_.Add(Settings::Instance().dash_layout_mode.changed.connect([this](DashLayoutMode mode) {
+    ApplyLayoutMode(mode == DashLayoutMode::METRO);
+  }));
+  conn_manager_.Add(Settings::Instance().dash_metro_info_tiles.changed.connect([this](bool) {
+    UpdateMetroHubVisibility();
+  }));
+  conn_manager_.Add(Settings::Instance().form_factor.changed.connect([this](FormFactor) {
+    UpdateMetroRows();
+  }));
 
   auto conn = nux::GetWindowCompositor().key_nav_focus_change.connect(sigc::mem_fun(this, &ScopeView::OnCompositorKeyNavFocusChanged));
   key_nav_focus_connection_ = conn_manager_.Add(conn);
@@ -231,14 +424,40 @@ void ScopeView::SetupViews(nux::Area* show_filters)
 
   scroll_view_ = new ScopeScrollView(NUX_TRACKER_LOCATION);
   scroll_view_->scale = scale();
-  scroll_view_->EnableVerticalScrollBar(true);
-  scroll_view_->EnableHorizontalScrollBar(false);
+  scroll_view_->SetHorizontalMode(metro_mode_);
   layout_->AddView(scroll_view_);
 
-  scroll_layout_ = new nux::VLayout(NUX_TRACKER_LOCATION);
+  if (metro_mode_)
+  {
+    auto* hlay = new nux::HLayout(NUX_TRACKER_LOCATION);
+    hlay->SetSpaceBetweenChildren(METRO_GROUP_GAP.CP(scale()));
+    hlay->SetLeftAndRightPadding(RawPixel(12).CP(scale()), RawPixel(36).CP(scale()));
+    hlay->SetTopAndBottomPadding(RawPixel(8).CP(scale()), RawPixel(14).CP(scale()));
+    scroll_layout_ = hlay;
+  }
+  else
+  {
+    scroll_layout_ = new nux::VLayout(NUX_TRACKER_LOCATION);
+  }
   scroll_view_->SetLayout(scroll_layout_);
   scroll_view_->SetRightArea(show_filters);
-  scroll_view_->GetScrollbar()->queue_draw.connect(sigc::hide(sigc::mem_fun(scroll_layout_, &nux::VLayout::QueueDraw)));
+  scroll_view_->GetScrollbar()->queue_draw.connect([this](nux::View*) {
+    if (scroll_layout_) scroll_layout_->QueueDraw();
+  });
+  if (auto* hsb = scroll_view_->GetHScrollbar())
+  {
+    hsb->queue_draw.connect([this](nux::View*) {
+      if (scroll_layout_) scroll_layout_->QueueDraw();
+    });
+  }
+
+  metro_info_hub_ = new MetroInfoHub(NUX_TRACKER_LOCATION);
+  metro_info_hub_->scale = scale();
+  if (metro_mode_)
+  {
+    scroll_layout_->AddView(metro_info_hub_.GetPointer(), 0, nux::MINOR_POSITION_START, nux::MINOR_SIZE_MATCHCONTENT);
+  }
+  UpdateMetroHubVisibility();
 
   no_results_ = new StaticCairoText("", NUX_TRACKER_LOCATION);
   no_results_->SetTextColor(nux::color::White);
@@ -292,10 +511,165 @@ void ScopeView::UpdateScale(double scale)
   for (auto& group : category_views_)
     group->scale = scale;
 
+  if (metro_info_hub_)
+    metro_info_hub_->scale = scale;
+
+  if (metro_mode_ && scroll_layout_)
+  {
+    scroll_layout_->SetSpaceBetweenChildren(METRO_GROUP_GAP.CP(scale));
+    scroll_layout_->SetLeftAndRightPadding(RawPixel(12).CP(scale), RawPixel(36).CP(scale));
+    scroll_layout_->SetTopAndBottomPadding(RawPixel(8).CP(scale), RawPixel(14).CP(scale));
+    UpdateMetroRows();
+  }
+
   scroll_view_->scale = scale;
   fscroll_view_->scale = scale;
   filter_bar_->scale = scale;
   no_results_->SetScale(scale);
+}
+
+int ScopeView::ComputeMetroRows() const
+{
+  if (Settings::Instance().form_factor() == FormFactor::NETBOOK)
+    return 4;
+  int avail_h = scroll_view_ ? scroll_view_->GetGeometry().height : 0;
+  if (avail_h > 0)
+  {
+    int header_and_pad = RawPixel(76).CP(scale());
+    int row_step = RawPixel(104).CP(scale()) + METRO_TILE_GAP_VERT.CP(scale());
+    int fit = std::max(2, (avail_h - header_and_pad) / std::max(1, row_step));
+    return std::max(2, std::min(4, fit));
+  }
+  return 3;
+}
+
+void ScopeView::UpdateMetroRows()
+{
+  if (!metro_mode_)
+    return;
+  int rows = ComputeMetroRows();
+  for (auto const& group : category_views_)
+  {
+    if (auto* grid = dynamic_cast<ResultViewGrid*>(group->GetChildView()))
+      grid->metro_rows = rows;
+  }
+  QueueRelayout();
+  QueueDraw();
+}
+
+void ScopeView::UpdateMetroHubVisibility()
+{
+  if (!metro_info_hub_)
+    return;
+
+  bool is_hub_scope = !scope_ || scope_->id() == "home.scope" || scope_->id() == "applications.scope";
+  bool show = metro_mode_ && Settings::Instance().dash_metro_info_tiles() && search_string_.empty() && is_hub_scope;
+  if (metro_info_hub_->IsVisible() != show)
+  {
+    metro_info_hub_->SetVisible(show);
+    QueueRelayout();
+    QueueDraw();
+  }
+}
+
+void ScopeView::ConfigureGroupRenderer(PlacesGroup::Ptr const& group, bool is_social)
+{
+  auto* results_view = dynamic_cast<ResultViewGrid*>(group->GetChildView());
+  if (!results_view)
+    return;
+
+  group->SetMetroMode(metro_mode_);
+  if (metro_mode_)
+  {
+    results_view->metro_mode = true;
+    results_view->metro_rows = ComputeMetroRows();
+    results_view->horizontal_spacing = METRO_TILE_GAP_HORIZ.CP(scale());
+    results_view->vertical_spacing = METRO_TILE_GAP_VERT.CP(scale());
+    results_view->padding = RawPixel(2).CP(scale());
+    results_view->SetModelRenderer(new ResultRendererMetroTile(NUX_TRACKER_LOCATION, neko_mode()));
+    results_view->expanded = true;
+  }
+  else
+  {
+    results_view->metro_mode = false;
+    results_view->padding = 0;
+    if (is_social)
+    {
+      results_view->SetModelRenderer(new ResultRendererHorizontalTile(NUX_TRACKER_LOCATION));
+      results_view->horizontal_spacing = CARD_VIEW_GAP_HORIZ.CP(scale());
+      results_view->vertical_spacing = CARD_VIEW_GAP_VERT.CP(scale());
+    }
+    else
+    {
+      results_view->SetModelRenderer(new ResultRendererTile(NUX_TRACKER_LOCATION, neko_mode()));
+      results_view->horizontal_spacing = 0;
+      results_view->vertical_spacing = 0;
+    }
+    results_view->expanded = group->GetExpanded();
+  }
+}
+
+void ScopeView::ApplyLayoutMode(bool metro)
+{
+  if (metro_mode_ == metro)
+    return;
+
+  metro_mode_ = metro;
+
+  if (scroll_layout_)
+  {
+    scroll_layout_->RemoveChildObject(no_results_);
+    if (metro_info_hub_)
+      scroll_layout_->RemoveChildObject(metro_info_hub_.GetPointer());
+    for (auto const& group : category_views_)
+      scroll_layout_->RemoveChildObject(group.GetPointer());
+  }
+
+  if (metro_mode_)
+  {
+    auto* hlay = new nux::HLayout(NUX_TRACKER_LOCATION);
+    hlay->SetSpaceBetweenChildren(METRO_GROUP_GAP.CP(scale()));
+    hlay->SetLeftAndRightPadding(RawPixel(12).CP(scale()), RawPixel(36).CP(scale()));
+    hlay->SetTopAndBottomPadding(RawPixel(8).CP(scale()), RawPixel(14).CP(scale()));
+    scroll_layout_ = hlay;
+  }
+  else
+  {
+    scroll_layout_ = new nux::VLayout(NUX_TRACKER_LOCATION);
+  }
+
+  scroll_view_->SetLayout(scroll_layout_);
+  scroll_view_->SetHorizontalMode(metro_mode_);
+
+  if (metro_mode_ && metro_info_hub_)
+  {
+    metro_info_hub_->Refresh();
+    scroll_layout_->AddView(metro_info_hub_.GetPointer(), 0, nux::MINOR_POSITION_START, nux::MINOR_SIZE_MATCHCONTENT);
+  }
+  UpdateMetroHubVisibility();
+
+  scroll_layout_->AddView(no_results_, 1, nux::MINOR_POSITION_CENTER, nux::MINOR_SIZE_MATCHCONTENT);
+
+  for (unsigned int desired_category_index : category_order_)
+  {
+    if (category_views_.size() <= desired_category_index)
+      continue;
+    auto const& group = category_views_[desired_category_index];
+    bool is_social = social_categories_.count(group) ? social_categories_[group] : false;
+    ConfigureGroupRenderer(group, is_social);
+    if (metro_mode_)
+    {
+      scroll_layout_->AddView(group.GetPointer(), 0, nux::MINOR_POSITION_START, nux::MINOR_SIZE_MATCHCONTENT);
+    }
+    else
+    {
+      scroll_layout_->AddView(group.GetPointer(), 0, nux::MINOR_POSITION_START, nux::MINOR_SIZE_FULL);
+    }
+  }
+
+  QueueCategoryCountsCheck();
+  QueueRelayout();
+  QueueDraw();
 }
 
 void ScopeView::SetupCategories(Categories::Ptr const& categories)
@@ -353,7 +727,11 @@ void ScopeView::OnCategoryOrderChanged(std::vector<unsigned int> const& order)
       if (category_views_.size() <= desired_category_index)
         continue;
 
-      scroll_layout_->AddView(category_views_[desired_category_index].GetPointer(), 0);
+      if (metro_mode_)
+        scroll_layout_->AddView(category_views_[desired_category_index].GetPointer(), 0,
+                                nux::MINOR_POSITION_START, nux::MINOR_SIZE_MATCHCONTENT);
+      else
+        scroll_layout_->AddView(category_views_[desired_category_index].GetPointer(), 0);
     }
   }
 
@@ -479,8 +857,20 @@ void ScopeView::OnCategoryAdded(Category const& category)
   counts_[group] = 0;
 
   auto* results_view = new ResultViewGrid(NUX_TRACKER_LOCATION);
+  bool is_social = (category.GetContentType() == "social" && category.renderer_name == "default");
+  social_categories_[group] = is_social;
 
-  if (category.GetContentType() == "social" && category.renderer_name == "default")
+  if (metro_mode_)
+  {
+    group->SetMetroMode(true);
+    results_view->metro_mode = true;
+    results_view->metro_rows = ComputeMetroRows();
+    results_view->horizontal_spacing = METRO_TILE_GAP_HORIZ.CP(scale());
+    results_view->vertical_spacing = METRO_TILE_GAP_VERT.CP(scale());
+    results_view->padding = RawPixel(2).CP(scale());
+    results_view->SetModelRenderer(new ResultRendererMetroTile(NUX_TRACKER_LOCATION, neko_mode()));
+  }
+  else if (is_social)
   {
     results_view->SetModelRenderer(new ResultRendererHorizontalTile(NUX_TRACKER_LOCATION));
     results_view->horizontal_spacing = CARD_VIEW_GAP_HORIZ.CP(scale());
@@ -494,7 +884,7 @@ void ScopeView::OnCategoryAdded(Category const& category)
   if (scope_)
   {
     results_view->unique_id = name + scope_->name();
-    results_view->expanded = false;
+    results_view->expanded = metro_mode_;
 
     if (scope_->id() == "applications.scope" ||
         (scope_->id() == "home.scope" && category.id() == "applications.scope"))
@@ -531,9 +921,17 @@ void ScopeView::OnCategoryAdded(Category const& category)
 
   /* We need the full range of method args so we can specify the offset
    * of the group into the layout */
-  scroll_layout_->AddView(group.GetPointer(), 0, nux::MinorDimensionPosition::MINOR_POSITION_START,
-                          nux::MinorDimensionSize::MINOR_SIZE_FULL, 100.0f,
-                          (nux::LayoutPosition)view_index);
+  if (metro_mode_)
+  {
+    scroll_layout_->AddView(group.GetPointer(), 0, nux::MinorDimensionPosition::MINOR_POSITION_START,
+                            nux::MinorDimensionSize::MINOR_SIZE_MATCHCONTENT, 100.0f);
+  }
+  else
+  {
+    scroll_layout_->AddView(group.GetPointer(), 0, nux::MinorDimensionPosition::MINOR_POSITION_START,
+                            nux::MinorDimensionSize::MINOR_SIZE_FULL, 100.0f,
+                            (nux::LayoutPosition)view_index);
+  }
 
   //////////////////////////////////////////////////
   // Update current focus category position && result index
@@ -596,6 +994,7 @@ void ScopeView::OnCategoryRemoved(Category const& category)
   //////////////////////////////////////////////////
 
   counts_.erase(group);
+  social_categories_.erase(group);
   category_views_.erase(category_pos);
 
   // remove from order
@@ -629,6 +1028,7 @@ void ScopeView::ClearCategories()
   }
 
   counts_.clear();
+  social_categories_.clear();
   category_views_.clear();
   last_expanded_group_.Release();
   QueueRelayout();
@@ -844,6 +1244,7 @@ bool ScopeView::PerformSearch(std::string const& search_query, SearchCallback co
   }
 
   search_string_ = search_query;
+  UpdateMetroHubVisibility();
   if (scope_)
   {
     // 150ms to hide the no reults message if its take a while to return results
@@ -876,13 +1277,21 @@ bool ScopeView::PerformSearch(std::string const& search_query, SearchCallback co
 void ScopeView::OnGroupExpanded(PlacesGroup* group)
 {
   ResultViewGrid* grid = static_cast<ResultViewGrid*>(group->GetChildView());
-  grid->expanded = group->GetExpanded();
+  grid->expanded = metro_mode_ ? true : group->GetExpanded();
 
   QueueRelayout();
 }
 
 void ScopeView::CheckScrollBarState()
 {
+  if (metro_mode_)
+  {
+    scroll_view_->EnableVerticalScrollBar(false);
+    scroll_view_->EnableHorizontalScrollBar(scroll_layout_->GetWidth() > scroll_view_->GetWidth());
+    return;
+  }
+
+  scroll_view_->EnableHorizontalScrollBar(false);
   if (scroll_layout_->GetHeight() > scroll_view_->GetHeight())
   {
     scroll_view_->EnableVerticalScrollBar(true);
@@ -944,6 +1353,19 @@ void ScopeView::DrawContent(nux::GraphicsEngine& graphics_engine, bool force_dra
       graphics::ClearGeometry(no_results_->GetGeometry());
   }
 
+  if (metro_mode_)
+  {
+    int desired_rows = ComputeMetroRows();
+    for (auto const& group : category_views_)
+    {
+      if (auto* grid = dynamic_cast<ResultViewGrid*>(group->GetChildView()))
+      {
+        if (grid->metro_rows() != desired_rows)
+          grid->metro_rows = desired_rows;
+      }
+    }
+  }
+
   layout_->ProcessDraw(graphics_engine, force_draw);
   graphics_engine.PopClippingRectangle();
 }
@@ -983,18 +1405,31 @@ int ScopeView::GetNumRows()
 
 void ScopeView::AboutToShow()
 {
+  if (metro_mode_)
+  {
+    UpdateMetroRows();
+    UpdateMetroHubVisibility();
+    if (metro_info_hub_)
+      metro_info_hub_->Refresh();
+  }
   JumpToTop();
   OnScopeFilterExpanded(filters_expanded);
 }
 
 void ScopeView::JumpToTop()
 {
-  scroll_view_->ScrollToPosition(nux::Geometry(0, 0, 0, 0));
+  if (metro_mode_)
+    scroll_view_->ResetScrollToLeft();
+  else
+    scroll_view_->ScrollToPosition(nux::Geometry(0, 0, 0, 0));
 }
 
 void ScopeView::PerformPageNavigation(ScrollDir dir)
 {
-  scroll_view_->page_direction.emit(dir);
+  if (metro_mode_)
+    scroll_view_->PerformHorizontalPage(dir);
+  else
+    scroll_view_->page_direction.emit(dir);
 }
 
 void ScopeView::ActivateFirst()

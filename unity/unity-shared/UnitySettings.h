@@ -53,6 +53,12 @@ enum class PanelPosition
   BOTTOM
 };
 
+enum class DashLayoutMode
+{
+  CLASSIC = 0,
+  METRO
+};
+
 enum class DesktopType
 {
   UBUNTU,
@@ -86,6 +92,8 @@ public:
   nux::RWProperty<LauncherPosition> launcher_position;
   nux::RWProperty<bool> launcher_dock_mode;
   nux::RWProperty<PanelPosition> panel_position;
+  nux::RWProperty<DashLayoutMode> dash_layout_mode;
+  nux::RWProperty<bool> dash_metro_info_tiles;
   nux::Property<bool> gestures_launcher_drag;
   nux::Property<bool> gestures_dash_tap;
   nux::Property<bool> gestures_windows_drag_pinch;

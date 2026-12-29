@@ -50,7 +50,7 @@ const double DEFAULT_SCALE = 1.0;
 const float DEFAULT_ICON_OPACITY = 1.0f;
 const int DEFAULT_LIVE_SEARCH_TIMEOUT = 40;
 const int SPINNER_TIMEOUT = 100;
-const int CORNER_RADIUS = 5;
+const int CORNER_RADIUS = 8;
 
 const RawPixel SPACE_BETWEEN_SPINNER_AND_TEXT    =  5_em;
 const RawPixel SPACE_BETWEEN_ENTRY_AND_HIGHLIGHT = 10_em;
@@ -539,18 +539,32 @@ void SearchBar::UpdateBackground(bool force)
   cairo_t* cr = cairo_graphics.GetInternalContext();
   cairo_surface_set_device_scale(cairo_get_target(cr), scale, scale);
 
+  cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+  cairo_paint(cr);
+  cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+
+  // Frosted glass search bar pill preserving iconic Unity Dash silhouette
   cairo_graphics.DrawRoundedRectangle(cr,
                                       1.0f,
                                       0.5, 0.5,
                                       CORNER_RADIUS,
                                       (last_width_/scale) - 1, (last_height_/scale) - 1,
                                       false);
-
-  cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
-  cairo_set_source_rgba(cr, 0.0f, 0.0f, 0.0f, 0.35f);
+  cairo_set_source_rgba(cr, 0.0f, 0.0f, 0.0f, 0.30f);
   cairo_fill_preserve(cr);
-  cairo_set_line_width(cr, 1);
-  cairo_set_source_rgba(cr, 1.0f, 1.0f, 1.0f, 0.7f);
+  cairo_set_line_width(cr, 1.0);
+  cairo_set_source_rgba(cr, 1.0f, 1.0f, 1.0f, 0.34f);
+  cairo_stroke(cr);
+
+  // Subtle top inner glass specular sheen
+  cairo_graphics.DrawRoundedRectangle(cr,
+                                      1.0f,
+                                      1.5, 1.5,
+                                      CORNER_RADIUS - 1,
+                                      (last_width_/scale) - 3, (last_height_/scale) - 3,
+                                      false);
+  cairo_set_line_width(cr, 0.75);
+  cairo_set_source_rgba(cr, 1.0f, 1.0f, 1.0f, 0.09f);
   cairo_stroke(cr);
 
   auto texture2D = texture_ptr_from_cairo_graphics(cairo_graphics);

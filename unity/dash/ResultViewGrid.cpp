@@ -68,6 +68,8 @@ ResultViewGrid::ResultViewGrid(NUX_FILE_LINE_DECL)
   , horizontal_spacing(0)
   , vertical_spacing(0)
   , padding(0)
+  , metro_mode(false)
+  , metro_rows(3)
   , mouse_over_index_(-1)
   , active_index_(-1)
   , selected_index_(-1)
@@ -89,6 +91,21 @@ ResultViewGrid::ResultViewGrid(NUX_FILE_LINE_DECL)
   horizontal_spacing.changed.connect(queue_draw_cb);
   vertical_spacing.changed.connect(queue_draw_cb);
   padding.changed.connect(queue_draw_cb);
+  metro_mode.changed.connect([this](bool) {
+    all_results_preloaded_ = false;
+    last_lazy_loaded_result_ = 0;
+    SizeReallocate();
+    QueueRelayout();
+    QueueDraw();
+  });
+  metro_rows.changed.connect([this](int) {
+    if (metro_mode())
+    {
+      SizeReallocate();
+      QueueRelayout();
+      QueueDraw();
+    }
+  });
   selected_index_.changed.connect(queue_draw_cb);
   expanded.changed.connect([this](bool value) { if (value) all_results_preloaded_ = false; });
   results_per_row.changed.connect([this](int value) { if (value > 0) all_results_preloaded_ = false; });
@@ -193,7 +210,15 @@ void ResultViewGrid::Activate(LocalResult const& local_result, int index, Result
   int row_height = renderer_->height + vertical_spacing;
   int column_width = renderer_->width + horizontal_spacing;
 
-  if (GetItemsPerRow())
+  if (metro_mode())
+  {
+    int rows = std::max(1, metro_rows());
+    int col_index = index / rows;
+    int row_index = index % rows;
+    column_x += col_index * column_width;
+    row_y += row_index * row_height;
+  }
+  else if (GetItemsPerRow())
   {
     int num_results = GetNumResults();
     int items_per_row = GetItemsPerRow();
@@ -267,17 +292,18 @@ bool ResultViewGrid::DoLazyLoad()
   util::Timer timer;
   bool queue_additional_load = false; // if this is set, we will return early and start loading more next frame
 
-  // instead we will just pre-load all the items if expanded or just one row if not
+  // instead we will just pre-load all the items if expanded (or Metro mode) or just one row if not
   int index = 0;
+  bool preload_all = expanded() || metro_mode();
   int items_per_row = GetItemsPerRow();
   for (ResultIterator it(GetIteratorAtRow(last_lazy_loaded_result_)); !it.IsLast(); ++it)
   {
-    if ((!expanded && index < items_per_row) || expanded)
+    if ((!preload_all && index < items_per_row) || preload_all)
     {
       renderer_->Preload(*it);
     }
 
-    if (!expanded && index >= items_per_row)
+    if (!preload_all && index >= items_per_row)
       break; //early exit
 
     if (timer.ElapsedSeconds() > 0.008)
@@ -314,6 +340,12 @@ int ResultViewGrid::GetItemsPerRow()
 
 void  ResultViewGrid::GetResultDimensions(int& rows, int& columns)
 {
+  if (metro_mode())
+  {
+    rows = std::max(1, metro_rows());
+    columns = result_model_ ? static_cast<int>(ceil(static_cast<double>(result_model_->count()) / static_cast<double>(rows))) : 0;
+    return;
+  }
   columns = GetItemsPerRow();
   rows = result_model_ ? ceil(static_cast<double>(result_model_->count()) / static_cast<double>(std::max<int>(1, columns))) : 0.0;
 }
@@ -321,7 +353,10 @@ void  ResultViewGrid::GetResultDimensions(int& rows, int& columns)
 void ResultViewGrid::SetModelRenderer(ResultRenderer* renderer)
 {
   ResultView::SetModelRenderer(renderer);
+  all_results_preloaded_ = false;
+  last_lazy_loaded_result_ = 0;
   SizeReallocate();
+  QueueLazyLoad();
 }
 
 void ResultViewGrid::AddResult(Result const& result)
@@ -340,6 +375,32 @@ void ResultViewGrid::RemoveResult(Result const& result)
 
 void ResultViewGrid::SizeReallocate()
 {
+  if (!renderer_)
+    return;
+
+  if (metro_mode())
+  {
+    int rows = std::max(1, metro_rows());
+    unsigned num_results = GetNumResults();
+    int cols = num_results ? static_cast<int>(std::ceil(num_results / static_cast<double>(rows))) : 1;
+
+    int total_width = (cols * renderer_->width) + std::max(0, cols - 1) * horizontal_spacing + (padding * 2);
+    int total_height = (rows * renderer_->height) + std::max(0, rows - 1) * vertical_spacing + (padding * 2);
+    extra_horizontal_spacing_ = 0;
+
+    SetMinimumWidth(total_width);
+    SetMaximumWidth(total_width);
+    SetMinimumHeight(total_height);
+    SetMaximumHeight(total_height);
+
+    mouse_over_index_ = GetIndexAtPosition(mouse_last_x_, mouse_last_y_);
+    results_per_row = cols;
+    return;
+  }
+
+  SetMinimumWidth(nux::AREA_MIN_WIDTH);
+  SetMaximumWidth(nux::AREA_MAX_WIDTH);
+
   //FIXME - needs to use the geometry assigned to it, but only after a layout
   int items_per_row = GetItemsPerRow();
   unsigned num_results = GetNumResults();
@@ -417,6 +478,25 @@ bool ResultViewGrid::InspectKeyEvent(unsigned int eventType, unsigned int keysym
     return false;
   }
 
+  if (metro_mode())
+  {
+    int rows = std::max(1, metro_rows());
+    int num_results = static_cast<int>(GetNumResults());
+    if (num_results <= 0 || selected_index_ < 0)
+      return false;
+
+    int row = selected_index_ % rows;
+    if (direction == nux::KEY_NAV_UP && row == 0)
+      return false;
+    if (direction == nux::KEY_NAV_DOWN && (row == rows - 1 || selected_index_ + 1 >= num_results))
+      return false;
+    if (direction == nux::KEY_NAV_LEFT && selected_index_ < rows)
+      return false;
+    if (direction == nux::KEY_NAV_RIGHT && (selected_index_ + rows >= num_results))
+      return false;
+    return true;
+  }
+
   int items_per_row = GetItemsPerRow();
   unsigned num_results = GetNumResults();
   int total_rows = std::ceil(num_results / static_cast<float>(items_per_row)); // items per row is always at least 1
@@ -481,8 +561,52 @@ void ResultViewGrid::OnKeyDown (unsigned long event_type, unsigned long event_ke
   if (focused_result_.uri.empty())
     focused_result_ = (*GetIteratorAtRow(0));
 
-  int items_per_row = GetItemsPerRow();
   unsigned num_results = GetNumResults();
+  if (num_results == 0)
+    return;
+
+  if (metro_mode())
+  {
+    int rows = std::max(1, metro_rows());
+    int cur = selected_index_();
+    switch (direction)
+    {
+      case nux::KEY_NAV_UP:
+        if (cur % rows > 0)
+          selected_index_ = cur - 1;
+        break;
+      case nux::KEY_NAV_DOWN:
+        if ((cur % rows) < rows - 1 && cur + 1 < static_cast<int>(num_results))
+          selected_index_ = cur + 1;
+        break;
+      case nux::KEY_NAV_LEFT:
+        if (cur >= rows)
+          selected_index_ = cur - rows;
+        break;
+      case nux::KEY_NAV_RIGHT:
+        if (cur + rows < static_cast<int>(num_results))
+          selected_index_ = cur + rows;
+        break;
+      default:
+        break;
+    }
+
+    selected_index_ = std::max(0, std::min(static_cast<int>(num_results - 1), selected_index_()));
+    ResultIterator iter(GetIteratorAtRow(selected_index_));
+    focused_result_ = (*iter);
+
+    std::tuple<int, int> focused_coord = GetResultPosition(selected_index_);
+    ubus_.SendMessage(UBUS_RESULT_VIEW_KEYNAV_CHANGED,
+                      g_variant_new("(iiii)", std::get<0>(focused_coord), std::get<1>(focused_coord),
+                                    renderer_->width(), renderer_->height()));
+    selection_change.emit();
+
+    if (event_type == nux::NUX_KEYDOWN && event_keysym == XK_Menu)
+      Activate(focused_result_, selected_index_, ActivateType::PREVIEW);
+    return;
+  }
+
+  int items_per_row = GetItemsPerRow();
   int total_rows = std::ceil(num_results / static_cast<float>(items_per_row)); // items per row is always at least 1
   total_rows = (expanded) ? total_rows : 1; // restrict to one row if not expanded
 
@@ -653,6 +777,12 @@ ResultListBounds ResultViewGrid::GetVisableResults()
 
 void ResultViewGrid::Draw(nux::GraphicsEngine& GfxContext, bool force_draw)
 {
+  if (metro_mode())
+  {
+    DrawMetroGrid(GfxContext);
+    return;
+  }
+
   int items_per_row = GetItemsPerRow();
   unsigned num_results = GetNumResults();
   int total_rows = (!expanded) ? 0 : (num_results / items_per_row) + 1;
@@ -769,6 +899,84 @@ void ResultViewGrid::DrawRow(nux::GraphicsEngine& GfxContext, ResultListBounds c
 }
 
 
+void ResultViewGrid::DrawMetroGrid(nux::GraphicsEngine& GfxContext)
+{
+  unsigned num_results = GetNumResults();
+  if (!renderer_ || num_results == 0)
+    return;
+
+  unsigned int current_alpha_blend;
+  unsigned int current_src_blend_factor;
+  unsigned int current_dest_blend_factor;
+  GfxContext.GetRenderStates().GetBlend(current_alpha_blend, current_src_blend_factor, current_dest_blend_factor);
+  GfxContext.GetRenderStates().SetBlend(true, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+
+  int rows = std::max(1, metro_rows());
+  int total_cols = static_cast<int>(std::ceil(num_results / static_cast<double>(rows)));
+  int col_step = std::max(1, renderer_->width + horizontal_spacing);
+  int row_step = std::max(1, renderer_->height + vertical_spacing);
+
+  int first_col = 0;
+  int last_col = total_cols - 1;
+  if (auto* toplevel = GetToplevel())
+  {
+    int rel_x = GetAbsoluteX() - toplevel->GetAbsoluteX();
+    int view_w = toplevel->GetAbsoluteWidth();
+    if (rel_x < 0)
+      first_col = std::max(0, (std::abs(rel_x) - padding) / col_step);
+    int max_visible_right = view_w - rel_x + col_step;
+    if (max_visible_right >= 0)
+      last_col = std::min(total_cols - 1, (max_visible_right / col_step) + 1);
+  }
+
+  float saturation_progress = 1.0f - desaturation_progress();
+  auto const& bg_color = WindowManager::Default().average_color();
+  nux::Geometry const& geo = GetGeometry();
+
+  for (int col = first_col; col <= last_col; ++col)
+  {
+    int x_pos = geo.x + padding + col * col_step;
+    for (int row = 0; row < rows; ++row)
+    {
+      int index = col * rows + row;
+      if (index < 0 || index >= static_cast<int>(num_results))
+        break;
+
+      int y_pos = geo.y + padding + row * row_step;
+
+      ResultRenderer::ResultRendererState state = ResultRenderer::RESULT_RENDERER_NORMAL;
+      if (!enable_texture_render())
+      {
+        if (index == selected_index_)
+          state = ResultRenderer::RESULT_RENDERER_SELECTED;
+      }
+      else if (index == active_index_)
+      {
+        state = ResultRenderer::RESULT_RENDERER_SELECTED;
+      }
+
+      float saturation = (state == ResultRenderer::RESULT_RENDERER_SELECTED)
+                         ? (saturation_progress + (1.0f - saturation_progress) * FOCUSED_ICON_SATURATION_REF)
+                         : (saturation_progress + (1.0f - saturation_progress) * UNFOCUSED_ICON_SATURATION_REF);
+      float opacity = (state == ResultRenderer::RESULT_RENDERER_SELECTED)
+                      ? (saturation_progress + (1.0f - saturation_progress) * FOCUSED_GHOST_ICON_OPACITY_REF)
+                      : (saturation_progress + (1.0f - saturation_progress) * UNFOCUSED_GHOST_ICON_OPACITY_REF);
+
+      nux::Color tint(opacity + (1.0f - opacity) * bg_color.red,
+                      opacity + (1.0f - opacity) * bg_color.green,
+                      opacity + (1.0f - opacity) * bg_color.blue,
+                      opacity);
+
+      nux::Geometry render_geo(x_pos, y_pos, renderer_->width, renderer_->height);
+      Result result(*GetIteratorAtRow(index));
+      renderer_->Render(GfxContext, result, state, render_geo, 0, 0, tint, saturation);
+    }
+  }
+
+  GfxContext.GetRenderStates().SetBlend(current_alpha_blend, current_src_blend_factor, current_dest_blend_factor);
+}
+
+
 void ResultViewGrid::DrawContent(nux::GraphicsEngine& GfxContext, bool force_draw)
 {
   nux::Geometry base = GetGeometry();
@@ -858,8 +1066,31 @@ void ResultViewGrid::MouseDoubleClick(int x, int y, unsigned long button_flags, 
 
 unsigned ResultViewGrid::GetIndexAtPosition(int x, int y)
 {
-  if (x < 0 || y < 0)
+  if (x < 0 || y < 0 || !renderer_)
      return -1;
+
+  if (metro_mode())
+  {
+    if (x < padding || y < padding)
+      return -1;
+
+    int rows = std::max(1, metro_rows());
+    int col_step = std::max(1, renderer_->width + horizontal_spacing);
+    int row_step = std::max(1, renderer_->height + vertical_spacing);
+
+    int rx = x - padding;
+    int ry = y - padding;
+    int col = rx / col_step;
+    int row = ry / row_step;
+
+    if (row < 0 || row >= rows)
+      return -1;
+    if ((rx % col_step) > renderer_->width || (ry % row_step) > renderer_->height)
+      return -1;
+
+    unsigned idx = static_cast<unsigned>(col * rows + row);
+    return (idx < GetNumResults()) ? idx : static_cast<unsigned>(-1);
+  }
 
   unsigned items_per_row = GetItemsPerRow();
 
@@ -893,6 +1124,16 @@ std::tuple<int, int> ResultViewGrid::GetResultPosition(const unsigned int& index
     LOG_ERROR(logger) << "index (" << index << ") does not exist in this category";
     return std::tuple<int, int>(0,0);
   } // out of bounds.
+
+  if (metro_mode())
+  {
+    int rows = std::max(1, metro_rows());
+    int col_step = renderer_->width + horizontal_spacing;
+    int row_step = renderer_->height + vertical_spacing;
+    int x = (static_cast<int>(index) / rows) * col_step + padding;
+    int y = (static_cast<int>(index) % rows) * row_step + padding;
+    return std::tuple<int, int>(x, y);
+  }
 
   int items_per_row = GetItemsPerRow();
   int column_size = renderer_->width + horizontal_spacing + extra_horizontal_spacing_;

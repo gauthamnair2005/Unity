@@ -488,6 +488,7 @@ void DashView::AboutToShow()
     scope_bar_->Activate(active_scope_view_->scope()->id());
 
     active_scope_view_->SetVisible(true);
+    active_scope_view_->AboutToShow();
     active_scope_view_->scope()->view_type = ScopeViewType::SCOPE_VIEW;
 
     // this will make sure the spinner animates if the search takes a while

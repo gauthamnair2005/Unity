@@ -125,6 +125,13 @@ void ScopeBar::Draw(nux::GraphicsEngine& graphics_engine, bool force_draw)
     bg_layer_->Renderlayer(graphics_engine);
   }
 
+  // Crisp 1px frosted glass top hairline separating ScopeBar from Dash content
+  unsigned int alpha = 0, src = 0, dst = 0;
+  graphics_engine.GetRenderStates().GetBlend(alpha, src, dst);
+  graphics_engine.GetRenderStates().SetBlend(true, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+  graphics_engine.QRP_Color(base.x, base.y, base.width, 1, nux::Color(0.14f, 0.14f, 0.14f, 0.14f));
+  graphics_engine.GetRenderStates().SetBlend(alpha, src, dst);
+
   graphics_engine.PopClippingRectangle();
 }
 

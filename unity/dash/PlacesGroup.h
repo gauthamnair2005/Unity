@@ -91,6 +91,8 @@ public:
   nux::View* GetHeaderFocusableView() const;
 
   void SetFiltersExpanded(bool filters_expanded);
+  void SetMetroMode(bool metro_mode);
+  bool GetMetroMode() const { return _metro_mode; }
 
   sigc::signal<void, PlacesGroup*> expanded;
 
@@ -161,8 +163,8 @@ private:
   nux::Geometry _cached_geometry;
 
   bool _coverflow_enabled;
-
   bool _disabled_header_count;
+  bool _metro_mode;
 
   glib::Source::UniquePtr _relayout_idle;
   UBusManager _ubus;

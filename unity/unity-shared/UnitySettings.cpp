@@ -49,6 +49,10 @@ const std::string LAUNCHER_SETTINGS = "com.canonical.Unity.Launcher";
 const std::string LAUNCHER_POSITION = "launcher-position";
 const std::string LAUNCHER_DOCK_MODE = "launcher-dock-mode";
 
+const std::string DASH_SETTINGS = "com.canonical.Unity.Dash";
+const std::string DASH_LAYOUT_MODE = "layout-mode";
+const std::string DASH_METRO_INFO_TILES = "metro-live-info-tiles";
+
 const std::string LIM_SETTINGS = "com.canonical.Unity.IntegratedMenus";
 const std::string CLICK_MOVEMENT_THRESHOLD = "click-movement-threshold";
 const std::string DOUBLE_CLICK_WAIT = "double-click-wait";
@@ -102,6 +106,7 @@ public:
     , usettings_(g_settings_new(SETTINGS_NAME.c_str()))
     , compiz_settings_(g_settings_new(COMPIZ_SETTINGS.c_str()))
     , launcher_settings_(g_settings_new(LAUNCHER_SETTINGS.c_str()))
+    , dash_settings_(g_settings_new(DASH_SETTINGS.c_str()))
     , lim_settings_(g_settings_new(LIM_SETTINGS.c_str()))
     , gestures_settings_(g_settings_new(GESTURES_SETTINGS.c_str()))
     , ui_settings_(g_settings_new(UI_SETTINGS.c_str()))
@@ -112,6 +117,8 @@ public:
     , cached_launcher_position_(LauncherPosition::LEFT)
     , cached_launcher_dock_mode_(false)
     , cached_panel_position_(PanelPosition::TOP)
+    , cached_dash_layout_mode_(DashLayoutMode::CLASSIC)
+    , cached_dash_metro_info_tiles_(true)
     , cached_form_factor_(FormFactor::DESKTOP)
     , cursor_scale_(1.0)
     , cached_double_click_activate_(true)
@@ -129,6 +136,10 @@ public:
     parent_->launcher_dock_mode.SetSetterFunction(sigc::mem_fun(this, &Impl::SetLauncherDockMode));
     parent_->panel_position.SetGetterFunction(sigc::mem_fun(this, &Impl::GetPanelPosition));
     parent_->panel_position.SetSetterFunction(sigc::mem_fun(this, &Impl::SetPanelPosition));
+    parent_->dash_layout_mode.SetGetterFunction(sigc::mem_fun(this, &Impl::GetDashLayoutMode));
+    parent_->dash_layout_mode.SetSetterFunction(sigc::mem_fun(this, &Impl::SetDashLayoutMode));
+    parent_->dash_metro_info_tiles.SetGetterFunction(sigc::mem_fun(this, &Impl::GetDashMetroInfoTiles));
+    parent_->dash_metro_info_tiles.SetSetterFunction(sigc::mem_fun(this, &Impl::SetDashMetroInfoTiles));
     parent_->desktop_type.SetGetterFunction(sigc::mem_fun(this, &Impl::GetDesktopType));
     parent_->pam_check_account_type.SetGetterFunction(sigc::mem_fun(this, &Impl::GetPamCheckAccountType));
     parent_->supports_3d.changed.connect(sigc::mem_fun(this, &Impl::OnSupports3DChanged));
@@ -168,6 +179,22 @@ public:
       CachePanelPosition();
       parent_->panel_position.changed.emit(cached_panel_position_);
     });
+
+    if (HasDashKey(DASH_LAYOUT_MODE))
+    {
+      signals_.Add<void, GSettings*, const gchar*>(dash_settings_, "changed::" + DASH_LAYOUT_MODE, [this] (GSettings*, const gchar*) {
+        CacheDashLayoutMode();
+        parent_->dash_layout_mode.changed.emit(cached_dash_layout_mode_);
+      });
+    }
+
+    if (HasDashKey(DASH_METRO_INFO_TILES))
+    {
+      signals_.Add<void, GSettings*, const gchar*>(dash_settings_, "changed::" + DASH_METRO_INFO_TILES, [this] (GSettings*, const gchar*) {
+        CacheDashMetroInfoTiles();
+        parent_->dash_metro_info_tiles.changed.emit(cached_dash_metro_info_tiles_);
+      });
+    }
 
     signals_.Add<void, GSettings*, const gchar*>(ubuntu_ui_settings_, "changed::" + SCALE_FACTOR, [this] (GSettings*, const gchar* t) {
       UpdateDPI();
@@ -223,6 +250,8 @@ public:
     CacheLauncherPosition();
     CacheLauncherDockMode();
     CachePanelPosition();
+    CacheDashLayoutMode();
+    CacheDashMetroInfoTiles();
   }
 
   void CacheFormFactor()
@@ -402,6 +431,58 @@ public:
     return false;
   }
 
+  bool HasDashKey(std::string const& key) const
+  {
+    if (!dash_settings_)
+      return false;
+    GSettingsSchema* schema = nullptr;
+    g_object_get(dash_settings_, "settings-schema", &schema, nullptr);
+    bool has = schema && g_settings_schema_has_key(schema, key.c_str());
+    if (schema)
+      g_settings_schema_unref(schema);
+    return has;
+  }
+
+  void CacheDashLayoutMode()
+  {
+    if (HasDashKey(DASH_LAYOUT_MODE))
+      cached_dash_layout_mode_ = static_cast<DashLayoutMode>(g_settings_get_enum(dash_settings_, DASH_LAYOUT_MODE.c_str()));
+    else
+      cached_dash_layout_mode_ = DashLayoutMode::CLASSIC;
+  }
+
+  DashLayoutMode GetDashLayoutMode() const
+  {
+    return cached_dash_layout_mode_;
+  }
+
+  bool SetDashLayoutMode(DashLayoutMode mode)
+  {
+    if (HasDashKey(DASH_LAYOUT_MODE))
+      g_settings_set_enum(dash_settings_, DASH_LAYOUT_MODE.c_str(), static_cast<int>(mode));
+    return false;
+  }
+
+  void CacheDashMetroInfoTiles()
+  {
+    if (HasDashKey(DASH_METRO_INFO_TILES))
+      cached_dash_metro_info_tiles_ = g_settings_get_boolean(dash_settings_, DASH_METRO_INFO_TILES.c_str());
+    else
+      cached_dash_metro_info_tiles_ = true;
+  }
+
+  bool GetDashMetroInfoTiles() const
+  {
+    return cached_dash_metro_info_tiles_;
+  }
+
+  bool SetDashMetroInfoTiles(bool enabled)
+  {
+    if (HasDashKey(DASH_METRO_INFO_TILES))
+      g_settings_set_boolean(dash_settings_, DASH_METRO_INFO_TILES.c_str(), enabled);
+    return false;
+  }
+
   DesktopType GetDesktopType() const
   {
     return static_cast<DesktopType>(g_settings_get_enum(usettings_, DESKTOP_TYPE.c_str()));
@@ -568,6 +649,7 @@ public:
   glib::Object<GSettings> usettings_;
   glib::Object<GSettings> compiz_settings_;
   glib::Object<GSettings> launcher_settings_;
+  glib::Object<GSettings> dash_settings_;
   glib::Object<GSettings> lim_settings_;
   glib::Object<GSettings> gestures_settings_;
   glib::Object<GSettings> ui_settings_;
@@ -581,6 +663,8 @@ public:
   LauncherPosition cached_launcher_position_;
   bool cached_launcher_dock_mode_;
   PanelPosition cached_panel_position_;
+  DashLayoutMode cached_dash_layout_mode_;
+  bool cached_dash_metro_info_tiles_;
   FormFactor cached_form_factor_;
   double cursor_scale_;
   bool cached_double_click_activate_;

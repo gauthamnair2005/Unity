@@ -112,6 +112,15 @@ void ScopeBarIcon::Draw(nux::GraphicsEngine& graphics_engine, bool force_draw)
                          texxform,
                          nux::color::White * opacity);
 
+    if (active)
+    {
+      int pill_w = std::max(18, static_cast<int>(24 * scale()));
+      int pill_h = std::max(2, static_cast<int>(2 * scale()));
+      int pill_x = geo.x + (geo.width - pill_w) / 2;
+      int pill_y = geo.y + geo.height - pill_h - std::max(3, static_cast<int>(3 * scale()));
+      graphics_engine.QRP_Color(pill_x, pill_y, pill_w, pill_h, nux::Color(0.92f, 0.92f, 0.92f, 0.92f));
+    }
+
     graphics_engine.GetRenderStates().SetBlend(current_alpha_blend, current_src_blend_factor, current_dest_blend_factor);
   }
 

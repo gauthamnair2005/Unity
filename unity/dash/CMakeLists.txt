@@ -37,10 +37,12 @@ set (DASH_SOURCES
      ScopeBar.cpp
      ScopeBarIcon.cpp
      ScopeView.cpp
+     MetroInfoHub.cpp
      PlacesGroup.cpp
      PreviewStateMachine.cpp
      ResultRenderer.cpp
      ResultRendererHorizontalTile.cpp
+     ResultRendererMetroTile.cpp
      ResultRendererTile.cpp
      ResultView.cpp
      ResultViewGrid.cpp

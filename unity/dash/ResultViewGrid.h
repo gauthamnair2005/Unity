@@ -46,6 +46,8 @@ public:
   nux::Property<int> horizontal_spacing;
   nux::Property<int> vertical_spacing;
   nux::Property<int> padding;
+  nux::Property<bool> metro_mode;
+  nux::Property<int> metro_rows;
 
   sigc::signal<void> selection_change;
 
@@ -95,6 +97,7 @@ private:
   ResultListBounds GetVisableResults();
 
   void DrawRow(nux::GraphicsEngine& GfxContext, ResultListBounds const& visible_bounds, int row_index, int y_position, nux::Geometry const& absolute_position);
+  void DrawMetroGrid(nux::GraphicsEngine& GfxContext);
 
   void QueueLazyLoad();
   void QueueResultsChanged();

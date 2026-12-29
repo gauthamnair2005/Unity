@@ -491,6 +491,10 @@ class SettingsWindow(MuaWindow):
         "panel": "tweaks-launcher",
         "tweaks-launcher": "tweaks-launcher",
         "tweaks-panel": "tweaks-launcher",
+        "dash": "tweaks-dash",
+        "tweaks-dash": "tweaks-dash",
+        "metro": "tweaks-dash",
+        "search": "tweaks-dash",
         "theme": "tweaks-theme",
         "themes": "tweaks-theme",
         "icons": "tweaks-theme",
@@ -543,6 +547,8 @@ class SettingsWindow(MuaWindow):
         self.dt_s = _safe_settings("com.canonical.indicator.datetime")
         self.unity_s = _safe_settings("com.canonical.Unity")
         self.launcher_s = _safe_settings("com.canonical.Unity.Launcher")
+        self.dash_s = _safe_settings("com.canonical.Unity.Dash")
+        self.lenses_s = _safe_settings("com.canonical.Unity.Lenses")
         self.unity_c = _safe_settings("org.compiz.unityshell", "/org/compiz/profiles/unity-7.8/plugins/unityshell/")
         self.core_c = _safe_settings("org.compiz.core", "/org/compiz/profiles/unity-7.8/plugins/core/")
 
@@ -630,6 +636,7 @@ class SettingsWindow(MuaWindow):
         ])
         self.add_menu("_Tweaks", [
             ("_Launcher & Panel", lambda: self.open_panel("tweaks-launcher")),
+            ("_Dash & Metro Tiles", lambda: self.open_panel("tweaks-dash")),
             ("_Themes, Icons & Cursors", lambda: self.open_panel("tweaks-theme")),
             ("_Fonts & Scaling", lambda: self.open_panel("tweaks-fonts")),
             ("_Workspaces & Effects", lambda: self.open_panel("tweaks-workspaces")),
@@ -675,6 +682,7 @@ class SettingsWindow(MuaWindow):
         self._add_panel("region", "Text Entry & Language", self._build_region())
         # Merged Tweak Tool
         self._add_panel("tweaks-launcher", "Launcher & Panel Tweaks", self._build_tweaks_launcher())
+        self._add_panel("tweaks-dash", "Dash & Metro Tiles", self._build_tweaks_dash())
         self._add_panel("tweaks-theme", "Themes, Icons & Cursors", self._build_tweaks_theme())
         self._add_panel("tweaks-fonts", "Fonts & Typography", self._build_tweaks_fonts())
         self._add_panel("tweaks-workspaces", "Workspaces & Effects", self._build_tweaks_workspaces())
@@ -719,8 +727,9 @@ class SettingsWindow(MuaWindow):
                 ("Online Accounts", "Google OAuth & MS 2FA", "unity-online-accounts", "online-accounts", "google microsoft oauth 2fa nextcloud webdav sftp github"),
                 ("Text Entry", "Language & layout", "preferences-desktop-locale", "region", "locale input keyboard"),
             ]),
-            ("cat-tweaks", "Tweaks & Desktop", "preferences-desktop-symbolic", "Chameleon accents, Launcher, Panel, icons, fonts, and touchpad gestures", [
-                ("Launcher & Panel", "Size, hide, opacity", "unity-tweak-launcher", "tweaks-launcher", "dock sidebar autohide topbar clock"),
+            ("cat-tweaks", "Tweaks & Desktop", "preferences-desktop-symbolic", "Chameleon accents, Launcher, Panel, Dash, icons, fonts, and touchpad gestures", [
+                ("Launcher & Panel", "Size, dock, position", "unity-tweak-launcher", "tweaks-launcher", "dock sidebar autohide topbar clock bottom right"),
+                ("Dash & Metro", "Classic or Metro tiles", "system-search-symbolic", "tweaks-dash", "dash metro tiles horizontal scroll hub blur search"),
                 ("Themes & Cursors", "Chameleon, icons, tone", "unity-tweak-theme", "tweaks-theme", "chameleon mono accent logo cursor dmz"),
                 ("Fonts", "System & monospace", "unity-tweak-fonts", "tweaks-fonts", "typeface scaling dpi"),
                 ("Workspaces & FX", "Grid & animations", "unity-tweak-workspaces", "tweaks-workspaces", "expo glide fade shadows snapping"),
@@ -1959,6 +1968,154 @@ class SettingsWindow(MuaWindow):
         if self.dt_s:
             c2.pack_start(MuaSwitchRow("Show Date in Clock", "Display weekday and calendar date in Panel", self.dt_s.get_boolean("show-date"), lambda v: self.dt_s.set_boolean("show-date", v)), False, False, 0)
             c2.pack_start(MuaSwitchRow("Show Seconds", "Display live seconds in clock", self.dt_s.get_boolean("show-seconds"), lambda v: self.dt_s.set_boolean("show-seconds", v)), False, False, 0)
+        vb.pack_start(c2, False, False, 0)
+        return vb
+
+    def _build_tweaks_dash(self):
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+
+        # ── Dash Layout Style (Classic vs Metro Tiles Horizontal Scroll) ──
+        c1 = MuaGlassCard(spacing=10)
+        c1.pack_start(MuaSectionHeader("Dash Layout & Tiles", "system-search-symbolic"), False, False, 0)
+
+        cur_mode = "Classic"
+        cur_info_tiles = True
+        if self.dash_s:
+            try:
+                schema = self.dash_s.get_settings_schema()
+                if schema and schema.has_key("layout-mode"):
+                    cur_mode = self.dash_s.get_string("layout-mode") or "Classic"
+                if schema and schema.has_key("metro-live-info-tiles"):
+                    cur_info_tiles = self.dash_s.get_boolean("metro-live-info-tiles")
+            except Exception:
+                pass
+
+        def set_dash_mode(mode_val):
+            self._save_tweak("dash_layout_mode", mode_val)
+            if self.dash_s:
+                try:
+                    schema = self.dash_s.get_settings_schema()
+                    if schema and schema.has_key("layout-mode"):
+                        self.dash_s.set_string("layout-mode", mode_val)
+                except Exception:
+                    pass
+            lbl = "Metro Tiles (Horizontal Scroll)" if mode_val == "Metro" else "Classic Unity Dash"
+            self.show_toast(f"Dash layout → {lbl}")
+
+        c1.pack_start(
+            MuaSwitchRow(
+                "Metro App & Info Tiles (Horizontal Scroll)",
+                "Switch live from Classic vertical Unity Dash to horizontal-scrolling Metro tiles while preserving the exact Dash frame",
+                cur_mode == "Metro",
+                lambda enabled: set_dash_mode("Metro" if enabled else "Classic"),
+            ),
+            False,
+            False,
+            0,
+        )
+
+        def set_info_tiles(enabled):
+            self._save_tweak("dash_metro_info_tiles", "true" if enabled else "false")
+            if self.dash_s:
+                try:
+                    schema = self.dash_s.get_settings_schema()
+                    if schema and schema.has_key("metro-live-info-tiles"):
+                        self.dash_s.set_boolean("metro-live-info-tiles", bool(enabled))
+                except Exception:
+                    pass
+
+        c1.pack_start(
+            MuaSwitchRow(
+                "Show Live Metro Info Hub",
+                "Display live Clock, Weather, and System Telemetry (CPU/RAM) tiles on the left of Metro Dash",
+                cur_info_tiles,
+                set_info_tiles,
+            ),
+            False,
+            False,
+            0,
+        )
+        vb.pack_start(c1, False, False, 0)
+
+        # ── Dash Size, Blur & Search Preferences ──
+        c2 = MuaGlassCard(spacing=10)
+        c2.pack_start(MuaSectionHeader("Dash Appearance & Search", "preferences-desktop-effects"), False, False, 0)
+
+        cur_ff = "Desktop"
+        if self.unity_s:
+            try:
+                cur_ff = self.unity_s.get_string("form-factor") or "Desktop"
+            except Exception:
+                pass
+        if cur_ff not in ("Automatic", "Desktop", "Netbook"):
+            cur_ff = "Desktop"
+
+        def set_form_factor(ff):
+            if self.unity_s:
+                try:
+                    self.unity_s.set_string("form-factor", ff)
+                except Exception:
+                    pass
+            self.show_toast(f"Dash size → {ff}")
+
+        c2.pack_start(
+            MuaComboRow(
+                "Dash Window Size",
+                [
+                    ("Desktop", "Desktop (Compact Overlay)"),
+                    ("Netbook", "Fullscreen (Maximized Dash)"),
+                    ("Automatic", "Automatic (Based on Screen Height)"),
+                ],
+                cur_ff,
+                "Fullscreen mode expands Metro Dash to 4 rows of horizontal tiles",
+                set_form_factor,
+            ),
+            False,
+            False,
+            0,
+        )
+
+        cur_blur = "2"
+        if self.unity_c:
+            try:
+                cur_blur = str(self.unity_c.get_int("dash-blur-experimental"))
+            except Exception:
+                pass
+        c2.pack_start(
+            MuaComboRow(
+                "Dash Background Blur",
+                [
+                    ("2", "Active Blur (Real-Time Glass)"),
+                    ("1", "Static Blur (Faster)"),
+                    ("0", "No Blur (Solid Translucent)"),
+                ],
+                cur_blur,
+                "Controls frosted glass backdrop blur behind the Dash",
+                lambda v: self._set_unity_compiz("dash-blur-experimental", int(v)),
+            ),
+            False,
+            False,
+            0,
+        )
+
+        if self.lenses_s:
+            cur_remote = False
+            try:
+                cur_remote = self.lenses_s.get_string("remote-content-search") == "all"
+            except Exception:
+                pass
+            c2.pack_start(
+                MuaSwitchRow(
+                    "Include Online Search Results",
+                    "Allow Unity scopes to fetch online results in addition to local apps and files",
+                    cur_remote,
+                    lambda val: self.lenses_s.set_string("remote-content-search", "all" if val else "none"),
+                ),
+                False,
+                False,
+                0,
+            )
+
         vb.pack_start(c2, False, False, 0)
         return vb
 

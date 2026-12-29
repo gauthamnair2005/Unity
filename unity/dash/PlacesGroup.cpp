@@ -124,7 +124,8 @@ PlacesGroup::PlacesGroup(dash::StyleInterface& style)
     _n_visible_items_in_unexpand_mode(0),
     _n_total_items(0),
     _coverflow_enabled(false),
-    _disabled_header_count(false)
+    _disabled_header_count(false),
+    _metro_mode(false)
 {
   SetAcceptKeyNavFocusOnMouseDown(false);
   SetAcceptKeyNavFocusOnMouseEnter(false);
@@ -222,13 +223,13 @@ void
 PlacesGroup::UpdatePlacesGroupSize()
 {
    int icon_size = _style.GetCategoryIconSize().CP(scale);
-   int top_space = _style.GetPlacesGroupTopSpace().CP(scale);
+   int top_space = _metro_mode ? 0 : _style.GetPlacesGroupTopSpace().CP(scale);
 
    _space_layout->SetMinimumSize(top_space, top_space);
    _space_layout->SetMaximumSize(top_space, top_space);
 
   _header_layout->SetSpaceBetweenChildren(SPACE_BETWEEN_CHILDREN.CP(scale()));
-  _header_layout->SetLeftAndRightPadding(_style.GetCategoryHeaderLeftPadding().CP(scale), 0);
+  _header_layout->SetLeftAndRightPadding(_metro_mode ? RawPixel(4).CP(scale) : _style.GetCategoryHeaderLeftPadding().CP(scale), 0);
 
   _icon->SetMinMaxSize(icon_size, icon_size);
 
@@ -316,9 +317,30 @@ PlacesGroup::UpdateResultViewPadding()
 {
   if (_child_layout)
   {
-    _child_layout->SetTopAndBottomPadding(_style.GetPlacesGroupResultTopPadding().CP(scale), 0);
-    _child_layout->SetLeftAndRightPadding(_style.GetPlacesGroupResultLeftPadding().CP(scale), 0);
+    if (_metro_mode)
+    {
+      _child_layout->SetTopAndBottomPadding(RawPixel(12).CP(scale), 0);
+      _child_layout->SetLeftAndRightPadding(0, 0);
+    }
+    else
+    {
+      _child_layout->SetTopAndBottomPadding(_style.GetPlacesGroupResultTopPadding().CP(scale), 0);
+      _child_layout->SetLeftAndRightPadding(_style.GetPlacesGroupResultLeftPadding().CP(scale), 0);
+    }
   }
+}
+
+void PlacesGroup::SetMetroMode(bool metro_mode)
+{
+  if (_metro_mode == metro_mode)
+    return;
+
+  _metro_mode = metro_mode;
+  UpdatePlacesGroupSize();
+  UpdateResultViewPadding();
+  Refresh();
+  QueueRelayout();
+  QueueDraw();
 }
 
 void
@@ -374,6 +396,24 @@ PlacesGroup::RefreshLabel()
   {
     _expand_icon->SetVisible(false);
     _expand_label->SetVisible(false);
+    return;
+  }
+
+  if (_metro_mode)
+  {
+    _expand_icon->SetVisible(false);
+    SetName(_cached_name);
+    if (_n_total_items > 0)
+    {
+      std::string count_str = glib::String(g_strdup_printf("%u", _n_total_items)).Str();
+      _expand_label->SetText(count_str);
+      _expand_label->SetVisible(true);
+    }
+    else
+    {
+      _expand_label->SetVisible(false);
+    }
+    QueueDraw();
     return;
   }
 
@@ -491,7 +531,7 @@ void PlacesGroup::Draw(nux::GraphicsEngine& graphics_engine,
     _focus_layer->Renderlayer(graphics_engine);
   }
 
-  if (_background_layer)
+  if (_background_layer && !_metro_mode)
   {
     nux::Geometry bg_geo = base;
     int bg_width = _background_layer->GetDeviceTexture()->GetWidth();
@@ -537,7 +577,7 @@ PlacesGroup::DrawContent(nux::GraphicsEngine& graphics_engine, bool force_draw)
       ++pushed_paint_layers;
       nux::GetPainter().PushLayer(graphics_engine, _focus_layer->GetGeometry(), _focus_layer.get());
     }
-    if (_background_layer)
+    if (_background_layer && !_metro_mode)
     {
       ++pushed_paint_layers;
       nux::GetPainter().PushLayer(graphics_engine, _background_layer->GetGeometry(), _background_layer.get());
@@ -573,6 +613,8 @@ PlacesGroup::SetCounts(unsigned n_total_items)
 bool
 PlacesGroup::IsExpandable() const
 {
+  if (_metro_mode)
+    return false;
   return (_n_visible_items_in_unexpand_mode < _n_total_items);
 }
 

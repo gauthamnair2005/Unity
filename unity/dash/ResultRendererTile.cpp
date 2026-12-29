@@ -47,7 +47,7 @@ const int FONT_SIZE       = 10;
 const int FONT_MULTIPLIER = 1024;
 
 char const REPLACEMENT_CHAR = '?';
-float const CORNER_HIGHTLIGHT_RADIUS = 2.0f;
+float const CORNER_HIGHTLIGHT_RADIUS = 10.0f;
 
 void RenderTexture(nux::GraphicsEngine& GfxContext,
                    int x,
@@ -197,18 +197,21 @@ nux::BaseTexture* ResultRendererTile::DrawHighlight(std::string const& texid, in
   cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
   cairo_paint(cr);
 
-  // draw the highlight
+  // draw the modern frosted glass hover highlight
   cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
-  cairo_set_source_rgba(cr, 1.0f, 1.0f, 1.0f, 0.2f);
+  cairo_set_source_rgba(cr, 1.0f, 1.0f, 1.0f, 0.16f);
   cairo_graphics.DrawRoundedRectangle(cr,
                                       1.0f,
-                                      0.0f,
-                                      0.0f,
+                                      0.5f,
+                                      0.5f,
                                       CORNER_HIGHTLIGHT_RADIUS,
-                                      width/scale(),
-                                      height/scale(),
+                                      (width/scale()) - 1.0f,
+                                      (height/scale()) - 1.0f,
                                       false);
-  cairo_fill(cr);
+  cairo_fill_preserve(cr);
+  cairo_set_line_width(cr, 1.0);
+  cairo_set_source_rgba(cr, 1.0f, 1.0f, 1.0f, 0.30f);
+  cairo_stroke(cr);
 
   return texture_from_cairo_graphics(cairo_graphics);
 }
@@ -490,7 +493,7 @@ void ResultRendererTile::LoadText(Result const& row)
   pango_layout_set_alignment(layout, PANGO_ALIGN_CENTER);
 
   pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
-  pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_START);
+  pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
   pango_layout_set_width(layout, (style.GetTileWidth() - (PADDING * 2))* PANGO_SCALE);
   pango_layout_set_height(layout, -2);
 
