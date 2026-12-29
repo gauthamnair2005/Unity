@@ -1,0 +1,435 @@
+#!/usr/bin/env python3
+"""
+Contacts — Modern Unity App (MUA)
+GPU Chameleon Blurred Glass Address Book:
+  - Searchable local contacts store (~/.local/share/unity-7.8/contacts.json)
+  - vCard (.vcf) Import & Export, Favorites & Groups (Personal, Work, Family)
+  - Circular monogram avatars, one-click Send Email (launches MUA Mail `mailto:`), Copy Phone/Email
+  - Styled purely via `/opt/unity-7.8/share/mua/mua.css`
+"""
+
+import json
+import math
+import os
+import subprocess
+import sys
+import uuid
+
+for _p in ("/opt/unity-7.8/lib/mua", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mua")):
+    if os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango
+
+from mua import MuaDialog, MuaGlassCard, MuaLensBar, MuaSearchBar, MuaWindow
+
+DATA_DIR = os.path.join(GLib.get_user_data_dir(), "unity-7.8")
+CONTACTS_PATH = os.path.join(DATA_DIR, "contacts.json")
+AVATAR_PALETTE = [
+    (0.87, 0.28, 0.08),
+    (0.16, 0.50, 0.73),
+    (0.15, 0.68, 0.38),
+    (0.56, 0.27, 0.68),
+    (0.85, 0.52, 0.09),
+    (0.09, 0.63, 0.52),
+]
+
+
+def _make_monogram_avatar(name: str, size: int = 44) -> Gtk.DrawingArea:
+    da = Gtk.DrawingArea()
+    da.set_size_request(size, size)
+    words = [w for w in (name or "?").strip().split() if w]
+    initials = ((words[0][0] + words[-1][0]) if len(words) >= 2 else (words[0][:2] if words else "?")).upper()
+    col = AVATAR_PALETTE[sum(ord(c) for c in (name or "")) % len(AVATAR_PALETTE)]
+
+    def _draw(_w, cr):
+        cx = cy = size / 2.0
+        r = size / 2.0 - 1.5
+        cr.arc(cx, cy, r, 0, 2 * math.pi)
+        cr.set_source_rgba(col[0], col[1], col[2], 0.88)
+        cr.fill_preserve()
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.35)
+        cr.set_line_width(1.2)
+        cr.stroke()
+        cr.set_source_rgb(1.0, 1.0, 1.0)
+        cr.select_font_face("Ubuntu", 0, 1)
+        cr.set_font_size(size * 0.38)
+        ext = cr.text_extents(initials)
+        cr.move_to(cx - ext.width / 2.0 - ext.x_bearing, cy - ext.height / 2.0 - ext.y_bearing)
+        cr.show_text(initials)
+        return False
+
+    da.connect("draw", _draw)
+    return da
+
+
+def parse_vcf(path: str) -> list[dict]:
+    out = []
+    raw = open(path, "r", encoding="utf-8", errors="ignore").read()
+    for blk in raw.split("BEGIN:VCARD")[1:]:
+        body = blk.split("END:VCARD", 1)[0]
+        c = {"id": str(uuid.uuid4()), "name": "", "email": "", "phone": "", "org": "", "group": "Personal", "favorite": False, "notes": ""}
+        for ln in body.splitlines():
+            if ":" not in ln:
+                continue
+            k, v = ln.split(":", 1)
+            ku = k.split(";")[0].strip().upper()
+            v = v.strip()
+            if ku == "FN" and not c["name"]:
+                c["name"] = v
+            elif ku == "EMAIL" and not c["email"]:
+                c["email"] = v
+            elif ku == "TEL" and not c["phone"]:
+                c["phone"] = v
+            elif ku == "ORG" and not c["org"]:
+                c["org"] = v.replace(";", " ").strip()
+            elif ku == "NOTE":
+                c["notes"] = v.replace("\\n", "\n")
+        if c["name"] or c["email"] or c["phone"]:
+            if not c["name"]:
+                c["name"] = c["email"] or c["phone"]
+            out.append(c)
+    return out
+
+
+def export_vcf(contacts: list[dict], path: str):
+    lines = []
+    for c in contacts:
+        lines.append("BEGIN:VCARD")
+        lines.append("VERSION:3.0")
+        lines.append(f"FN:{c.get('name', '')}")
+        if c.get("email"):
+            lines.append(f"EMAIL:{c['email']}")
+        if c.get("phone"):
+            lines.append(f"TEL:{c['phone']}")
+        if c.get("org"):
+            lines.append(f"ORG:{c['org']}")
+        if c.get("notes"):
+            lines.append("NOTE:" + c["notes"].replace("\n", "\\n"))
+        lines.append("END:VCARD")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+class MuaContactsWindow(MuaWindow):
+    def __init__(self, app):
+        super().__init__(app, title="Contacts", width=980, height=640, frameless=True, radius=10.0)
+        self.set_icon_name("unity-contacts")
+        self.contacts = self._load()
+        self.filter_group = "all"
+        self.query = ""
+        self.selected = None
+
+        self._build_menus()
+        self._build_header()
+        self._build_ui()
+        self.show_all()
+        self._render_list()
+
+    def _build_menus(self):
+        self.add_menu(
+            "_Contacts",
+            [
+                ("_New Contact", self._new_contact, "<Ctrl>N"),
+                ("_Import vCard (.vcf)…", self._import_vcf, "<Ctrl>I"),
+                ("_Export vCard (.vcf)…", self._export_vcf, "<Ctrl>E"),
+                None,
+                ("_Quit", lambda: self.close(), "<Ctrl>Q"),
+            ],
+        )
+        self.add_menu("_Help", [("_About Contacts", self._show_about, None)])
+
+    def _build_header(self):
+        btn_new = Gtk.Button(label="＋ New Contact")
+        btn_new.get_style_context().add_class("mua-btn-accent")
+        btn_new.connect("clicked", lambda *_: self._new_contact())
+        self.header_bar.pack_end(btn_new, False, False, 4)
+
+    def _build_ui(self):
+        paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+        paned.set_position(330)
+
+        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        left.get_style_context().add_class("mua-sidebar")
+        left.set_border_width(10)
+
+        self.search_bar = MuaSearchBar("Search name, email, phone, company…", on_changed=self._on_search)
+        left.pack_start(self.search_bar, False, False, 0)
+
+        self.listbox = Gtk.ListBox()
+        self.listbox.connect("row-selected", self._on_row_selected)
+        sc = Gtk.ScrolledWindow()
+        sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sc.add(self.listbox)
+        left.pack_start(sc, True, True, 0)
+        paned.pack1(left, False, False)
+
+        # Right Detail / Editor Pane
+        right_sc = Gtk.ScrolledWindow()
+        right_sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.detail_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        self.detail_box.set_border_width(18)
+        right_sc.add(self.detail_box)
+        paned.pack2(right_sc, True, False)
+
+        self.content_area.pack_start(paned, True, True, 0)
+
+        self.lens_bar = MuaLensBar(
+            [
+                ("all", "All", "avatar-default-symbolic"),
+                ("favorites", "Favorites", "starred-symbolic"),
+                ("Personal", "Personal", "user-home-symbolic"),
+                ("Work", "Work", "applications-office-symbolic"),
+            ],
+            on_select=self._set_group,
+        )
+        self.set_bottom_bar(self.lens_bar)
+
+    def _load(self) -> list[dict]:
+        try:
+            if os.path.isfile(CONTACTS_PATH):
+                data = json.load(open(CONTACTS_PATH, "r", encoding="utf-8"))
+                if isinstance(data, list):
+                    return data
+        except Exception:
+            pass
+        return []
+
+    def _save(self):
+        os.makedirs(DATA_DIR, exist_ok=True)
+        tmp = CONTACTS_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.contacts, f, indent=2)
+        os.replace(tmp, CONTACTS_PATH)
+
+    def _set_group(self, g: str):
+        self.filter_group = g
+        self.lens_bar.set_active(g)
+        self._render_list()
+
+    def _on_search(self, text: str):
+        self.query = (text or "").strip().lower()
+        self._render_list()
+
+    def _render_list(self):
+        for ch in self.listbox.get_children():
+            self.listbox.remove(ch)
+        filtered = []
+        for c in self.contacts:
+            if self.filter_group == "favorites" and not c.get("favorite"):
+                continue
+            if self.filter_group in ("Personal", "Work", "Family") and c.get("group", "Personal") != self.filter_group:
+                continue
+            if self.query:
+                hay = f"{c.get('name', '')} {c.get('email', '')} {c.get('phone', '')} {c.get('org', '')}".lower()
+                if self.query not in hay:
+                    continue
+            filtered.append(c)
+        filtered.sort(key=lambda x: (not x.get("favorite"), x.get("name", "").lower()))
+
+        if not filtered:
+            l = Gtk.Label(label="No contacts. Click ＋ New Contact or Import .vcf.", xalign=0)
+            l.set_line_wrap(True)
+            l.get_style_context().add_class("mua-dim")
+            self.listbox.add(l)
+        else:
+            for c in filtered:
+                row = Gtk.ListBoxRow()
+                row._contact = c
+                hb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+                hb.pack_start(_make_monogram_avatar(c.get("name", "?"), size=36), False, False, 0)
+                vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+                star = "★ " if c.get("favorite") else ""
+                l1 = Gtk.Label(label=f"{star}{c.get('name', 'Unnamed')}", xalign=0)
+                l1.set_ellipsize(Pango.EllipsizeMode.END)
+                l2 = Gtk.Label(label=c.get("email") or c.get("phone") or c.get("org") or "", xalign=0)
+                l2.set_ellipsize(Pango.EllipsizeMode.END)
+                l2.get_style_context().add_class("mua-dim")
+                vb.pack_start(l1, False, False, 0)
+                vb.pack_start(l2, False, False, 0)
+                hb.pack_start(vb, True, True, 0)
+                row.add(hb)
+                self.listbox.add(row)
+        self.listbox.show_all()
+        self._render_detail(self.selected)
+
+    def _on_row_selected(self, _lb, row):
+        c = getattr(row, "_contact", None) if row else None
+        if c is not None:
+            self.selected = c
+            self._render_detail(c)
+
+    def _render_detail(self, c: dict | None):
+        for ch in self.detail_box.get_children():
+            self.detail_box.remove(ch)
+        if not c:
+            lbl = Gtk.Label(label="Select a contact or create a new one.", xalign=0)
+            lbl.get_style_context().add_class("mua-dim")
+            self.detail_box.pack_start(lbl, False, False, 12)
+            self.detail_box.show_all()
+            return
+
+        card = MuaGlassCard(spacing=10)
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        hdr.pack_start(_make_monogram_avatar(c.get("name", "?"), size=64), False, False, 0)
+        nv = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        e_name = Gtk.Entry(text=c.get("name", ""))
+        e_name.set_placeholder_text("Full Name")
+        e_org = Gtk.Entry(text=c.get("org", ""))
+        e_org.set_placeholder_text("Company / Organization")
+        nv.pack_start(e_name, False, False, 0)
+        nv.pack_start(e_org, False, False, 0)
+        hdr.pack_start(nv, True, True, 0)
+
+        fav_btn = Gtk.ToggleButton(label="★ Favorite" if c.get("favorite") else "☆ Favorite")
+        fav_btn.set_active(bool(c.get("favorite")))
+        fav_btn.get_style_context().add_class("mua-btn")
+        fav_btn.connect("toggled", lambda b: b.set_label("★ Favorite" if b.get_active() else "☆ Favorite"))
+        hdr.pack_end(fav_btn, False, False, 0)
+        card.pack_start(hdr, False, False, 4)
+
+        e_email = Gtk.Entry(text=c.get("email", ""))
+        e_email.set_placeholder_text("Email address")
+        e_phone = Gtk.Entry(text=c.get("phone", ""))
+        e_phone.set_placeholder_text("Phone number")
+        grp_combo = Gtk.ComboBoxText()
+        for g in ("Personal", "Work", "Family"):
+            grp_combo.append(g, g)
+        grp_combo.set_active_id(c.get("group", "Personal"))
+
+        tv = Gtk.TextView()
+        tv.get_style_context().add_class("mua-editor")
+        tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        tv.get_buffer().set_text(c.get("notes", ""))
+        tv_sc = Gtk.ScrolledWindow()
+        tv_sc.set_size_request(-1, 90)
+        tv_sc.add(tv)
+
+        for lbl, w, act_lbl, act_cb in (
+            ("Email", e_email, "Mail", lambda: self._mail_to(e_email.get_text().strip())),
+            ("Phone", e_phone, "Copy", lambda: self._copy_text(e_phone.get_text().strip())),
+        ):
+            r = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            kl = Gtk.Label(label=lbl, xalign=0)
+            kl.set_size_request(70, -1)
+            kl.get_style_context().add_class("mua-dim")
+            r.pack_start(kl, False, False, 0)
+            r.pack_start(w, True, True, 0)
+            ab = Gtk.Button(label=act_lbl)
+            ab.get_style_context().add_class("mua-btn")
+            ab.connect("clicked", lambda _w, fn=act_cb: fn())
+            r.pack_end(ab, False, False, 0)
+            card.pack_start(r, False, False, 0)
+
+        gr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        gl = Gtk.Label(label="Group", xalign=0)
+        gl.set_size_request(70, -1)
+        gl.get_style_context().add_class("mua-dim")
+        gr.pack_start(gl, False, False, 0)
+        gr.pack_start(grp_combo, True, True, 0)
+        card.pack_start(gr, False, False, 0)
+
+        nl = Gtk.Label(label="Notes", xalign=0)
+        nl.get_style_context().add_class("mua-dim")
+        card.pack_start(nl, False, False, 0)
+        card.pack_start(tv_sc, False, False, 0)
+
+        btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btn_save = Gtk.Button(label="Save Contact")
+        btn_save.get_style_context().add_class("mua-btn-accent")
+
+        def _do_save(*_):
+            buf = tv.get_buffer()
+            c["name"] = e_name.get_text().strip() or "Unnamed"
+            c["org"] = e_org.get_text().strip()
+            c["email"] = e_email.get_text().strip()
+            c["phone"] = e_phone.get_text().strip()
+            c["group"] = grp_combo.get_active_id() or "Personal"
+            c["favorite"] = fav_btn.get_active()
+            c["notes"] = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True)
+            self._save()
+            self._render_list()
+            self.show_toast(f"Saved {c['name']}")
+
+        btn_save.connect("clicked", _do_save)
+        btn_del = Gtk.Button(label="Delete")
+        btn_del.get_style_context().add_class("tm-danger-btn")
+        btn_del.connect("clicked", lambda *_: self._delete_contact(c))
+        btns.pack_start(btn_del, False, False, 0)
+        btns.pack_end(btn_save, False, False, 0)
+        card.pack_start(btns, False, False, 4)
+
+        self.detail_box.pack_start(card, False, False, 0)
+        self.detail_box.show_all()
+
+    def _new_contact(self):
+        c = {"id": str(uuid.uuid4()), "name": "New Contact", "email": "", "phone": "", "org": "", "group": "Personal", "favorite": False, "notes": ""}
+        self.contacts.insert(0, c)
+        self.selected = c
+        self._save()
+        self._render_list()
+
+    def _delete_contact(self, c: dict):
+        self.contacts = [x for x in self.contacts if x.get("id") != c.get("id")]
+        self.selected = self.contacts[0] if self.contacts else None
+        self._save()
+        self._render_list()
+        self.show_toast("Contact deleted")
+
+    def _copy_text(self, val: str):
+        if val:
+            Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(val, -1)
+            self.show_toast(f"Copied {val}")
+
+    def _mail_to(self, addr: str):
+        if not addr:
+            return
+        mail_bin = "/opt/unity-7.8/bin/unity-mail"
+        cmd = [mail_bin, f"mailto:{addr}"] if os.path.isfile(mail_bin) else ["xdg-open", f"mailto:{addr}"]
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def _import_vcf(self):
+        dlg = Gtk.FileChooserDialog(title="Import vCard", transient_for=self, action=Gtk.FileChooserAction.OPEN)
+        dlg.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_Import", Gtk.ResponseType.OK)
+        flt = Gtk.FileFilter()
+        flt.set_name("vCard files (*.vcf)")
+        flt.add_pattern("*.vcf")
+        dlg.add_filter(flt)
+        if dlg.run() == Gtk.ResponseType.OK:
+            added = parse_vcf(dlg.get_filename())
+            self.contacts.extend(added)
+            self._save()
+            self._render_list()
+            self.show_toast(f"Imported {len(added)} contact(s)")
+        dlg.destroy()
+
+    def _export_vcf(self):
+        dlg = Gtk.FileChooserDialog(title="Export vCard", transient_for=self, action=Gtk.FileChooserAction.SAVE)
+        dlg.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_Export", Gtk.ResponseType.OK)
+        dlg.set_current_name("unity-contacts.vcf")
+        if dlg.run() == Gtk.ResponseType.OK:
+            export_vcf(self.contacts, dlg.get_filename())
+            self.show_toast(f"Exported {len(self.contacts)} contact(s)")
+        dlg.destroy()
+
+    def _show_about(self):
+        MuaDialog(self, "Contacts", "Unity 7.8 Modern Unity App (MUA) Contacts\nLocal & vCard (.vcf) address book.", [("Close", "window-close-symbolic", None)])
+
+
+class MuaContactsApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="org.unity78.Contacts", flags=Gio.ApplicationFlags.FLAGS_NONE)
+        self.win = None
+
+    def do_activate(self):
+        if self.win is None:
+            self.win = MuaContactsWindow(self)
+        self.win.present()
+
+
+if __name__ == "__main__":
+    sys.exit(MuaContactsApp().run(sys.argv))

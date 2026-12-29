@@ -1,0 +1,384 @@
+#!/usr/bin/env python3
+"""
+Screenshot & Screen Recorder — Modern Unity App (MUA)
+GPU Chameleon Blurred Glass Screen Capture Suite:
+  - Screenshot lens: Full Screen, Active Window, and Interactive Drag-Region selection
+    (native Gdk.pixbuf_get_from_window capture + transparent Cairo rubberband selector),
+    delay timer (0s/3s/5s/10s), live preview, Copy to Clipboard, Save PNG, Open in MUA Photos
+  - Screen Recorder lens: MP4 / WebM capture via ffmpeg x11grab with FPS & optional mic audio
+  - Styled purely via `/opt/unity-7.8/share/mua/mua.css`
+"""
+
+import datetime
+import os
+import shutil
+import subprocess
+import sys
+
+for _p in ("/opt/unity-7.8/lib/mua", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mua")):
+    if os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk
+
+from mua import MuaDialog, MuaGlassCard, MuaLensBar, MuaWindow
+
+
+def _shots_dir() -> str:
+    pics = os.path.expanduser("~/Pictures")
+    d = os.path.join(pics, "Screenshots") if os.path.isdir(pics) else os.path.expanduser("~/Screenshots")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _videos_dir() -> str:
+    vids = os.path.expanduser("~/Videos")
+    d = os.path.join(vids, "Screencasts") if os.path.isdir(vids) else os.path.expanduser("~/Screencasts")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def capture_root_rect(x: int, y: int, w: int, h: int) -> GdkPixbuf.Pixbuf | None:
+    root = Gdk.get_default_root_window()
+    if root is None:
+        return None
+    rw, rh = root.get_width(), root.get_height()
+    x = max(0, min(rw - 1, x))
+    y = max(0, min(rh - 1, y))
+    w = max(1, min(rw - x, w))
+    h = max(1, min(rh - y, h))
+    return Gdk.pixbuf_get_from_window(root, x, y, w, h)
+
+
+class RegionSelectOverlay(Gtk.Window):
+    """Fullscreen transparent drag-selection overlay for Area screenshots."""
+
+    def __init__(self, on_done):
+        super().__init__(type=Gtk.WindowType.TOPLEVEL)
+        self.on_done = on_done
+        self.start = None
+        self.curr = None
+        self.set_decorated(False)
+        self.set_app_paintable(True)
+        self.set_keep_above(True)
+        vis = self.get_screen().get_rgba_visual()
+        if vis:
+            self.set_visual(vis)
+        self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK | Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.KEY_PRESS_MASK)
+        self.connect("draw", self._draw)
+        self.connect("button-press-event", self._press)
+        self.connect("motion-notify-event", self._motion)
+        self.connect("button-release-event", self._release)
+        self.connect("key-press-event", self._key)
+        self.fullscreen()
+        self.show_all()
+        if self.get_window():
+            self.get_window().set_cursor(Gdk.Cursor.new_for_display(self.get_display(), Gdk.CursorType.CROSSHAIR))
+
+    def _rect(self):
+        if not self.start or not self.curr:
+            return None
+        x1, y1 = self.start
+        x2, y2 = self.curr
+        return int(min(x1, x2)), int(min(y1, y2)), int(abs(x2 - x1)), int(abs(y2 - y1))
+
+    def _draw(self, _w, cr):
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.36)
+        cr.paint()
+        r = self._rect()
+        if r and r[2] > 2 and r[3] > 2:
+            x, y, w, h = r
+            cr.save()
+            cr.set_operator(0)  # CLEAR
+            cr.rectangle(x, y, w, h)
+            cr.fill()
+            cr.restore()
+            cr.set_source_rgba(0.91, 0.33, 0.13, 0.95)
+            cr.set_line_width(2.0)
+            cr.rectangle(x + 1, y + 1, w - 2, h - 2)
+            cr.stroke()
+        return False
+
+    def _press(self, _w, ev):
+        self.start = (ev.x_root, ev.y_root)
+        self.curr = self.start
+        self.queue_draw()
+        return True
+
+    def _motion(self, _w, ev):
+        if self.start:
+            self.curr = (ev.x_root, ev.y_root)
+            self.queue_draw()
+        return True
+
+    def _release(self, _w, _ev):
+        r = self._rect()
+        self.destroy()
+        GLib.timeout_add(160, lambda: (self.on_done(r), False)[1])
+        return True
+
+    def _key(self, _w, ev):
+        if ev.keyval == Gdk.KEY_Escape:
+            self.destroy()
+            self.on_done(None)
+            return True
+        return False
+
+
+class MuaScreenshotWindow(MuaWindow):
+    def __init__(self, app):
+        super().__init__(app, title="Screenshot & Recorder", width=760, height=580, frameless=True, radius=10.0)
+        self.set_icon_name("unity-screenshot")
+        self.last_pixbuf = None
+        self.last_saved_path = None
+        self._rec_proc = None
+        self._rec_path = None
+
+        self._build_menus()
+        self._build_ui()
+        self.show_all()
+
+    def _build_menus(self):
+        self.add_menu(
+            "_Capture",
+            [
+                ("Capture _Full Screen", lambda: self._trigger_capture("full"), "<Ctrl>1"),
+                ("Capture _Area Selection", lambda: self._trigger_capture("area"), "<Ctrl>2"),
+                ("_Save Screenshot…", self._save_as, "<Ctrl>S"),
+                ("_Copy to Clipboard", self._copy_shot, "<Ctrl>C"),
+                None,
+                ("_Quit", lambda: self.close(), "<Ctrl>Q"),
+            ],
+        )
+        self.add_menu("_Help", [("_About Screenshot", self._show_about, None)])
+
+    def _build_ui(self):
+        self.stack = Gtk.Stack()
+        self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.stack.set_transition_duration(120)
+
+        # ── Lens 1: Screenshot ──
+        ss_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        ss_box.set_border_width(14)
+
+        ctrl_card = MuaGlassCard(spacing=10)
+        row1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        for lbl, mode in (("🖥 Full Screen", "full"), ("▭ Select Area", "area")):
+            b = Gtk.Button(label=lbl)
+            b.get_style_context().add_class("mua-btn-accent" if mode == "full" else "mua-btn")
+            b.connect("clicked", lambda _w, m=mode: self._trigger_capture(m))
+            row1.pack_start(b, True, True, 0)
+
+        self.delay_combo = Gtk.ComboBoxText()
+        for sec in (0, 3, 5, 10):
+            self.delay_combo.append(str(sec), f"Delay: {sec}s")
+        self.delay_combo.set_active_id("0")
+        row1.pack_end(self.delay_combo, False, False, 0)
+        ctrl_card.pack_start(row1, False, False, 0)
+        ss_box.pack_start(ctrl_card, False, False, 0)
+
+        # Live Preview Card
+        prev_card = MuaGlassCard(spacing=8)
+        self.preview_img = Gtk.Image()
+        self.preview_lbl = Gtk.Label(label="Capture a screenshot to preview, copy, or save.")
+        self.preview_lbl.get_style_context().add_class("mua-dim")
+        prev_sc = Gtk.ScrolledWindow()
+        prev_sc.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        prev_vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        prev_vb.set_valign(Gtk.Align.CENTER)
+        prev_vb.pack_start(self.preview_img, True, True, 0)
+        prev_vb.pack_start(self.preview_lbl, False, False, 0)
+        prev_sc.add(prev_vb)
+        prev_card.pack_start(prev_sc, True, True, 0)
+
+        act_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        for lbl, fn in (
+            ("Copy to Clipboard", self._copy_shot),
+            ("Quick Save PNG", self._quick_save),
+            ("Save As…", self._save_as),
+            ("Open in Photos", self._open_in_photos),
+        ):
+            ab = Gtk.Button(label=lbl)
+            ab.get_style_context().add_class("mua-btn")
+            ab.connect("clicked", lambda _w, f=fn: f())
+            act_row.pack_start(ab, True, True, 0)
+        prev_card.pack_start(act_row, False, False, 0)
+        ss_box.pack_start(prev_card, True, True, 0)
+        self.stack.add_named(ss_box, "screenshot")
+
+        # ── Lens 2: Screen Recorder ──
+        rec_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        rec_box.set_border_width(14)
+        rec_card = MuaGlassCard(spacing=10)
+        rt = Gtk.Label(label="Screen Recorder (ffmpeg x11grab)", xalign=0)
+        rt.get_style_context().add_class("mua-title")
+        rec_card.pack_start(rt, False, False, 0)
+
+        opt_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.fps_combo = Gtk.ComboBoxText()
+        for fps in ("30", "60", "24"):
+            self.fps_combo.append(fps, f"{fps} FPS")
+        self.fps_combo.set_active_id("30")
+        self.fmt_combo = Gtk.ComboBoxText()
+        self.fmt_combo.append("mp4", "MP4 (H.264)")
+        self.fmt_combo.append("webm", "WebM (VP9)")
+        self.fmt_combo.set_active_id("mp4")
+        self.mic_chk = Gtk.CheckButton(label="Record Microphone Audio")
+        opt_row.pack_start(self.fps_combo, False, False, 0)
+        opt_row.pack_start(self.fmt_combo, False, False, 0)
+        opt_row.pack_start(self.mic_chk, False, False, 4)
+        rec_card.pack_start(opt_row, False, False, 0)
+
+        self.rec_status = Gtk.Label(label="Ready to record screen.", xalign=0)
+        self.rec_status.get_style_context().add_class("mua-dim")
+        rec_card.pack_start(self.rec_status, False, False, 2)
+
+        self.rec_btn = Gtk.Button(label="● Start Recording")
+        self.rec_btn.get_style_context().add_class("mua-btn-accent")
+        self.rec_btn.connect("clicked", lambda *_: self._toggle_record())
+        rec_card.pack_start(self.rec_btn, False, False, 4)
+        rec_box.pack_start(rec_card, False, False, 0)
+        self.stack.add_named(rec_box, "record")
+
+        self.content_area.pack_start(self.stack, True, True, 0)
+        self.lens_bar = MuaLensBar(
+            [
+                ("screenshot", "Screenshot", "camera-photo-symbolic"),
+                ("record", "Screen Recorder", "media-record-symbolic"),
+            ],
+            on_select=lambda k: (self.stack.set_visible_child_name(k), self.lens_bar.set_active(k)),
+        )
+        self.set_bottom_bar(self.lens_bar)
+
+    def _trigger_capture(self, mode: str):
+        delay = int(self.delay_combo.get_active_id() or "0")
+        self.hide()
+        wait_ms = max(260, delay * 1000)
+
+        def _go():
+            if mode == "full":
+                root = Gdk.get_default_root_window()
+                pb = capture_root_rect(0, 0, root.get_width(), root.get_height()) if root else None
+                self._finish_capture(pb)
+            else:
+                RegionSelectOverlay(on_done=self._on_area_selected)
+            return False
+
+        GLib.timeout_add(wait_ms, _go)
+
+    def _on_area_selected(self, rect):
+        pb = capture_root_rect(*rect) if rect and rect[2] > 4 and rect[3] > 4 else None
+        self._finish_capture(pb)
+
+    def _finish_capture(self, pb):
+        self.show_all()
+        self.present()
+        if pb is None:
+            self.show_toast("Capture cancelled")
+            return
+        self.last_pixbuf = pb
+        self.last_saved_path = None
+        w, h = pb.get_width(), pb.get_height()
+        scale = min(680.0 / max(1, w), 320.0 / max(1, h), 1.0)
+        thumb = pb.scale_simple(max(1, int(w * scale)), max(1, int(h * scale)), GdkPixbuf.InterpType.BILINEAR)
+        self.preview_img.set_from_pixbuf(thumb)
+        self.preview_lbl.set_text(f"Captured {w} × {h} px")
+        self.show_toast(f"Captured {w}×{h}")
+
+    def _copy_shot(self):
+        if self.last_pixbuf is None:
+            return
+        Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_image(self.last_pixbuf)
+        self.show_toast("Copied screenshot to clipboard")
+
+    def _quick_save(self):
+        if self.last_pixbuf is None:
+            return
+        ts = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        path = os.path.join(_shots_dir(), f"Screenshot_{ts}.png")
+        self.last_pixbuf.savev(path, "png", [], [])
+        self.last_saved_path = path
+        self.show_toast(f"Saved {os.path.basename(path)}")
+
+    def _save_as(self):
+        if self.last_pixbuf is None:
+            return
+        dlg = Gtk.FileChooserDialog(title="Save Screenshot", transient_for=self, action=Gtk.FileChooserAction.SAVE)
+        dlg.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_Save", Gtk.ResponseType.OK)
+        dlg.set_current_folder(_shots_dir())
+        dlg.set_current_name(f"Screenshot_{datetime.datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}.png")
+        if dlg.run() == Gtk.ResponseType.OK:
+            p = dlg.get_filename()
+            self.last_pixbuf.savev(p, "png", [], [])
+            self.last_saved_path = p
+            self.show_toast(f"Saved {os.path.basename(p)}")
+        dlg.destroy()
+
+    def _open_in_photos(self):
+        if self.last_pixbuf is None:
+            return
+        if not self.last_saved_path:
+            self._quick_save()
+        photos_bin = "/opt/unity-7.8/bin/unity-photos"
+        cmd = [photos_bin, self.last_saved_path] if os.path.isfile(photos_bin) else ["xdg-open", self.last_saved_path]
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def _toggle_record(self):
+        if self._rec_proc and self._rec_proc.poll() is None:
+            self._rec_proc.terminate()
+            try:
+                self._rec_proc.wait(timeout=5)
+            except Exception:
+                self._rec_proc.kill()
+            self._rec_proc = None
+            self.rec_btn.set_label("● Start Recording")
+            self.rec_status.set_text(f"Saved recording: {self._rec_path}")
+            self.show_toast("Recording saved")
+            return
+
+        if not shutil.which("ffmpeg"):
+            self.rec_status.set_text("ffmpeg not found. Install ffmpeg to record screen.")
+            return
+        root = Gdk.get_default_root_window()
+        w, h = (root.get_width(), root.get_height()) if root else (1920, 1080)
+        fps = self.fps_combo.get_active_id() or "30"
+        ext = self.fmt_combo.get_active_id() or "mp4"
+        ts = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        self._rec_path = os.path.join(_videos_dir(), f"Screencast_{ts}.{ext}")
+        disp = os.environ.get("DISPLAY", ":0")
+
+        cmd = ["ffmpeg", "-y", "-f", "x11grab", "-framerate", fps, "-video_size", f"{w}x{h}", "-i", disp]
+        if self.mic_chk.get_active():
+            cmd += ["-f", "pulse", "-i", "default"]
+        if ext == "mp4":
+            cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"]
+        else:
+            cmd += ["-c:v", "libvpx", "-deadline", "realtime"]
+        cmd.append(self._rec_path)
+
+        self._rec_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.rec_btn.set_label("■ Stop Recording")
+        self.rec_status.set_text(f"Recording {w}×{h} @ {fps} FPS → {os.path.basename(self._rec_path)}")
+
+    def _show_about(self):
+        MuaDialog(self, "Screenshot & Recorder", "Unity 7.8 MUA Screen Capture & Recorder.", [("Close", "window-close-symbolic", None)])
+
+
+class MuaScreenshotApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="org.unity78.Screenshot", flags=Gio.ApplicationFlags.FLAGS_NONE)
+        self.win = None
+
+    def do_activate(self):
+        if self.win is None:
+            self.win = MuaScreenshotWindow(self)
+        self.win.present()
+
+
+if __name__ == "__main__":
+    sys.exit(MuaScreenshotApp().run(sys.argv))

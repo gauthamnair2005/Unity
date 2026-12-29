@@ -1,0 +1,954 @@
+#!/usr/bin/env python3
+"""
+Maps — Modern Unity App (MUA)
+GPU Chameleon Blurred Glass Interactive Slippy Maps & Turn-by-Turn Navigation:
+  - 100% Key-less Open APIs:
+      * OpenStreetMap Standard, CartoDB Dark Matter, CartoDB Positron & OpenTopoMap tiles
+      * Nominatim place search & reverse geocoding (nominatim.openstreetmap.org)
+      * OSRM Driving / Walking / Cycling turn-by-turn routing (router.project-osrm.org)
+      * IP Geolocation auto-locate (ipwho.is)
+  - Smooth Cairo slippy map with drag pan, cursor-anchored scroll zoom, route polyline,
+    custom markers, async tile thread pool + on-disk cache (~/.cache/unity-7.8/maps-tiles)
+  - Saved Places / Bookmarks (~/.config/unity-7.8/maps-bookmarks.json)
+  - Full Unity Global Menu, Alt HUD, and single canonical mua.css runtime stylesheet
+"""
+
+import concurrent.futures
+import json
+import math
+import os
+import sys
+import threading
+import urllib.parse
+import urllib.request
+
+for _p in ("/opt/unity-7.8/lib/mua", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mua")):
+    if os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import cairo
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
+
+from mua import MuaDialog, MuaGlassCard, MuaLensBar, MuaSearchBar, MuaWindow
+
+USER_AGENT = "Unity78-Maps/1.0 (https://github.com/gauthamnair2005/Unity)"
+CFG_DIR = os.path.join(GLib.get_user_config_dir(), "unity-7.8")
+CACHE_DIR = os.path.join(GLib.get_user_cache_dir(), "unity-7.8", "maps-tiles")
+BOOKMARKS_PATH = os.path.join(CFG_DIR, "maps-bookmarks.json")
+
+TILE_STYLES = {
+    "dark": ("Dark Glass", "https://a.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png", "© OpenStreetMap · © CARTO"),
+    "osm": ("Standard OSM", "https://tile.openstreetmap.org/{z}/{x}/{y}.png", "© OpenStreetMap contributors"),
+    "light": ("Light Clean", "https://a.basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png", "© OpenStreetMap · © CARTO"),
+    "topo": ("Terrain / Topo", "https://a.tile.opentopomap.org/{z}/{x}/{y}.png", "© OpenStreetMap · © OpenTopoMap"),
+}
+
+
+def latlon_to_tile(lat: float, lon: float, zoom: int) -> tuple[float, float]:
+    lat = max(-85.05112878, min(85.05112878, lat))
+    n = 2.0 ** zoom
+    x = (lon + 180.0) / 360.0 * n
+    lat_r = math.radians(lat)
+    y = (1.0 - math.asinh(math.tan(lat_r)) / math.pi) / 2.0 * n
+    return x, y
+
+
+def tile_to_latlon(x: float, y: float, zoom: int) -> tuple[float, float]:
+    n = 2.0 ** zoom
+    lon = x / n * 360.0 - 180.0
+    lat = math.degrees(math.atan(math.sinh(math.pi * (1.0 - 2.0 * y / n))))
+    return lat, lon
+
+
+def http_get_json(url: str, timeout: float = 8.0):
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def nominatim_search(query: str, limit: int = 8) -> list[dict]:
+    qs = urllib.parse.urlencode({"q": query, "format": "jsonv2", "limit": limit, "addressdetails": 1})
+    return http_get_json(f"https://nominatim.openstreetmap.org/search?{qs}")
+
+
+def nominatim_reverse(lat: float, lon: float) -> dict:
+    qs = urllib.parse.urlencode({"lat": f"{lat:.6f}", "lon": f"{lon:.6f}", "format": "jsonv2"})
+    return http_get_json(f"https://nominatim.openstreetmap.org/reverse?{qs}")
+
+
+def osrm_route(p1: tuple[float, float], p2: tuple[float, float], profile: str = "driving") -> dict:
+    # OSRM expects lon,lat;lon,lat
+    prof = {"driving": "driving", "walking": "foot", "cycling": "bicycle"}.get(profile, "driving")
+    url = (
+        f"https://router.project-osrm.org/route/v1/{prof}/"
+        f"{p1[1]:.6f},{p1[0]:.6f};{p2[1]:.6f},{p2[0]:.6f}"
+        f"?overview=full&geometries=geojson&steps=true"
+    )
+    return http_get_json(url, timeout=10.0)
+
+
+def geolocate_ip() -> tuple[float, float, str]:
+    for url in ("https://ipwho.is/", "https://ipapi.co/json/"):
+        try:
+            d = http_get_json(url, timeout=5.0)
+            lat = d.get("latitude")
+            lon = d.get("longitude")
+            if lat is not None and lon is not None:
+                city = d.get("city") or d.get("region") or "Current Area"
+                country = d.get("country") or d.get("country_name") or ""
+                label = f"{city}, {country}".strip(", ")
+                return float(lat), float(lon), label
+        except Exception:
+            continue
+    return 51.5074, -0.1278, "London, UK"
+
+
+class SlippyMapCanvas(Gtk.DrawingArea):
+    """Hardware-friendly Cairo slippy tile map with pan, cursor-zoom, pins & route overlay."""
+
+    def __init__(self, on_status=None, on_click_point=None):
+        super().__init__()
+        self.on_status = on_status
+        self.on_click_point = on_click_point
+
+        self.lat = 20.5937
+        self.lon = 78.9629
+        self.zoom = 5
+        self.style_id = "dark"
+
+        self.pins: list[dict] = []  # {"lat", "lon", "label", "color"}
+        self.route_coords: list[tuple[float, float]] = []  # [(lat, lon), ...]
+
+        self._mem_tiles: dict[tuple[str, int, int, int], cairo.ImageSurface] = {}
+        self._inflight: set[tuple[str, int, int, int]] = set()
+        self._lock = threading.Lock()
+        self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=6)
+
+        self._dragging = False
+        self._drag_moved = False
+        self._drag_last = (0.0, 0.0)
+        self._press_pos = (0.0, 0.0)
+
+        self.add_events(
+            Gdk.EventMask.BUTTON_PRESS_MASK
+            | Gdk.EventMask.BUTTON_RELEASE_MASK
+            | Gdk.EventMask.POINTER_MOTION_MASK
+            | Gdk.EventMask.SCROLL_MASK
+        )
+        self.connect("draw", self._on_draw)
+        self.connect("button-press-event", self._on_press)
+        self.connect("button-release-event", self._on_release)
+        self.connect("motion-notify-event", self._on_motion)
+        self.connect("scroll-event", self._on_scroll)
+
+    def set_style(self, style_id: str):
+        if style_id in TILE_STYLES:
+            self.style_id = style_id
+            self.queue_draw()
+
+    def center_on(self, lat: float, lon: float, zoom: int | None = None):
+        self.lat = max(-85.0, min(85.0, lat))
+        self.lon = ((lon + 180.0) % 360.0) - 180.0
+        if zoom is not None:
+            self.zoom = max(2, min(18, int(zoom)))
+        self._notify_status()
+        self.queue_draw()
+
+    def zoom_by(self, delta: int):
+        self.zoom = max(2, min(18, self.zoom + delta))
+        self._notify_status()
+        self.queue_draw()
+
+    def set_pins(self, pins: list[dict]):
+        self.pins = list(pins)
+        self.queue_draw()
+
+    def set_route(self, coords: list[tuple[float, float]]):
+        self.route_coords = list(coords)
+        if coords:
+            lats = [c[0] for c in coords]
+            lons = [c[1] for c in coords]
+            self.lat = (min(lats) + max(lats)) / 2.0
+            self.lon = (min(lons) + max(lons)) / 2.0
+            span = max(max(lats) - min(lats), max(lons) - min(lons), 0.004)
+            z = int(max(3, min(16, math.log2(320.0 / span))))
+            self.zoom = z
+        self._notify_status()
+        self.queue_draw()
+
+    def _notify_status(self):
+        if self.on_status:
+            _, _, attr = TILE_STYLES[self.style_id]
+            self.on_status(f"Lat {self.lat:.5f}, Lon {self.lon:.5f}  ·  Zoom {self.zoom}  ·  {attr}")
+
+    def _latlon_to_screen(self, lat: float, lon: float, w: int, h: int) -> tuple[float, float]:
+        cx, cy = latlon_to_tile(self.lat, self.lon, self.zoom)
+        tx, ty = latlon_to_tile(lat, lon, self.zoom)
+        return (w / 2.0) + (tx - cx) * 256.0, (h / 2.0) + (ty - cy) * 256.0
+
+    def _screen_to_latlon(self, sx: float, sy: float, w: int, h: int) -> tuple[float, float]:
+        cx, cy = latlon_to_tile(self.lat, self.lon, self.zoom)
+        tx = cx + (sx - w / 2.0) / 256.0
+        ty = cy + (sy - h / 2.0) / 256.0
+        return tile_to_latlon(tx, ty, self.zoom)
+
+    def _tile_cache_path(self, style_id: str, z: int, x: int, y: int) -> str:
+        return os.path.join(CACHE_DIR, style_id, str(z), str(x), f"{y}.png")
+
+    def _request_tile(self, style_id: str, z: int, x: int, y: int):
+        key = (style_id, z, x, y)
+        with self._lock:
+            if key in self._mem_tiles or key in self._inflight:
+                return
+            self._inflight.add(key)
+
+        def _fetch():
+            surf = None
+            cache_p = self._tile_cache_path(style_id, z, x, y)
+            try:
+                if not os.path.isfile(cache_p):
+                    os.makedirs(os.path.dirname(cache_p), exist_ok=True)
+                    url = TILE_STYLES[style_id][1].format(z=z, x=x, y=y)
+                    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+                    with urllib.request.urlopen(req, timeout=8.0) as resp:
+                        data = resp.read()
+                    tmp = cache_p + ".tmp"
+                    with open(tmp, "wb") as f:
+                        f.write(data)
+                    os.replace(tmp, cache_p)
+                surf = cairo.ImageSurface.create_from_png(cache_p)
+            except Exception:
+                try:
+                    if os.path.isfile(cache_p):
+                        pb = GdkPixbuf.Pixbuf.new_from_file(cache_p)
+                        s = cairo.ImageSurface(cairo.FORMAT_ARGB32, pb.get_width(), pb.get_height())
+                        cr = cairo.Context(s)
+                        Gdk.cairo_set_source_pixbuf(cr, pb, 0, 0)
+                        cr.paint()
+                        surf = s
+                except Exception:
+                    surf = None
+
+            with self._lock:
+                self._inflight.discard(key)
+                if surf is not None:
+                    if len(self._mem_tiles) > 280:
+                        self._mem_tiles.pop(next(iter(self._mem_tiles)))
+                    self._mem_tiles[key] = surf
+            if surf is not None:
+                GLib.idle_add(self.queue_draw)
+
+        self._pool.submit(_fetch)
+
+    def _on_draw(self, widget, cr):
+        alloc = widget.get_allocation()
+        w, h = alloc.width, alloc.height
+        if w <= 1 or h <= 1:
+            return False
+
+        # Base backdrop
+        if self.style_id == "dark":
+            cr.set_source_rgb(0.08, 0.09, 0.12)
+        else:
+            cr.set_source_rgb(0.16, 0.18, 0.22)
+        cr.paint()
+
+        cx, cy = latlon_to_tile(self.lat, self.lon, self.zoom)
+        n_tiles = 1 << self.zoom
+
+        tx_min = int(math.floor(cx - (w / 2.0) / 256.0)) - 1
+        tx_max = int(math.floor(cx + (w / 2.0) / 256.0)) + 1
+        ty_min = max(0, int(math.floor(cy - (h / 2.0) / 256.0)) - 1)
+        ty_max = min(n_tiles - 1, int(math.floor(cy + (h / 2.0) / 256.0)) + 1)
+
+        for tx in range(tx_min, tx_max + 1):
+            wx = tx % n_tiles
+            px = (w / 2.0) + (tx - cx) * 256.0
+            for ty in range(ty_min, ty_max + 1):
+                py = (h / 2.0) + (ty - cy) * 256.0
+                key = (self.style_id, self.zoom, wx, ty)
+                with self._lock:
+                    surf = self._mem_tiles.get(key)
+                if surf is not None:
+                    cr.set_source_surface(surf, round(px), round(py))
+                    cr.paint()
+                else:
+                    # Subtle grid placeholder while loading
+                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.04)
+                    cr.rectangle(px, py, 256, 256)
+                    cr.stroke()
+                    self._request_tile(self.style_id, self.zoom, wx, ty)
+
+        # Route Polyline
+        if len(self.route_coords) >= 2:
+            cr.save()
+            cr.set_line_cap(cairo.LINE_CAP_ROUND)
+            cr.set_line_join(cairo.LINE_JOIN_ROUND)
+            # Outer glow
+            cr.set_source_rgba(0.91, 0.33, 0.13, 0.38)
+            cr.set_line_width(9.0)
+            for idx, (rlat, rlon) in enumerate(self.route_coords):
+                sx, sy = self._latlon_to_screen(rlat, rlon, w, h)
+                if idx == 0:
+                    cr.move_to(sx, sy)
+                else:
+                    cr.line_to(sx, sy)
+            cr.stroke_preserve()
+            # Core line
+            cr.set_source_rgba(0.96, 0.42, 0.18, 0.96)
+            cr.set_line_width(4.2)
+            cr.stroke()
+            cr.restore()
+
+        # Map Pins
+        for pin in self.pins:
+            sx, sy = self._latlon_to_screen(pin["lat"], pin["lon"], w, h)
+            if sx < -40 or sx > w + 40 or sy < -40 or sy > h + 40:
+                continue
+            r, g, b = pin.get("color", (0.91, 0.33, 0.13))
+            cr.save()
+            # Pin teardrop shadow + fill
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.42)
+            cr.arc(sx, sy + 2, 7, 0, 2 * math.pi)
+            cr.fill()
+            cr.set_source_rgb(r, g, b)
+            cr.arc(sx, sy - 14, 10, 0, 2 * math.pi)
+            cr.fill()
+            cr.move_to(sx - 8, sy - 9)
+            cr.line_to(sx, sy + 1)
+            cr.line_to(sx + 8, sy - 9)
+            cr.close_path()
+            cr.fill()
+            cr.set_source_rgb(1.0, 1.0, 1.0)
+            cr.arc(sx, sy - 14, 3.8, 0, 2 * math.pi)
+            cr.fill()
+            lbl = pin.get("label", "")
+            if lbl:
+                cr.select_font_face("Ubuntu", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+                cr.set_font_size(11.5)
+                ext = cr.text_extents(lbl[:30])
+                bw = ext.width + 14
+                bh = 22
+                bx = sx - bw / 2.0
+                by = sy - 44
+                cr.set_source_rgba(0.06, 0.05, 0.10, 0.84)
+                cr.rectangle(bx, by, bw, bh)
+                cr.fill()
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.35)
+                cr.set_line_width(1.0)
+                cr.rectangle(bx, by, bw, bh)
+                cr.stroke()
+                cr.set_source_rgb(1.0, 1.0, 1.0)
+                cr.move_to(bx + 7, by + 15)
+                cr.show_text(lbl[:30])
+            cr.restore()
+
+        # Scale bar bottom-left
+        meters_per_px = 156543.03392 * math.cos(math.radians(self.lat)) / (2.0 ** self.zoom)
+        raw_m = meters_per_px * 110.0
+        steps = [10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 50000, 100000, 200000, 500000, 1000000, 2000000]
+        chosen_m = min(steps, key=lambda s: abs(s - raw_m))
+        bar_px = max(36.0, chosen_m / max(1e-6, meters_per_px))
+        scale_txt = f"{chosen_m // 1000} km" if chosen_m >= 1000 else f"{chosen_m} m"
+
+        cr.save()
+        cr.set_source_rgba(0.06, 0.05, 0.10, 0.72)
+        cr.rectangle(12, h - 34, bar_px + 20, 22)
+        cr.fill()
+        cr.set_source_rgb(1.0, 1.0, 1.0)
+        cr.set_line_width(2.0)
+        cr.move_to(22, h - 18)
+        cr.line_to(22 + bar_px, h - 18)
+        cr.stroke()
+        cr.select_font_face("Ubuntu", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+        cr.set_font_size(10.5)
+        cr.move_to(22, h - 22)
+        cr.show_text(scale_txt)
+        cr.restore()
+        return False
+
+    def _on_press(self, _w, ev):
+        if ev.button == 1:
+            if ev.type == Gdk.EventType._2BUTTON_PRESS:
+                alloc = self.get_allocation()
+                lat, lon = self._screen_to_latlon(ev.x, ev.y, alloc.width, alloc.height)
+                self.center_on(lat, lon, self.zoom + 1)
+                return True
+            self._dragging = True
+            self._drag_moved = False
+            self._drag_last = (ev.x, ev.y)
+            self._press_pos = (ev.x, ev.y)
+            return True
+        return False
+
+    def _on_motion(self, _w, ev):
+        if not self._dragging:
+            return False
+        dx = ev.x - self._drag_last[0]
+        dy = ev.y - self._drag_last[1]
+        if abs(ev.x - self._press_pos[0]) > 5 or abs(ev.y - self._press_pos[1]) > 5:
+            self._drag_moved = True
+        self._drag_last = (ev.x, ev.y)
+        cx, cy = latlon_to_tile(self.lat, self.lon, self.zoom)
+        self.lat, self.lon = tile_to_latlon(cx - dx / 256.0, cy - dy / 256.0, self.zoom)
+        self.lat = max(-85.0, min(85.0, self.lat))
+        self.lon = ((self.lon + 180.0) % 360.0) - 180.0
+        self._notify_status()
+        self.queue_draw()
+        return True
+
+    def _on_release(self, _w, ev):
+        if ev.button == 1 and self._dragging:
+            self._dragging = False
+            if not self._drag_moved and self.on_click_point:
+                alloc = self.get_allocation()
+                lat, lon = self._screen_to_latlon(ev.x, ev.y, alloc.width, alloc.height)
+                self.on_click_point(lat, lon)
+            return True
+        return False
+
+    def _on_scroll(self, _w, ev):
+        alloc = self.get_allocation()
+        lat_before, lon_before = self._screen_to_latlon(ev.x, ev.y, alloc.width, alloc.height)
+        if ev.direction == Gdk.ScrollDirection.UP:
+            new_z = min(18, self.zoom + 1)
+        elif ev.direction == Gdk.ScrollDirection.DOWN:
+            new_z = max(2, self.zoom - 1)
+        else:
+            return False
+        if new_z == self.zoom:
+            return True
+        self.zoom = new_z
+        # Keep point under cursor stationary
+        tx, ty = latlon_to_tile(lat_before, lon_before, self.zoom)
+        cx = tx - (ev.x - alloc.width / 2.0) / 256.0
+        cy = ty - (ev.y - alloc.height / 2.0) / 256.0
+        self.lat, self.lon = tile_to_latlon(cx, cy, self.zoom)
+        self._notify_status()
+        self.queue_draw()
+        return True
+
+
+class MuaMapsWindow(MuaWindow):
+    def __init__(self, app, query=None):
+        super().__init__(app, title="Maps", width=1160, height=720, frameless=True, radius=10.0)
+        self.set_icon_name("unity-maps")
+        self.bookmarks = self._load_bookmarks()
+        self._selected_place = None
+
+        self._build_menus()
+        self._build_header()
+        self._build_ui()
+        self.show_all()
+
+        if query:
+            self.search_bar.entry.set_text(query)
+            self._run_search(query)
+        else:
+            self._locate_me_async(silent=True)
+
+    def _build_menus(self):
+        self.add_menu(
+            "_Maps",
+            [
+                ("_My Location", lambda: self._locate_me_async(silent=False), "<Ctrl>L"),
+                ("Zoom _In", lambda: self.canvas.zoom_by(1), "<Ctrl>plus"),
+                ("Zoom _Out", lambda: self.canvas.zoom_by(-1), "<Ctrl>minus"),
+                None,
+                ("_Quit", lambda: self.close(), "<Ctrl>Q"),
+            ],
+        )
+        self.add_menu(
+            "_Layer",
+            [
+                ("_Dark Glass (CARTO)", lambda: self._set_layer("dark"), "<Alt>1"),
+                ("_Standard (OpenStreetMap)", lambda: self._set_layer("osm"), "<Alt>2"),
+                ("_Light Clean (CARTO)", lambda: self._set_layer("light"), "<Alt>3"),
+                ("_Terrain / Topo", lambda: self._set_layer("topo"), "<Alt>4"),
+            ],
+        )
+        self.add_menu(
+            "_Help",
+            [("_About Maps", self._show_about, None)],
+        )
+
+    def _build_header(self):
+        self.layer_combo = Gtk.ComboBoxText()
+        for sid, (label, _u, _a) in TILE_STYLES.items():
+            self.layer_combo.append(sid, label)
+        self.layer_combo.set_active_id("dark")
+        self.layer_combo.connect("changed", lambda c: self._set_layer(c.get_active_id() or "dark"))
+        self.header_bar.pack_end(self.layer_combo, False, False, 4)
+
+        btn_loc = Gtk.Button(label="◎ Locate")
+        btn_loc.get_style_context().add_class("mua-icon-btn")
+        btn_loc.set_tooltip_text("Center map on approximate location")
+        btn_loc.connect("clicked", lambda *_: self._locate_me_async(silent=False))
+        self.header_bar.pack_end(btn_loc, False, False, 2)
+
+    def _build_ui(self):
+        paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+        paned.set_position(330)
+
+        # ── Left Sidebar: Search / Directions / Bookmarks ──
+        sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        sidebar.get_style_context().add_class("mua-sidebar")
+        sidebar.set_border_width(10)
+
+        self.side_stack = Gtk.Stack()
+        self.side_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.side_stack.set_transition_duration(120)
+
+        # 1. Explore / Search Tab
+        exp_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.search_bar = MuaSearchBar("Search places, cities, landmarks…", on_activate=self._run_search)
+        exp_box.pack_start(self.search_bar, False, False, 0)
+
+        self.search_status = Gtk.Label(label="Click map to drop a pin or search above.", xalign=0)
+        self.search_status.set_line_wrap(True)
+        self.search_status.get_style_context().add_class("mua-dim")
+        exp_box.pack_start(self.search_status, False, False, 0)
+
+        self.results_list = Gtk.ListBox()
+        self.results_list.connect("row-activated", self._on_result_selected)
+        r_scroll = Gtk.ScrolledWindow()
+        r_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        r_scroll.add(self.results_list)
+        exp_box.pack_start(r_scroll, True, True, 0)
+
+        self.place_card = MuaGlassCard(spacing=6)
+        self.place_title = Gtk.Label(label="No place selected", xalign=0)
+        self.place_title.set_line_wrap(True)
+        self.place_title.get_style_context().add_class("mua-section-title")
+        self.place_coords = Gtk.Label(label="", xalign=0)
+        self.place_coords.get_style_context().add_class("mua-dim")
+        act_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        btn_bm = Gtk.Button(label="★ Save")
+        btn_bm.get_style_context().add_class("mua-btn")
+        btn_bm.connect("clicked", lambda *_: self._bookmark_selected())
+        btn_dir = Gtk.Button(label="Directions")
+        btn_dir.get_style_context().add_class("mua-btn-accent")
+        btn_dir.connect("clicked", lambda *_: self._route_to_selected())
+        act_row.pack_start(btn_bm, True, True, 0)
+        act_row.pack_start(btn_dir, True, True, 0)
+        self.place_card.pack_start(self.place_title, False, False, 0)
+        self.place_card.pack_start(self.place_coords, False, False, 0)
+        self.place_card.pack_start(act_row, False, False, 2)
+        exp_box.pack_end(self.place_card, False, False, 0)
+        self.side_stack.add_named(exp_box, "explore")
+
+        # 2. Directions Tab (OSRM)
+        dir_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        dh = Gtk.Label(label="Turn-by-Turn Directions", xalign=0)
+        dh.get_style_context().add_class("mua-section-title")
+        dir_box.pack_start(dh, False, False, 0)
+
+        self.from_entry = Gtk.Entry()
+        self.from_entry.set_placeholder_text("Origin (e.g. Kochi, Kerala)")
+        self.to_entry = Gtk.Entry()
+        self.to_entry.set_placeholder_text("Destination (e.g. Munnar, Kerala)")
+        self.to_entry.connect("activate", lambda *_: self._compute_route())
+
+        self.prof_combo = Gtk.ComboBoxText()
+        self.prof_combo.append("driving", "🚗 Driving")
+        self.prof_combo.append("walking", "🚶 Walking")
+        self.prof_combo.append("cycling", "🚲 Cycling")
+        self.prof_combo.set_active_id("driving")
+
+        go_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        btn_go = Gtk.Button(label="Get Route")
+        btn_go.get_style_context().add_class("mua-btn-accent")
+        btn_go.connect("clicked", lambda *_: self._compute_route())
+        btn_clr = Gtk.Button(label="Clear")
+        btn_clr.get_style_context().add_class("mua-btn")
+        btn_clr.connect("clicked", lambda *_: self._clear_route())
+        go_row.pack_start(btn_go, True, True, 0)
+        go_row.pack_start(btn_clr, False, False, 0)
+
+        self.route_summary = Gtk.Label(label="Powered by key-less OSRM + OSM.", xalign=0)
+        self.route_summary.set_line_wrap(True)
+        self.route_summary.get_style_context().add_class("mua-dim")
+
+        self.steps_list = Gtk.ListBox()
+        self.steps_list.set_selection_mode(Gtk.SelectionMode.NONE)
+        s_scroll = Gtk.ScrolledWindow()
+        s_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        s_scroll.add(self.steps_list)
+
+        dir_box.pack_start(self.from_entry, False, False, 0)
+        dir_box.pack_start(self.to_entry, False, False, 0)
+        dir_box.pack_start(self.prof_combo, False, False, 0)
+        dir_box.pack_start(go_row, False, False, 0)
+        dir_box.pack_start(self.route_summary, False, False, 2)
+        dir_box.pack_start(s_scroll, True, True, 0)
+        self.side_stack.add_named(dir_box, "directions")
+
+        # 3. Saved Places / Bookmarks Tab
+        bm_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        bh = Gtk.Label(label="Saved Places", xalign=0)
+        bh.get_style_context().add_class("mua-section-title")
+        bm_box.pack_start(bh, False, False, 0)
+        self.bm_list = Gtk.ListBox()
+        self.bm_list.connect("row-activated", self._on_bm_activated)
+        b_scroll = Gtk.ScrolledWindow()
+        b_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        b_scroll.add(self.bm_list)
+        bm_box.pack_start(b_scroll, True, True, 0)
+        self.side_stack.add_named(bm_box, "saved")
+
+        sidebar.pack_start(self.side_stack, True, True, 0)
+        paned.pack1(sidebar, False, False)
+
+        # ── Right Map Overlay with Floating Zoom Controls ──
+        overlay = Gtk.Overlay()
+        self.canvas = SlippyMapCanvas(on_status=self._set_status, on_click_point=self._on_map_click)
+        overlay.add(self.canvas)
+
+        z_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        z_box.set_halign(Gtk.Align.END)
+        z_box.set_valign(Gtk.Align.END)
+        z_box.set_margin_end(14)
+        z_box.set_margin_bottom(14)
+        for lbl, fn in (("+", lambda: self.canvas.zoom_by(1)), ("−", lambda: self.canvas.zoom_by(-1))):
+            zb = Gtk.Button(label=lbl)
+            zb.get_style_context().add_class("maps-zoom-btn")
+            zb.connect("clicked", lambda _w, f=fn: f())
+            z_box.pack_start(zb, False, False, 0)
+        overlay.add_overlay(z_box)
+        paned.pack2(overlay, True, False)
+
+        self.content_area.pack_start(paned, True, True, 0)
+
+        # Statusbar
+        self.status_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.status_bar.get_style_context().add_class("mua-statusbar")
+        self.status_lbl = Gtk.Label(label="Ready", xalign=0)
+        self.status_lbl.get_style_context().add_class("mua-dim")
+        self.status_bar.pack_start(self.status_lbl, True, True, 0)
+        self.content_area.pack_start(self.status_bar, False, False, 0)
+
+        # Bottom Lens Bar
+        self.lens_bar = MuaLensBar(
+            [
+                ("explore", "Explore", "system-search-symbolic"),
+                ("directions", "Directions", "go-next-symbolic"),
+                ("saved", "Saved", "starred-symbolic"),
+            ],
+            on_select=self._switch_lens,
+        )
+        self.set_bottom_bar(self.lens_bar)
+        self._render_bookmarks()
+
+    def _switch_lens(self, key: str):
+        self.side_stack.set_visible_child_name(key)
+        self.lens_bar.set_active(key)
+
+    def _set_layer(self, sid: str):
+        self.canvas.set_style(sid)
+        self.layer_combo.set_active_id(sid)
+
+    def _set_status(self, txt: str):
+        self.status_lbl.set_text(txt)
+
+    # ── Async API Actions ───────────────────────────────────────────────────
+
+    def _locate_me_async(self, silent: bool = False):
+        if not silent:
+            self.search_status.set_text("Locating approximate area…")
+
+        def _work():
+            lat, lon, label = geolocate_ip()
+            GLib.idle_add(self._on_located, lat, lon, label, silent)
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_located(self, lat: float, lon: float, label: str, silent: bool):
+        self.canvas.center_on(lat, lon, 11)
+        self._selected_place = {"lat": lat, "lon": lon, "label": label}
+        self.canvas.set_pins([{"lat": lat, "lon": lon, "label": label, "color": (0.20, 0.56, 0.94)}])
+        self.place_title.set_text(label)
+        self.place_coords.set_text(f"{lat:.5f}, {lon:.5f}")
+        if not self.from_entry.get_text().strip():
+            self.from_entry.set_text(label)
+        if not silent:
+            self.show_toast(f"Centered on {label}")
+        return False
+
+    def _run_search(self, query: str):
+        q = (query or "").strip()
+        if not q:
+            return
+        self._switch_lens("explore")
+        self.search_status.set_text(f"Searching '{q}'…")
+
+        def _work():
+            try:
+                res = nominatim_search(q)
+                GLib.idle_add(self._on_search_results, q, res, None)
+            except Exception as e:
+                GLib.idle_add(self._on_search_results, q, [], str(e))
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_search_results(self, q: str, results: list[dict], err: str | None):
+        for ch in self.results_list.get_children():
+            self.results_list.remove(ch)
+        if err:
+            self.search_status.set_text(f"Search error: {err}")
+            return False
+        if not results:
+            self.search_status.set_text(f"No places found for '{q}'.")
+            return False
+
+        self.search_status.set_text(f"Found {len(results)} result(s)")
+        pins = []
+        for item in results:
+            lat = float(item["lat"])
+            lon = float(item["lon"])
+            name = item.get("name") or item.get("display_name", "").split(",")[0]
+            disp = item.get("display_name", name)
+            row = Gtk.ListBoxRow()
+            row._place = {"lat": lat, "lon": lon, "label": name, "full": disp}
+            vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            l1 = Gtk.Label(label=name, xalign=0)
+            l1.set_ellipsize(Pango.EllipsizeMode.END)
+            l2 = Gtk.Label(label=disp, xalign=0)
+            l2.set_ellipsize(Pango.EllipsizeMode.END)
+            l2.get_style_context().add_class("mua-dim")
+            vb.pack_start(l1, False, False, 0)
+            vb.pack_start(l2, False, False, 0)
+            row.add(vb)
+            self.results_list.add(row)
+            pins.append({"lat": lat, "lon": lon, "label": name})
+        self.results_list.show_all()
+        first = results[0]
+        self._focus_place(float(first["lat"]), float(first["lon"]), first.get("name") or q, pins)
+        return False
+
+    def _focus_place(self, lat: float, lon: float, label: str, pins=None):
+        self._selected_place = {"lat": lat, "lon": lon, "label": label}
+        self.place_title.set_text(label)
+        self.place_coords.set_text(f"{lat:.5f}, {lon:.5f}")
+        self.canvas.set_pins(pins if pins is not None else [{"lat": lat, "lon": lon, "label": label}])
+        self.canvas.center_on(lat, lon, max(12, self.canvas.zoom))
+
+    def _on_result_selected(self, _lb, row):
+        p = getattr(row, "_place", None)
+        if p:
+            self._focus_place(p["lat"], p["lon"], p["label"])
+
+    def _on_map_click(self, lat: float, lon: float):
+        self.place_title.set_text("Looking up location…")
+        self.place_coords.set_text(f"{lat:.5f}, {lon:.5f}")
+        self.canvas.set_pins([{"lat": lat, "lon": lon, "label": f"{lat:.4f}, {lon:.4f}"}])
+
+        def _work():
+            try:
+                d = nominatim_reverse(lat, lon)
+                name = d.get("name") or d.get("display_name", f"{lat:.4f}, {lon:.4f}")
+            except Exception:
+                name = f"{lat:.5f}, {lon:.5f}"
+            GLib.idle_add(self._on_reverse_done, lat, lon, name)
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_reverse_done(self, lat: float, lon: float, name: str):
+        short = name.split(",")[0]
+        self._selected_place = {"lat": lat, "lon": lon, "label": short}
+        self.place_title.set_text(name[:80])
+        self.place_coords.set_text(f"{lat:.5f}, {lon:.5f}")
+        self.canvas.set_pins([{"lat": lat, "lon": lon, "label": short}])
+        return False
+
+    def _route_to_selected(self):
+        if self._selected_place:
+            self.to_entry.set_text(self._selected_place["label"])
+        self._switch_lens("directions")
+        if self.from_entry.get_text().strip() and self.to_entry.get_text().strip():
+            self._compute_route()
+
+    def _compute_route(self):
+        src = self.from_entry.get_text().strip()
+        dst = self.to_entry.get_text().strip()
+        prof = self.prof_combo.get_active_id() or "driving"
+        if not src or not dst:
+            self.route_summary.set_text("Enter both origin and destination.")
+            return
+        self.route_summary.set_text("Calculating route…")
+
+        def _work():
+            try:
+                r1 = nominatim_search(src, limit=1)
+                r2 = nominatim_search(dst, limit=1)
+                if not r1 or not r2:
+                    raise RuntimeError("Could not geocode origin or destination")
+                p1 = (float(r1[0]["lat"]), float(r1[0]["lon"]))
+                p2 = (float(r2[0]["lat"]), float(r2[0]["lon"]))
+                data = osrm_route(p1, p2, prof)
+                routes = data.get("routes") or []
+                if not routes:
+                    raise RuntimeError("No route found")
+                rt = routes[0]
+                coords = [(c[1], c[0]) for c in rt["geometry"]["coordinates"]]
+                steps = []
+                for leg in rt.get("legs", []):
+                    for st in leg.get("steps", []):
+                        man = st.get("maneuver", {})
+                        mtype = man.get("type", "continue").replace("_", " ").title()
+                        mod = man.get("modifier", "")
+                        road = st.get("name", "")
+                        dist = st.get("distance", 0.0)
+                        d_s = f"{dist/1000:.1f} km" if dist >= 1000 else f"{int(dist)} m"
+                        desc = f"{mtype} {mod}".strip() + (f" onto {road}" if road else "") + f" ({d_s})"
+                        steps.append(desc)
+                GLib.idle_add(
+                    self._on_route_done,
+                    p1,
+                    p2,
+                    src,
+                    dst,
+                    coords,
+                    rt.get("distance", 0.0),
+                    rt.get("duration", 0.0),
+                    steps,
+                    None,
+                )
+            except Exception as e:
+                GLib.idle_add(self._on_route_done, None, None, src, dst, [], 0, 0, [], str(e))
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_route_done(self, p1, p2, src, dst, coords, dist_m, dur_s, steps, err):
+        for ch in self.steps_list.get_children():
+            self.steps_list.remove(ch)
+        if err:
+            self.route_summary.set_text(f"Route failed: {err}")
+            return False
+        km = dist_m / 1000.0
+        mins = int(round(dur_s / 60.0))
+        eta = f"{mins // 60}h {mins % 60}m" if mins >= 60 else f"{mins} min"
+        self.route_summary.set_text(f"{km:.1f} km  ·  {eta}")
+        self.canvas.set_pins([
+            {"lat": p1[0], "lon": p1[1], "label": src, "color": (0.18, 0.78, 0.44)},
+            {"lat": p2[0], "lon": p2[1], "label": dst, "color": (0.91, 0.33, 0.13)},
+        ])
+        self.canvas.set_route(coords)
+        for i, st in enumerate(steps, 1):
+            l = Gtk.Label(label=f"{i}. {st}", xalign=0)
+            l.set_line_wrap(True)
+            self.steps_list.add(l)
+        self.steps_list.show_all()
+        return False
+
+    def _clear_route(self):
+        self.canvas.set_route([])
+        self.canvas.set_pins([])
+        for ch in self.steps_list.get_children():
+            self.steps_list.remove(ch)
+        self.route_summary.set_text("Route cleared.")
+
+    # ── Bookmarks ───────────────────────────────────────────────────────────
+
+    def _load_bookmarks(self):
+        try:
+            if os.path.isfile(BOOKMARKS_PATH):
+                data = json.load(open(BOOKMARKS_PATH, "r", encoding="utf-8"))
+                if isinstance(data, list):
+                    return data
+        except Exception:
+            pass
+        return []
+
+    def _save_bookmarks(self):
+        os.makedirs(CFG_DIR, exist_ok=True)
+        tmp = BOOKMARKS_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.bookmarks, f, indent=2)
+        os.replace(tmp, BOOKMARKS_PATH)
+
+    def _bookmark_selected(self):
+        if not self._selected_place:
+            return
+        self.bookmarks.append(dict(self._selected_place))
+        self._save_bookmarks()
+        self._render_bookmarks()
+        self.show_toast(f"Saved '{self._selected_place['label']}'")
+
+    def _render_bookmarks(self):
+        for ch in self.bm_list.get_children():
+            self.bm_list.remove(ch)
+        if not self.bookmarks:
+            l = Gtk.Label(label="No saved places yet.", xalign=0)
+            l.get_style_context().add_class("mua-dim")
+            self.bm_list.add(l)
+        else:
+            for idx, bm in enumerate(self.bookmarks):
+                row = Gtk.ListBoxRow()
+                row._bm = bm
+                hb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                lbl = Gtk.Label(label=f"★  {bm['label']}", xalign=0)
+                lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                hb.pack_start(lbl, True, True, 0)
+                rm = Gtk.Button(label="✕")
+                rm.get_style_context().add_class("mua-icon-btn")
+                rm.connect("clicked", lambda _w, i=idx: self._delete_bookmark(i))
+                hb.pack_end(rm, False, False, 0)
+                row.add(hb)
+                self.bm_list.add(row)
+        self.bm_list.show_all()
+
+    def _delete_bookmark(self, idx: int):
+        if 0 <= idx < len(self.bookmarks):
+            self.bookmarks.pop(idx)
+            self._save_bookmarks()
+            self._render_bookmarks()
+
+    def _on_bm_activated(self, _lb, row):
+        bm = getattr(row, "_bm", None)
+        if bm:
+            self._focus_place(bm["lat"], bm["lon"], bm["label"])
+
+    def _show_about(self):
+        MuaDialog(
+            self,
+            "Maps",
+            "Unity 7.8 Modern Unity App (MUA) Maps\n"
+            "Powered by key-less OpenStreetMap, CARTO, Nominatim, and OSRM.",
+            [("Close", "window-close-symbolic", None)],
+        )
+
+
+class MuaMapsApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="org.unity78.Maps", flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.win = None
+
+    def do_activate(self):
+        if self.win is None:
+            self.win = MuaMapsWindow(self)
+        self.win.present()
+
+    def do_command_line(self, command_line):
+        args = command_line.get_arguments()[1:]
+        q = " ".join(a for a in args if not a.startswith("-")).strip() or None
+        if self.win is None:
+            self.win = MuaMapsWindow(self, query=q)
+        else:
+            if q:
+                self.win.search_bar.entry.set_text(q)
+                self.win._run_search(q)
+            self.win.present()
+        return 0
+
+
+def main():
+    sys.exit(MuaMapsApp().run(sys.argv))
+
+
+if __name__ == "__main__":
+    main()

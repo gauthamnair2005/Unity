@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Contacts
+GenericName=Address Book
+Comment=Native MUA contacts & vCard address book
+Exec=/opt/unity-7.8/bin/unity-contacts
+Icon=unity-contacts
+Terminal=false
+Categories=Office;ContactManagement;GTK;
+Keywords=contacts;people;address;vcard;phone;email;
+StartupNotify=true
+StartupWMClass=unity-contacts

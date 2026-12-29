@@ -29,14 +29,17 @@ struct _IndicatorControlCenter
 {
   IndicatorObject parent;
 
+  IndicatorObjectEntry *weather_entry;
   IndicatorObjectEntry *cc_entry;
   IndicatorObjectEntry *clock_entry;
   IndicatorObjectEntry *peek_entry;
 
   GDBusConnection *bus;
   guint signal_sub_id;
+  guint weather_sub_id;
   guint clock_timer_id;
 
+  gchar *last_weather_svg;
   gchar *last_cc_svg;
   gchar *last_notif_svg;
   gchar *last_peek_svg;
@@ -67,6 +70,56 @@ load_svg_pixbuf (const gchar *path, gint target_h)
       return NULL;
     }
   return pb;
+}
+
+static void
+update_weather_entry (IndicatorControlCenter *self, const gchar *svg_path, const gchar *label_txt)
+{
+  if (!self->weather_entry)
+    return;
+
+  if (svg_path && *svg_path && g_file_test (svg_path, G_FILE_TEST_EXISTS))
+    {
+      GdkPixbuf *pb = load_svg_pixbuf (svg_path, 16);
+      if (pb)
+        {
+          gtk_image_set_from_pixbuf (self->weather_entry->image, pb);
+          gtk_widget_show (GTK_WIDGET (self->weather_entry->image));
+          g_object_unref (pb);
+          g_free (self->last_weather_svg);
+          self->last_weather_svg = g_strdup (svg_path);
+        }
+    }
+  else if (!self->last_weather_svg)
+    {
+      gtk_image_set_from_icon_name (self->weather_entry->image, "weather-few-clouds-symbolic", GTK_ICON_SIZE_MENU);
+      gtk_image_set_pixel_size (self->weather_entry->image, 16);
+      gtk_widget_show (GTK_WIDGET (self->weather_entry->image));
+    }
+
+  if (self->weather_entry->label)
+    {
+      const gchar *txt = (label_txt && *label_txt) ? label_txt : "--°";
+      if (g_strcmp0 (gtk_label_get_text (self->weather_entry->label), txt) != 0)
+        gtk_label_set_text (self->weather_entry->label, txt);
+      gtk_widget_show (GTK_WIDGET (self->weather_entry->label));
+    }
+}
+
+static void
+on_weather_state_signal (GDBusConnection *conn G_GNUC_UNUSED,
+                         const gchar     *sender G_GNUC_UNUSED,
+                         const gchar     *object_path G_GNUC_UNUSED,
+                         const gchar     *iface G_GNUC_UNUSED,
+                         const gchar     *signal_name G_GNUC_UNUSED,
+                         GVariant        *params,
+                         gpointer         user_data)
+{
+  IndicatorControlCenter *self = INDICATOR_CONTROL_CENTER (user_data);
+  const gchar *wx_svg = NULL;
+  const gchar *wx_lbl = NULL;
+  g_variant_get (params, "(&s&s)", &wx_svg, &wx_lbl);
+  update_weather_entry (self, wx_svg, wx_lbl);
 }
 
 static void
@@ -244,6 +297,7 @@ cc_get_entries (IndicatorObject *io)
 {
   IndicatorControlCenter *self = INDICATOR_CONTROL_CENTER (io);
   GList *list = NULL;
+  list = g_list_append (list, self->weather_entry);
   list = g_list_append (list, self->cc_entry);
   list = g_list_append (list, self->clock_entry);
   list = g_list_append (list, self->peek_entry);
@@ -254,18 +308,22 @@ static guint
 cc_get_location (IndicatorObject *io, IndicatorObjectEntry *entry)
 {
   IndicatorControlCenter *self = INDICATOR_CONTROL_CENTER (io);
-  if (entry == self->cc_entry)
+  if (entry == self->weather_entry)
     return 0;
-  if (entry == self->clock_entry)
+  if (entry == self->cc_entry)
     return 1;
-  return 2;
+  if (entry == self->clock_entry)
+    return 2;
+  return 3;
 }
 
 static void
 cc_entry_activate (IndicatorObject *io, IndicatorObjectEntry *entry, guint timestamp G_GNUC_UNUSED)
 {
   IndicatorControlCenter *self = INDICATOR_CONTROL_CENTER (io);
-  if (entry == self->cc_entry)
+  if (entry == self->weather_entry)
+    call_panel_shell (self, "ToggleWeatherPopup", NULL);
+  else if (entry == self->cc_entry)
     call_panel_shell (self, "ToggleControlCenter", NULL);
   else if (entry == self->clock_entry)
     call_panel_shell (self, "ToggleNotificationCenter", NULL);
@@ -304,8 +362,14 @@ indicator_control_center_dispose (GObject *obj)
       g_dbus_connection_signal_unsubscribe (self->bus, self->signal_sub_id);
       self->signal_sub_id = 0;
     }
+  if (self->bus && self->weather_sub_id)
+    {
+      g_dbus_connection_signal_unsubscribe (self->bus, self->weather_sub_id);
+      self->weather_sub_id = 0;
+    }
 
   g_clear_object (&self->bus);
+  g_clear_pointer (&self->last_weather_svg, g_free);
   g_clear_pointer (&self->last_cc_svg, g_free);
   g_clear_pointer (&self->last_notif_svg, g_free);
   g_clear_pointer (&self->last_peek_svg, g_free);
@@ -332,6 +396,27 @@ indicator_control_center_init (IndicatorControlCenter *self)
 {
   const gchar *rt = g_get_user_runtime_dir ();
   gchar *default_cc_svg = g_build_filename (rt ? rt : "/tmp", "unity78-cc-pill.svg", NULL);
+
+  /* Entry 0: Live Weather pill (icon + current temperature) */
+  self->weather_entry = g_new0 (IndicatorObjectEntry, 1);
+  self->weather_entry->parent_object = INDICATOR_OBJECT (self);
+  self->weather_entry->name_hint = "unity78-popup-weather";
+  self->weather_entry->accessible_desc = "Weather";
+  self->weather_entry->image = GTK_IMAGE (gtk_image_new ());
+  g_object_ref_sink (self->weather_entry->image);
+  self->weather_entry->label = GTK_LABEL (gtk_label_new (""));
+  g_object_ref_sink (self->weather_entry->label);
+  {
+    gchar *wx_svg = g_build_filename (rt ? rt : "/tmp", "unity78-weather.svg", NULL);
+    gchar *wx_txt_path = g_build_filename (rt ? rt : "/tmp", "unity78-weather.txt", NULL);
+    gchar *wx_txt = NULL;
+    if (g_file_get_contents (wx_txt_path, &wx_txt, NULL, NULL) && wx_txt)
+      g_strstrip (wx_txt);
+    update_weather_entry (self, wx_svg, wx_txt);
+    g_free (wx_svg);
+    g_free (wx_txt_path);
+    g_free (wx_txt);
+  }
 
   /* Entry 1: Unified Control Center pill (Network + Volume + Battery) */
   self->cc_entry = g_new0 (IndicatorObjectEntry, 1);
@@ -382,6 +467,17 @@ indicator_control_center_init (IndicatorControlCenter *self)
           NULL,
           G_DBUS_SIGNAL_FLAGS_NONE,
           on_panel_state_signal,
+          self,
+          NULL);
+      self->weather_sub_id = g_dbus_connection_signal_subscribe (
+          self->bus,
+          NULL,
+          PANEL_SHELL_IFACE,
+          "WeatherStateChanged",
+          PANEL_SHELL_OBJ_PATH,
+          NULL,
+          G_DBUS_SIGNAL_FLAGS_NONE,
+          on_weather_state_signal,
           self,
           NULL);
       call_panel_shell (self, "RequestStateSync", NULL);

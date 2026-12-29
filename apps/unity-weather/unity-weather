@@ -1,0 +1,692 @@
+#!/usr/bin/env python3
+"""
+Weather — Modern Unity App (MUA)
+GPU Chameleon Blurred Glass Weather & Air Quality App synced with the Unity 7.8 Top Panel:
+  - 100% Key-less Open APIs:
+      * Open-Meteo Forecast API (api.open-meteo.com) — current, 24h hourly, 7-day daily
+      * Open-Meteo Air Quality API (air-quality-api.open-meteo.com) — European/US AQI & PM2.5
+      * Open-Meteo Geocoding API (geocoding-api.open-meteo.com) — instant city search
+      * IP Geolocation auto-detect (ipwho.is)
+  - Smooth Cairo 24-hour temperature curve & precipitation probability chart
+  - Saved multi-city locations + °C / °F toggle synced live with Unity 7.8 Top Panel Weather
+  - Styled purely via the single canonical `/opt/unity-7.8/share/mua/mua.css` stylesheet
+"""
+
+import datetime
+import json
+import math
+import os
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+
+for _p in ("/opt/unity-7.8/lib/mua", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mua")):
+    if os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import cairo
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gio, GLib, Gtk, Pango
+
+from mua import MuaDialog, MuaGlassCard, MuaLensBar, MuaSearchBar, MuaWindow
+
+USER_AGENT = "Unity78-Weather/1.0"
+CFG_DIR = os.path.join(GLib.get_user_config_dir(), "unity-7.8")
+CACHE_DIR = os.path.join(GLib.get_user_cache_dir(), "unity-7.8")
+WEATHER_CFG_PATH = os.path.join(CFG_DIR, "weather.json")
+WEATHER_CACHE_PATH = os.path.join(CACHE_DIR, "weather-cache.json")
+
+WMO_CODES = {
+    0: ("Clear Sky", "clear"),
+    1: ("Mainly Clear", "partly"),
+    2: ("Partly Cloudy", "partly"),
+    3: ("Overcast", "cloudy"),
+    45: ("Fog", "fog"),
+    48: ("Depositing Rime Fog", "fog"),
+    51: ("Light Drizzle", "rain"),
+    53: ("Moderate Drizzle", "rain"),
+    55: ("Dense Drizzle", "rain"),
+    61: ("Slight Rain", "rain"),
+    63: ("Moderate Rain", "rain"),
+    65: ("Heavy Rain", "rain"),
+    71: ("Slight Snow", "snow"),
+    73: ("Moderate Snow", "snow"),
+    75: ("Heavy Snow", "snow"),
+    80: ("Rain Showers", "rain"),
+    81: ("Moderate Showers", "rain"),
+    82: ("Violent Showers", "storm"),
+    95: ("Thunderstorm", "storm"),
+    96: ("Thunderstorm + Hail", "storm"),
+    99: ("Severe Thunderstorm", "storm"),
+}
+
+WEATHER_EMOJI = {
+    "clear": "☀",
+    "partly": "⛅",
+    "cloudy": "☁",
+    "fog": "🌫",
+    "rain": "🌧",
+    "snow": "❄",
+    "storm": "⛈",
+}
+
+
+def wmo_info(code: int, is_day: int = 1) -> tuple[str, str, str]:
+    desc, kind = WMO_CODES.get(int(code), ("Cloudy", "cloudy"))
+    if kind == "clear" and not is_day:
+        return desc, "clear-night", "☾"
+    return desc, kind, WEATHER_EMOJI.get(kind, "☁")
+
+
+def http_get_json(url: str, timeout: float = 8.0):
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def geolocate_city() -> dict:
+    for url in ("https://ipwho.is/", "https://ipapi.co/json/"):
+        try:
+            d = http_get_json(url, timeout=5.0)
+            if d.get("latitude") is not None and d.get("longitude") is not None:
+                city = d.get("city") or d.get("region") or "Local"
+                country = d.get("country") or d.get("country_name") or ""
+                return {
+                    "name": f"{city}, {country}".strip(", "),
+                    "lat": float(d["latitude"]),
+                    "lon": float(d["longitude"]),
+                }
+        except Exception:
+            continue
+    return {"name": "London, UK", "lat": 51.5074, "lon": -0.1278}
+
+
+def search_cities(query: str) -> list[dict]:
+    qs = urllib.parse.urlencode({"name": query, "count": 8, "language": "en", "format": "json"})
+    data = http_get_json(f"https://geocoding-api.open-meteo.com/v1/search?{qs}")
+    out = []
+    for r in data.get("results", []) or []:
+        parts = [r.get("name", ""), r.get("admin1", ""), r.get("country", "")]
+        label = ", ".join(p for p in parts if p)
+        out.append({"name": label, "lat": float(r["latitude"]), "lon": float(r["longitude"])})
+    return out
+
+
+def fetch_weather_bundle(lat: float, lon: float) -> dict:
+    qs = urllib.parse.urlencode({
+        "latitude": f"{lat:.4f}",
+        "longitude": f"{lon:.4f}",
+        "current": "temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,weather_code,wind_speed_10m,wind_direction_10m,surface_pressure",
+        "hourly": "temperature_2m,precipitation_probability,weather_code",
+        "daily": "weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,uv_index_max,precipitation_probability_max",
+        "timezone": "auto",
+        "forecast_days": 7,
+    })
+    fc = http_get_json(f"https://api.open-meteo.com/v1/forecast?{qs}", timeout=8.0)
+    aqi = {}
+    try:
+        aqs = urllib.parse.urlencode({
+            "latitude": f"{lat:.4f}",
+            "longitude": f"{lon:.4f}",
+            "current": "us_aqi,pm2_5,pm10",
+            "timezone": "auto",
+        })
+        aqi = http_get_json(f"https://air-quality-api.open-meteo.com/v1/air-quality?{aqs}", timeout=5.0).get("current", {})
+    except Exception:
+        pass
+    return {"forecast": fc, "aqi": aqi, "timestamp": time.time()}
+
+
+def fmt_temp(c_val: float, unit: str) -> str:
+    if unit == "F":
+        return f"{c_val * 9.0 / 5.0 + 32.0:.0f}°F"
+    return f"{c_val:.0f}°C"
+
+
+def load_weather_config() -> dict:
+    try:
+        if os.path.isfile(WEATHER_CFG_PATH):
+            d = json.load(open(WEATHER_CFG_PATH, "r", encoding="utf-8"))
+            if isinstance(d, dict):
+                return d
+    except Exception:
+        pass
+    return {"unit": "C", "active_index": 0, "locations": []}
+
+
+def save_weather_config(cfg: dict):
+    os.makedirs(CFG_DIR, exist_ok=True)
+    tmp = WEATHER_CFG_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+    os.replace(tmp, WEATHER_CFG_PATH)
+
+
+def save_weather_cache(loc_name: str, bundle: dict):
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        tmp = WEATHER_CACHE_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"location": loc_name, "bundle": bundle}, f)
+        os.replace(tmp, WEATHER_CACHE_PATH)
+    except Exception:
+        pass
+
+
+def notify_panel_weather_refresh():
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        bus.call_sync(
+            "org.unity78.PanelShell",
+            "/org/unity78/PanelShell",
+            "org.unity78.PanelShell",
+            "RefreshWeather",
+            None,
+            None,
+            Gio.DBusCallFlags.NONE,
+            600,
+            None,
+        )
+    except Exception:
+        pass
+
+
+class HourlyTempChart(Gtk.DrawingArea):
+    """Smooth Cairo 24-hour temperature & precipitation chart."""
+
+    def __init__(self):
+        super().__init__()
+        self.set_size_request(-1, 165)
+        self.hours: list[tuple[str, float, int]] = []  # (label, temp_c, pop_pct)
+        self.unit = "C"
+        self.connect("draw", self._on_draw)
+
+    def set_data(self, hours: list[tuple[str, float, int]], unit: str):
+        self.hours = hours[:18]
+        self.unit = unit
+        self.queue_draw()
+
+    def _on_draw(self, widget, cr):
+        alloc = widget.get_allocation()
+        w, h = alloc.width, alloc.height
+        if not self.hours or w < 40 or h < 40:
+            return False
+
+        pad_l, pad_r, pad_t, pad_b = 22.0, 22.0, 28.0, 28.0
+        cw = w - pad_l - pad_r
+        ch = h - pad_t - pad_b
+        temps = [t * 9.0 / 5.0 + 32.0 if self.unit == "F" else t for _, t, _ in self.hours]
+        lo, hi = min(temps) - 2.0, max(temps) + 2.0
+        span = max(1.0, hi - lo)
+        n = len(self.hours)
+
+        pts = []
+        for i, (lbl, _tc, pop) in enumerate(self.hours):
+            x = pad_l + (i / max(1, n - 1)) * cw
+            y = pad_t + ch * (1.0 - (temps[i] - lo) / span)
+            pts.append((x, y, lbl, temps[i], pop))
+
+            # Subtle rain chance bar at bottom
+            if pop > 0:
+                bh = (pop / 100.0) * (ch * 0.45)
+                cr.set_source_rgba(0.28, 0.68, 0.98, 0.28)
+                cr.rectangle(x - 6, pad_t + ch - bh, 12, bh)
+                cr.fill()
+
+        # Area fill under temperature curve
+        cr.save()
+        cr.move_to(pts[0][0], pad_t + ch)
+        for x, y, _, _, _ in pts:
+            cr.line_to(x, y)
+        cr.line_to(pts[-1][0], pad_t + ch)
+        cr.close_path()
+        grad = cairo.LinearGradient(0, pad_t, 0, pad_t + ch)
+        grad.add_color_stop_rgba(0.0, 0.95, 0.44, 0.18, 0.36)
+        grad.add_color_stop_rgba(1.0, 0.95, 0.44, 0.18, 0.02)
+        cr.set_source(grad)
+        cr.fill()
+        cr.restore()
+
+        # Curve stroke
+        cr.set_source_rgba(0.98, 0.56, 0.28, 0.96)
+        cr.set_line_width(2.4)
+        for i, (x, y, _, _, _) in enumerate(pts):
+            if i == 0:
+                cr.move_to(x, y)
+            else:
+                cr.line_to(x, y)
+        cr.stroke()
+
+        # Labels every 2nd/3rd point
+        step = 2 if n <= 14 else 3
+        cr.select_font_face("Ubuntu", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+        for i, (x, y, lbl, tv, pop) in enumerate(pts):
+            cr.set_source_rgb(1.0, 1.0, 1.0)
+            cr.arc(x, y, 2.8, 0, 2 * math.pi)
+            cr.fill()
+            if i % step == 0 or i == n - 1:
+                cr.set_font_size(11.0)
+                t_txt = f"{tv:.0f}°"
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.95)
+                cr.move_to(x - 10, y - 9)
+                cr.show_text(t_txt)
+                cr.set_font_size(10.0)
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.68)
+                cr.move_to(x - 14, h - 8)
+                cr.show_text(lbl)
+        return False
+
+
+class MuaWeatherWindow(MuaWindow):
+    def __init__(self, app):
+        super().__init__(app, title="Weather", width=920, height=660, frameless=True, radius=10.0)
+        self.set_icon_name("unity-weather")
+        self.cfg = load_weather_config()
+        self._bundle = None
+
+        self._build_menus()
+        self._build_header()
+        self._build_ui()
+        self.show_all()
+
+        if not self.cfg.get("locations"):
+            self._auto_add_local_city()
+        else:
+            self._render_locations()
+            self.refresh_active()
+
+    def _build_menus(self):
+        self.add_menu(
+            "_Weather",
+            [
+                ("_Refresh Now", self.refresh_active, "<Ctrl>R"),
+                ("_Auto-Detect Location", self._auto_add_local_city, "<Ctrl>L"),
+                ("Toggle _°C / °F", self._toggle_unit, "<Ctrl>U"),
+                None,
+                ("_Quit", lambda: self.close(), "<Ctrl>Q"),
+            ],
+        )
+        self.add_menu("_Help", [("_About Weather", self._show_about, None)])
+
+    def _build_header(self):
+        self.unit_btn = Gtk.Button(label=f"°{self.cfg.get('unit', 'C')}")
+        self.unit_btn.get_style_context().add_class("calc-mode-pill")
+        self.unit_btn.set_tooltip_text("Switch Celsius / Fahrenheit (syncs to Top Panel)")
+        self.unit_btn.connect("clicked", lambda *_: self._toggle_unit())
+        self.header_bar.pack_end(self.unit_btn, False, False, 4)
+
+        btn_ref = Gtk.Button(label="↻ Refresh")
+        btn_ref.get_style_context().add_class("mua-icon-btn")
+        btn_ref.connect("clicked", lambda *_: self.refresh_active())
+        self.header_bar.pack_end(btn_ref, False, False, 2)
+
+    def _build_ui(self):
+        self.main_stack = Gtk.Stack()
+        self.main_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.main_stack.set_transition_duration(120)
+
+        # ── Lens 1: Forecast Dashboard ──
+        dash_scroll = Gtk.ScrolledWindow()
+        dash_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        dash = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        dash.set_border_width(14)
+
+        # Hero Card
+        hero = MuaGlassCard(spacing=8)
+        hero_top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+        left_h = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        self.city_lbl = Gtk.Label(label="Detecting location…", xalign=0)
+        self.city_lbl.get_style_context().add_class("mua-title")
+        self.cond_lbl = Gtk.Label(label="Loading live forecast…", xalign=0)
+        self.cond_lbl.get_style_context().add_class("mua-dim")
+        self.updated_lbl = Gtk.Label(label="", xalign=0)
+        self.updated_lbl.get_style_context().add_class("mua-dim")
+        left_h.pack_start(self.city_lbl, False, False, 0)
+        left_h.pack_start(self.cond_lbl, False, False, 0)
+        left_h.pack_start(self.updated_lbl, False, False, 2)
+        hero_top.pack_start(left_h, True, True, 0)
+
+        self.hero_icon_lbl = Gtk.Label(label="⛅")
+        self.hero_icon_lbl.get_style_context().add_class("wx-hero-icon")
+        self.hero_temp_lbl = Gtk.Label(label="--°")
+        self.hero_temp_lbl.get_style_context().add_class("wx-hero-temp")
+        hero_top.pack_end(self.hero_temp_lbl, False, False, 6)
+        hero_top.pack_end(self.hero_icon_lbl, False, False, 4)
+        hero.pack_start(hero_top, False, False, 0)
+
+        # Metrics Grid (Feels Like, Humidity, Wind, Pressure, UV, AQI)
+        mgrid = Gtk.Grid(row_spacing=8, column_spacing=10, column_homogeneous=True)
+        self._metric_lbls = {}
+        for idx, (k, title) in enumerate((
+            ("feels", "Feels Like"),
+            ("humidity", "Humidity"),
+            ("wind", "Wind"),
+            ("pressure", "Pressure"),
+            ("uv", "UV Max"),
+            ("aqi", "Air Quality (AQI)"),
+        )):
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            box.get_style_context().add_class("wx-metric-tile")
+            tl = Gtk.Label(label=title, xalign=0)
+            tl.get_style_context().add_class("mua-dim")
+            vl = Gtk.Label(label="—", xalign=0)
+            vl.get_style_context().add_class("wx-metric-val")
+            box.pack_start(tl, False, False, 0)
+            box.pack_start(vl, False, False, 0)
+            self._metric_lbls[k] = vl
+            mgrid.attach(box, idx % 3, idx // 3, 1, 1)
+        hero.pack_start(mgrid, False, False, 4)
+        dash.pack_start(hero, False, False, 0)
+
+        # 24-Hour Temperature & Rain Curve Card
+        hr_card = MuaGlassCard(spacing=6)
+        hl = Gtk.Label(label="Next 18 Hours — Temperature & Rain Chance", xalign=0)
+        hl.get_style_context().add_class("mua-section-title")
+        hr_card.pack_start(hl, False, False, 0)
+        self.hourly_chart = HourlyTempChart()
+        hr_card.pack_start(self.hourly_chart, False, False, 0)
+        dash.pack_start(hr_card, False, False, 0)
+
+        # 7-Day Daily Forecast Card
+        day_card = MuaGlassCard(spacing=6)
+        dl = Gtk.Label(label="7-Day Forecast", xalign=0)
+        dl.get_style_context().add_class("mua-section-title")
+        day_card.pack_start(dl, False, False, 0)
+        self.daily_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        day_card.pack_start(self.daily_box, False, False, 0)
+        dash.pack_start(day_card, False, False, 0)
+
+        dash_scroll.add(dash)
+        self.main_stack.add_named(dash_scroll, "forecast")
+
+        # ── Lens 2: Saved Locations & City Search ──
+        loc_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        loc_page.set_border_width(14)
+
+        self.city_search = MuaSearchBar("Add city (e.g. Tokyo, Kochi, London, New York)…", on_activate=self._search_city)
+        loc_page.pack_start(self.city_search, False, False, 0)
+
+        self.city_search_list = Gtk.ListBox()
+        self.city_search_list.connect("row-activated", self._on_city_picked)
+        cs_scroll = Gtk.ScrolledWindow()
+        cs_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        cs_scroll.set_size_request(-1, 130)
+        cs_scroll.add(self.city_search_list)
+        loc_page.pack_start(cs_scroll, False, False, 0)
+
+        sh = Gtk.Label(label="Saved Locations (active city syncs to Top Panel)", xalign=0)
+        sh.get_style_context().add_class("mua-section-title")
+        loc_page.pack_start(sh, False, False, 4)
+
+        self.loc_list = Gtk.ListBox()
+        self.loc_list.connect("row-activated", self._on_loc_activated)
+        l_scroll = Gtk.ScrolledWindow()
+        l_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        l_scroll.add(self.loc_list)
+        loc_page.pack_start(l_scroll, True, True, 0)
+        self.main_stack.add_named(loc_page, "locations")
+
+        self.content_area.pack_start(self.main_stack, True, True, 0)
+
+        self.lens_bar = MuaLensBar(
+            [
+                ("forecast", "Forecast", "weather-few-clouds-symbolic"),
+                ("locations", "Locations", "mark-location-symbolic"),
+            ],
+            on_select=self._switch_lens,
+        )
+        self.set_bottom_bar(self.lens_bar)
+
+    def _switch_lens(self, key: str):
+        self.main_stack.set_visible_child_name(key)
+        self.lens_bar.set_active(key)
+
+    def _active_location(self) -> dict | None:
+        locs = self.cfg.get("locations", [])
+        if not locs:
+            return None
+        idx = min(max(0, int(self.cfg.get("active_index", 0))), len(locs) - 1)
+        return locs[idx]
+
+    def _toggle_unit(self):
+        self.cfg["unit"] = "F" if self.cfg.get("unit", "C") == "C" else "C"
+        save_weather_config(self.cfg)
+        self.unit_btn.set_label(f"°{self.cfg['unit']}")
+        if self._bundle:
+            self._render_bundle(self._bundle)
+        notify_panel_weather_refresh()
+
+    def _auto_add_local_city(self):
+        self.city_lbl.set_text("Auto-detecting location…")
+
+        def _work():
+            loc = geolocate_city()
+            GLib.idle_add(self._on_auto_city, loc)
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_auto_city(self, loc: dict):
+        locs = self.cfg.setdefault("locations", [])
+        for i, existing in enumerate(locs):
+            if existing.get("name") == loc["name"]:
+                self.cfg["active_index"] = i
+                break
+        else:
+            locs.insert(0, loc)
+            self.cfg["active_index"] = 0
+        save_weather_config(self.cfg)
+        self._render_locations()
+        self.refresh_active()
+        return False
+
+    def refresh_active(self):
+        loc = self._active_location()
+        if not loc:
+            self._auto_add_local_city()
+            return
+        self.city_lbl.set_text(loc["name"])
+        self.cond_lbl.set_text("Refreshing live forecast…")
+
+        def _work():
+            try:
+                bundle = fetch_weather_bundle(loc["lat"], loc["lon"])
+                save_weather_cache(loc["name"], bundle)
+                GLib.idle_add(self._on_bundle, loc["name"], bundle, None)
+            except Exception as e:
+                GLib.idle_add(self._on_bundle, loc["name"], None, str(e))
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_bundle(self, loc_name: str, bundle: dict | None, err: str | None):
+        if err or not bundle:
+            self.cond_lbl.set_text(f"Offline / fetch failed ({err})")
+            return False
+        self._bundle = bundle
+        self._render_bundle(bundle)
+        notify_panel_weather_refresh()
+        return False
+
+    def _render_bundle(self, bundle: dict):
+        fc = bundle.get("forecast", {})
+        cur = fc.get("current", {})
+        daily = fc.get("daily", {})
+        hourly = fc.get("hourly", {})
+        aqi = bundle.get("aqi", {})
+        unit = self.cfg.get("unit", "C")
+
+        desc, _kind, emoji = wmo_info(cur.get("weather_code", 0), cur.get("is_day", 1))
+        self.hero_icon_lbl.set_text(emoji)
+        self.hero_temp_lbl.set_text(fmt_temp(float(cur.get("temperature_2m", 0.0)), unit))
+        self.cond_lbl.set_text(desc)
+        ts = datetime.datetime.fromtimestamp(bundle.get("timestamp", time.time())).strftime("%H:%M")
+        self.updated_lbl.set_text(f"Open-Meteo · Updated {ts}")
+
+        self._metric_lbls["feels"].set_text(fmt_temp(float(cur.get("apparent_temperature", 0.0)), unit))
+        self._metric_lbls["humidity"].set_text(f"{cur.get('relative_humidity_2m', 0)}%")
+        self._metric_lbls["wind"].set_text(f"{cur.get('wind_speed_10m', 0):.1f} km/h")
+        self._metric_lbls["pressure"].set_text(f"{cur.get('surface_pressure', 0):.0f} hPa")
+        uvs = daily.get("uv_index_max", [])
+        self._metric_lbls["uv"].set_text(f"{uvs[0]:.1f}" if uvs else "—")
+        us_aqi = aqi.get("us_aqi")
+        if us_aqi is not None:
+            cat = "Good" if us_aqi <= 50 else ("Moderate" if us_aqi <= 100 else ("Unhealthy*" if us_aqi <= 150 else "Unhealthy"))
+            self._metric_lbls["aqi"].set_text(f"{int(us_aqi)} · {cat}")
+        else:
+            self._metric_lbls["aqi"].set_text("—")
+
+        # Hourly chart starting from current hour
+        h_times = hourly.get("time", [])
+        h_temps = hourly.get("temperature_2m", [])
+        h_pops = hourly.get("precipitation_probability", [])
+        now_prefix = datetime.datetime.now().strftime("%Y-%m-%dT%H")
+        start_i = 0
+        for i, t in enumerate(h_times):
+            if t >= now_prefix:
+                start_i = i
+                break
+        hrs = []
+        for i in range(start_i, min(len(h_times), start_i + 18)):
+            hrs.append((h_times[i][-5:], float(h_temps[i]), int(h_pops[i] or 0)))
+        self.hourly_chart.set_data(hrs, unit)
+
+        # 7-Day Forecast rows
+        for ch in self.daily_box.get_children():
+            self.daily_box.remove(ch)
+        d_times = daily.get("time", [])
+        d_codes = daily.get("weather_code", [])
+        d_max = daily.get("temperature_2m_max", [])
+        d_min = daily.get("temperature_2m_min", [])
+        d_pop = daily.get("precipitation_probability_max", [])
+        for i in range(min(7, len(d_times))):
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            row.get_style_context().add_class("wx-day-row")
+            dt = datetime.date.fromisoformat(d_times[i])
+            dname = "Today" if i == 0 else dt.strftime("%a, %d %b")
+            ddesc, _k, demo = wmo_info(d_codes[i], 1)
+            l_day = Gtk.Label(label=dname, xalign=0)
+            l_day.set_size_request(110, -1)
+            l_cond = Gtk.Label(label=f"{demo}  {ddesc}", xalign=0)
+            l_cond.set_ellipsize(Pango.EllipsizeMode.END)
+            l_pop = Gtk.Label(label=f"💧 {int(d_pop[i] or 0)}%", xalign=1)
+            l_pop.set_size_request(58, -1)
+            l_pop.get_style_context().add_class("mua-dim")
+            l_rng = Gtk.Label(label=f"{fmt_temp(d_min[i], unit)}  /  {fmt_temp(d_max[i], unit)}", xalign=1)
+            l_rng.set_size_request(108, -1)
+            row.pack_start(l_day, False, False, 0)
+            row.pack_start(l_cond, True, True, 0)
+            row.pack_end(l_rng, False, False, 0)
+            row.pack_end(l_pop, False, False, 0)
+            self.daily_box.pack_start(row, False, False, 0)
+        self.daily_box.show_all()
+
+    # ── Locations Management ────────────────────────────────────────────────
+
+    def _search_city(self, q: str):
+        q = (q or "").strip()
+        if not q:
+            return
+
+        def _work():
+            try:
+                res = search_cities(q)
+                GLib.idle_add(self._on_city_search, res)
+            except Exception:
+                GLib.idle_add(self._on_city_search, [])
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_city_search(self, res: list[dict]):
+        for ch in self.city_search_list.get_children():
+            self.city_search_list.remove(ch)
+        for item in res:
+            row = Gtk.ListBoxRow()
+            row._loc = item
+            l = Gtk.Label(label=f"＋  {item['name']}  ({item['lat']:.2f}, {item['lon']:.2f})", xalign=0)
+            row.add(l)
+            self.city_search_list.add(row)
+        self.city_search_list.show_all()
+        return False
+
+    def _on_city_picked(self, _lb, row):
+        loc = getattr(row, "_loc", None)
+        if not loc:
+            return
+        locs = self.cfg.setdefault("locations", [])
+        locs.append(loc)
+        self.cfg["active_index"] = len(locs) - 1
+        save_weather_config(self.cfg)
+        self._render_locations()
+        self._switch_lens("forecast")
+        self.refresh_active()
+        self.show_toast(f"Added {loc['name']}")
+
+    def _render_locations(self):
+        for ch in self.loc_list.get_children():
+            self.loc_list.remove(ch)
+        active_i = int(self.cfg.get("active_index", 0))
+        for idx, loc in enumerate(self.cfg.get("locations", [])):
+            row = Gtk.ListBoxRow()
+            row._idx = idx
+            hb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            star = "●  " if idx == active_i else "○  "
+            lbl = Gtk.Label(label=f"{star}{loc['name']}", xalign=0)
+            hb.pack_start(lbl, True, True, 0)
+            if len(self.cfg["locations"]) > 1:
+                rm = Gtk.Button(label="✕")
+                rm.get_style_context().add_class("mua-icon-btn")
+                rm.connect("clicked", lambda _w, i=idx: self._remove_location(i))
+                hb.pack_end(rm, False, False, 0)
+            row.add(hb)
+            self.loc_list.add(row)
+        self.loc_list.show_all()
+
+    def _on_loc_activated(self, _lb, row):
+        idx = getattr(row, "_idx", None)
+        if idx is not None:
+            self.cfg["active_index"] = idx
+            save_weather_config(self.cfg)
+            self._render_locations()
+            self._switch_lens("forecast")
+            self.refresh_active()
+
+    def _remove_location(self, idx: int):
+        locs = self.cfg.get("locations", [])
+        if 0 <= idx < len(locs) and len(locs) > 1:
+            locs.pop(idx)
+            self.cfg["active_index"] = min(self.cfg.get("active_index", 0), len(locs) - 1)
+            save_weather_config(self.cfg)
+            self._render_locations()
+            self.refresh_active()
+
+    def _show_about(self):
+        MuaDialog(
+            self,
+            "Weather",
+            "Unity 7.8 Modern Unity App (MUA) Weather\n"
+            "Live forecasts & Air Quality powered by key-less Open-Meteo, synced with Unity Top Panel.",
+            [("Close", "window-close-symbolic", None)],
+        )
+
+
+class MuaWeatherApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="org.unity78.Weather", flags=Gio.ApplicationFlags.FLAGS_NONE)
+        self.win = None
+
+    def do_activate(self):
+        if self.win is None:
+            self.win = MuaWeatherWindow(self)
+        self.win.present()
+
+
+def main():
+    sys.exit(MuaWeatherApp().run(sys.argv))
+
+
+if __name__ == "__main__":
+    main()

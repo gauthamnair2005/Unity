@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""
+System Logs — Modern Unity App (MUA)
+GPU Chameleon Blurred Glass systemd Journal & Diagnostics Viewer:
+  - Scopes via MuaLensBar: All, Errors & Critical, Kernel, Unity 7.8 User Session, Current Boot
+  - Live instant search filter, auto-refresh, copy/export diagnostic log file
+  - Styled purely via `/opt/unity-7.8/share/mua/mua.css`
+"""
+
+import datetime
+import os
+import subprocess
+import sys
+import threading
+
+for _p in ("/opt/unity-7.8/lib/mua", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mua")):
+    if os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, Gio, GLib, Gtk
+
+from mua import MuaDialog, MuaLensBar, MuaSearchBar, MuaWindow
+
+
+class MuaLogsWindow(MuaWindow):
+    def __init__(self, app):
+        super().__init__(app, title="System Logs", width=1060, height=680, frameless=True, radius=10.0)
+        self.set_icon_name("unity-logs")
+        self.scope = "unity"
+        self.lines: list[str] = []
+        self.query = ""
+
+        self._build_menus()
+        self._build_header()
+        self._build_ui()
+        self.show_all()
+        self.reload_logs()
+
+    def _build_menus(self):
+        self.add_menu(
+            "_Logs",
+            [
+                ("_Refresh", self.reload_logs, "<Ctrl>R"),
+                ("_Copy Filtered Logs", self._copy_logs, "<Ctrl><Shift>C"),
+                ("_Export Log File…", self._export_logs, "<Ctrl>S"),
+                None,
+                ("_Quit", lambda: self.close(), "<Ctrl>Q"),
+            ],
+        )
+        self.add_menu("_Help", [("_About System Logs", self._show_about, None)])
+
+    def _build_header(self):
+        btn_exp = Gtk.Button(label="Export…")
+        btn_exp.get_style_context().add_class("mua-btn")
+        btn_exp.connect("clicked", lambda *_: self._export_logs())
+        self.header_bar.pack_end(btn_exp, False, False, 4)
+
+        btn_ref = Gtk.Button(label="↻ Refresh")
+        btn_ref.get_style_context().add_class("mua-icon-btn")
+        btn_ref.connect("clicked", lambda *_: self.reload_logs())
+        self.header_bar.pack_end(btn_ref, False, False, 2)
+
+    def _build_ui(self):
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        vb.set_border_width(12)
+
+        self.search_bar = MuaSearchBar("Filter log messages, units, PIDs…", on_changed=self._on_filter)
+        vb.pack_start(self.search_bar, False, False, 0)
+
+        self.textview = Gtk.TextView()
+        self.textview.set_editable(False)
+        self.textview.set_monospace(True)
+        self.textview.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.textview.get_style_context().add_class("mua-code")
+        sc = Gtk.ScrolledWindow()
+        sc.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        sc.add(self.textview)
+        vb.pack_start(sc, True, True, 0)
+
+        self.status_lbl = Gtk.Label(label="Loading journal…", xalign=0)
+        self.status_lbl.get_style_context().add_class("mua-dim")
+        vb.pack_start(self.status_lbl, False, False, 0)
+
+        self.content_area.pack_start(vb, True, True, 0)
+
+        self.lens_bar = MuaLensBar(
+            [
+                ("unity", "Unity 7.8", "applications-system-symbolic"),
+                ("errors", "Errors", "dialog-error-symbolic"),
+                ("kernel", "Kernel", "computer-symbolic"),
+                ("boot", "Current Boot", "system-run-symbolic"),
+                ("all", "All User", "text-x-generic-symbolic"),
+            ],
+            on_select=self._set_scope,
+        )
+        self.set_bottom_bar(self.lens_bar)
+
+    def _set_scope(self, scope: str):
+        self.scope = scope
+        self.lens_bar.set_active(scope)
+        self.reload_logs()
+
+    def reload_logs(self):
+        self.status_lbl.set_text("Reading journalctl…")
+        sc = self.scope
+        cmd_map = {
+            "unity": ["journalctl", "--user", "-u", "unity-78-*", "-n", "400", "--no-pager", "-o", "short-iso"],
+            "errors": ["journalctl", "-p", "err..emerg", "-n", "300", "--no-pager", "-o", "short-iso"],
+            "kernel": ["journalctl", "-k", "-n", "300", "--no-pager", "-o", "short-iso"],
+            "boot": ["journalctl", "-b", "-n", "400", "--no-pager", "-o", "short-iso"],
+            "all": ["journalctl", "--user", "-n", "400", "--no-pager", "-o", "short-iso"],
+        }
+        cmd = cmd_map.get(sc, cmd_map["unity"])
+
+        def _work():
+            try:
+                p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=6)
+                out = p.stdout.decode("utf-8", errors="replace")
+                if not out.strip() and p.stderr:
+                    out = p.stderr.decode("utf-8", errors="replace")
+                lines = out.splitlines()
+            except Exception as e:
+                lines = [f"Failed to query journalctl: {e}"]
+            GLib.idle_add(self._on_loaded, lines)
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_loaded(self, lines: list[str]):
+        self.lines = lines
+        self._apply_filter()
+        return False
+
+    def _on_filter(self, q: str):
+        self.query = (q or "").strip().lower()
+        self._apply_filter()
+
+    def _apply_filter(self):
+        shown = [ln for ln in self.lines if not self.query or self.query in ln.lower()]
+        buf = self.textview.get_buffer()
+        buf.set_text("\n".join(shown))
+        self.status_lbl.set_text(f"Showing {len(shown)} of {len(self.lines)} log entries ({self.scope})")
+
+    def _copy_logs(self):
+        buf = self.textview.get_buffer()
+        txt = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True)
+        Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(txt, -1)
+        self.show_toast("Copied logs to clipboard")
+
+    def _export_logs(self):
+        dlg = Gtk.FileChooserDialog(title="Export System Logs", transient_for=self, action=Gtk.FileChooserAction.SAVE)
+        dlg.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_Export", Gtk.ResponseType.OK)
+        dlg.set_current_name(f"unity78-logs-{self.scope}-{datetime.datetime.now().strftime('%Y%m%d-%H%M')}.log")
+        if dlg.run() == Gtk.ResponseType.OK:
+            buf = self.textview.get_buffer()
+            txt = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), True)
+            with open(dlg.get_filename(), "w", encoding="utf-8") as f:
+                f.write(txt + "\n")
+            self.show_toast("Exported log file")
+        dlg.destroy()
+
+    def _show_about(self):
+        MuaDialog(self, "System Logs", "Unity 7.8 MUA systemd Journal & Diagnostics Viewer.", [("Close", "window-close-symbolic", None)])
+
+
+class MuaLogsApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="org.unity78.Logs", flags=Gio.ApplicationFlags.FLAGS_NONE)
+        self.win = None
+
+    def do_activate(self):
+        if self.win is None:
+            self.win = MuaLogsWindow(self)
+        self.win.present()
+
+
+if __name__ == "__main__":
+    sys.exit(MuaLogsApp().run(sys.argv))

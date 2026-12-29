@@ -58,6 +58,10 @@ RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
 CC_PILL_SVG = os.path.join(RUNTIME_DIR, "unity78-cc-pill.svg")
 NOTIF_DOT_SVG = os.path.join(RUNTIME_DIR, "unity78-notif-dot.svg")
 PEEK_SVG = os.path.join(RUNTIME_DIR, "unity78-peek.svg")
+WEATHER_SVG = os.path.join(RUNTIME_DIR, "unity78-weather.svg")
+WEATHER_TXT = os.path.join(RUNTIME_DIR, "unity78-weather.txt")
+WEATHER_CFG_PATH = os.path.expanduser("~/.config/unity-7.8/weather.json")
+WEATHER_CACHE_PATH = os.path.expanduser("~/.cache/unity-7.8/weather-cache.json")
 FNLOCK_FILE = os.path.expanduser("~/.config/unity-78/fn-lock")
 DND_FILE = os.path.expanduser("~/.config/unity-78/dnd")
 
@@ -66,6 +70,8 @@ INTROSPECTION_XML = f"""
   <interface name="{IFACE_NAME}">
     <method name="ToggleControlCenter"/>
     <method name="ToggleNotificationCenter"/>
+    <method name="ToggleWeatherPopup"/>
+    <method name="RefreshWeather"/>
     <method name="ToggleShowDesktop"/>
     <method name="HideAll"/>
     <method name="RequestStateSync"/>
@@ -76,6 +82,10 @@ INTROSPECTION_XML = f"""
       <arg type="s" name="cc_svg"/>
       <arg type="s" name="clock_label"/>
       <arg type="s" name="notif_svg"/>
+    </signal>
+    <signal name="WeatherStateChanged">
+      <arg type="s" name="weather_svg"/>
+      <arg type="s" name="weather_label"/>
     </signal>
   </interface>
 </node>
@@ -2696,6 +2706,229 @@ class ClassicOsdBubble(Gtk.Window):
         return True
 
 
+_WX_WMO = {
+    0: ("Clear Sky", "clear"),
+    1: ("Mainly Clear", "partly"),
+    2: ("Partly Cloudy", "partly"),
+    3: ("Overcast", "cloudy"),
+    45: ("Fog", "cloudy"),
+    48: ("Rime Fog", "cloudy"),
+    51: ("Light Drizzle", "rain"),
+    53: ("Drizzle", "rain"),
+    55: ("Heavy Drizzle", "rain"),
+    61: ("Slight Rain", "rain"),
+    63: ("Moderate Rain", "rain"),
+    65: ("Heavy Rain", "rain"),
+    71: ("Slight Snow", "snow"),
+    73: ("Snow", "snow"),
+    75: ("Heavy Snow", "snow"),
+    80: ("Showers", "rain"),
+    81: ("Rain Showers", "rain"),
+    82: ("Heavy Showers", "storm"),
+    95: ("Thunderstorm", "storm"),
+    96: ("Thunderstorm", "storm"),
+    99: ("Severe Storm", "storm"),
+}
+
+
+def _write_weather_svg(kind: str, is_day: int = 1):
+    """Write crisp 18x18 monochrome white SVG weather glyph for the Unity 7.8 Top Panel."""
+    if kind == "clear" and not is_day:
+        body = '<path d="M12.5 3.6A5.8 5.8 0 1 0 14.8 13.8 4.8 4.8 0 0 1 12.5 3.6Z" fill="#FFFFFF"/>'
+    elif kind == "clear":
+        body = (
+            '<circle cx="9" cy="9" r="3.4" fill="#FFFFFF"/>'
+            '<g stroke="#FFFFFF" stroke-width="1.5" stroke-linecap="round">'
+            '<line x1="9" y1="1.8" x2="9" y2="3.7"/><line x1="9" y1="14.3" x2="9" y2="16.2"/>'
+            '<line x1="1.8" y1="9" x2="3.7" y2="9"/><line x1="14.3" y1="9" x2="16.2" y2="9"/>'
+            '<line x1="3.9" y1="3.9" x2="5.2" y2="5.2"/><line x1="12.8" y1="12.8" x2="14.1" y2="14.1"/>'
+            '<line x1="14.1" y1="3.9" x2="12.8" y2="5.2"/><line x1="5.2" y1="12.8" x2="3.9" y2="14.1"/>'
+            '</g>'
+        )
+    elif kind == "partly":
+        body = (
+            '<circle cx="6.8" cy="6.6" r="2.6" fill="#FFFFFF" opacity="0.92"/>'
+            '<path d="M6.4 13.8h7.4a2.7 2.7 0 0 0 .3-5.4 3.6 3.6 0 0 0-6.8-1A2.9 2.9 0 0 0 6.4 13.8Z" fill="#FFFFFF"/>'
+        )
+    elif kind == "rain":
+        body = (
+            '<path d="M4.6 11.2h8.8a2.7 2.7 0 0 0 .2-5.4 3.8 3.8 0 0 0-7.3-.9A3.1 3.1 0 0 0 4.6 11.2Z" fill="#FFFFFF"/>'
+            '<g stroke="#FFFFFF" stroke-width="1.5" stroke-linecap="round">'
+            '<line x1="6.2" y1="13.2" x2="5.2" y2="16.0"/><line x1="9.6" y1="13.2" x2="8.6" y2="16.0"/><line x1="13.0" y1="13.2" x2="12.0" y2="16.0"/>'
+            '</g>'
+        )
+    elif kind == "storm":
+        body = (
+            '<path d="M4.6 10.6h8.8a2.6 2.6 0 0 0 .2-5.2 3.7 3.7 0 0 0-7.2-.9A3.0 3.0 0 0 0 4.6 10.6Z" fill="#FFFFFF"/>'
+            '<polygon points="9.6,10.8 7.0,14.2 9.1,14.2 8.2,17.2 11.5,13.1 9.4,13.1" fill="#FFFFFF"/>'
+        )
+    elif kind == "snow":
+        body = (
+            '<path d="M4.6 11.0h8.8a2.7 2.7 0 0 0 .2-5.4 3.8 3.8 0 0 0-7.3-.9A3.1 3.1 0 0 0 4.6 11.0Z" fill="#FFFFFF"/>'
+            '<circle cx="6.2" cy="14.6" r="1.2" fill="#FFFFFF"/><circle cx="9.6" cy="15.2" r="1.2" fill="#FFFFFF"/><circle cx="13.0" cy="14.6" r="1.2" fill="#FFFFFF"/>'
+        )
+    else:
+        body = '<path d="M4.4 13.6h9.2a2.9 2.9 0 0 0 .2-5.8 4.0 4.0 0 0 0-7.7-1.0A3.2 3.2 0 0 0 4.4 13.6Z" fill="#FFFFFF"/>'
+    svg = f'<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 18 18">{body}</svg>'
+    tmp = WEATHER_SVG + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(svg)
+        os.replace(tmp, WEATHER_SVG)
+    except Exception:
+        pass
+
+
+def _fetch_panel_weather():
+    """Fetch live weather for top panel (Open-Meteo, key-less), synced with unity-weather config."""
+    import json
+    import urllib.parse
+    import urllib.request
+
+    unit = "C"
+    loc = None
+    try:
+        if os.path.isfile(WEATHER_CFG_PATH):
+            cfg = json.load(open(WEATHER_CFG_PATH, "r", encoding="utf-8"))
+            unit = cfg.get("unit", "C")
+            locs = cfg.get("locations", [])
+            if locs:
+                idx = min(max(0, int(cfg.get("active_index", 0))), len(locs) - 1)
+                loc = locs[idx]
+    except Exception:
+        pass
+
+    if loc is None:
+        for geo_url in ("https://ipwho.is/", "https://ipapi.co/json/"):
+            try:
+                req = urllib.request.Request(geo_url, headers={"User-Agent": "Unity78-PanelWeather/1.0"})
+                with urllib.request.urlopen(req, timeout=5.0) as resp:
+                    gd = json.loads(resp.read().decode("utf-8"))
+                if gd.get("latitude") is not None and gd.get("longitude") is not None:
+                    city = gd.get("city") or gd.get("region") or "Local"
+                    country = gd.get("country") or gd.get("country_name") or ""
+                    loc = {"name": f"{city}, {country}".strip(", "), "lat": float(gd["latitude"]), "lon": float(gd["longitude"])}
+                    break
+            except Exception:
+                continue
+        if loc is None:
+            return None
+
+    qs = urllib.parse.urlencode({
+        "latitude": f"{loc['lat']:.4f}",
+        "longitude": f"{loc['lon']:.4f}",
+        "current": "temperature_2m,relative_humidity_2m,apparent_temperature,is_day,weather_code,wind_speed_10m",
+        "hourly": "temperature_2m,precipitation_probability,weather_code",
+        "daily": "weather_code,temperature_2m_max,temperature_2m_min",
+        "timezone": "auto",
+        "forecast_days": 4,
+    })
+    req = urllib.request.Request(
+        f"https://api.open-meteo.com/v1/forecast?{qs}",
+        headers={"User-Agent": "Unity78-PanelWeather/1.0"},
+    )
+    with urllib.request.urlopen(req, timeout=7.0) as resp:
+        fc = json.loads(resp.read().decode("utf-8"))
+    return {"location": loc["name"], "unit": unit, "forecast": fc, "timestamp": time.time()}
+
+
+class WeatherPanelPopup(BaseGlassPopup):
+    """Sleek MUA Chameleon Glass Weather Quick-Popup anchored below the top panel."""
+
+    def __init__(self, shell):
+        super().__init__(shell.chameleon, title="Weather", width=332, radius=12.0)
+        self.shell = shell
+        vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        vb.set_border_width(14)
+        self.add(vb)
+
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.city_lbl = Gtk.Label(label="Weather", xalign=0)
+        self.city_lbl.get_style_context().add_class("mua-section-title")
+        self.city_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        hdr.pack_start(self.city_lbl, True, True, 0)
+
+        btn_ref = Gtk.Button(label="↻")
+        btn_ref.get_style_context().add_class("cc-icon-btn")
+        btn_ref.set_tooltip_text("Refresh weather")
+        btn_ref.connect("clicked", lambda *_: self.shell.refresh_weather_async())
+        hdr.pack_end(btn_ref, False, False, 0)
+        vb.pack_start(hdr, False, False, 0)
+
+        # Current Hero
+        hero = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        hero.get_style_context().add_class("cc-section")
+        self.temp_lbl = Gtk.Label(label="--°", xalign=0)
+        self.temp_lbl.get_style_context().add_class("cc-clock-big")
+        hero.pack_start(self.temp_lbl, False, False, 2)
+
+        det = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        det.set_valign(Gtk.Align.CENTER)
+        self.cond_lbl = Gtk.Label(label="Loading…", xalign=0)
+        self.meta_lbl = Gtk.Label(label="", xalign=0)
+        self.meta_lbl.get_style_context().add_class("cc-dim")
+        det.pack_start(self.cond_lbl, False, False, 0)
+        det.pack_start(self.meta_lbl, False, False, 0)
+        hero.pack_start(det, True, True, 0)
+        vb.pack_start(hero, False, False, 0)
+
+        # 3-day outlook
+        self.days_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.days_box.get_style_context().add_class("cc-section")
+        vb.pack_start(self.days_box, False, False, 0)
+
+        btn_open = Gtk.Button(label="Open Full Weather Forecast")
+        btn_open.get_style_context().add_class("mua-btn-accent")
+        btn_open.connect("clicked", self._open_app)
+        vb.pack_start(btn_open, False, False, 2)
+
+    def _open_app(self, *_args):
+        self.dismiss(immediate=True)
+        subprocess.Popen(["/opt/unity-7.8/bin/unity-weather"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def refresh_ui(self):
+        data = self.shell.weather_data
+        if not data:
+            self.cond_lbl.set_text("Fetching live weather…")
+            self.shell.refresh_weather_async()
+            return
+        unit = data.get("unit", "C")
+        fc = data.get("forecast", {})
+        cur = fc.get("current", {})
+        daily = fc.get("daily", {})
+
+        def _ft(c):
+            return f"{c * 9.0 / 5.0 + 32.0:.0f}°F" if unit == "F" else f"{c:.0f}°C"
+
+        desc, _k = _WX_WMO.get(int(cur.get("weather_code", 0)), ("Cloudy", "cloudy"))
+        self.city_lbl.set_text(data.get("location", "Weather"))
+        self.temp_lbl.set_text(_ft(float(cur.get("temperature_2m", 0.0))))
+        self.cond_lbl.set_text(desc)
+        self.meta_lbl.set_text(
+            f"Feels {_ft(float(cur.get('apparent_temperature', 0.0)))} · 💧 {cur.get('relative_humidity_2m', 0)}% · {cur.get('wind_speed_10m', 0):.0f} km/h"
+        )
+        for ch in self.days_box.get_children():
+            self.days_box.remove(ch)
+        dt_list = daily.get("time", [])
+        dc_list = daily.get("weather_code", [])
+        dmax = daily.get("temperature_2m_max", [])
+        dmin = daily.get("temperature_2m_min", [])
+        for i in range(min(3, len(dt_list))):
+            r = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            day_s = "Today" if i == 0 else datetime.date.fromisoformat(dt_list[i]).strftime("%a")
+            ddesc, _ = _WX_WMO.get(int(dc_list[i]), ("Cloudy", "cloudy"))
+            l1 = Gtk.Label(label=day_s, xalign=0)
+            l1.set_size_request(54, -1)
+            l2 = Gtk.Label(label=ddesc, xalign=0)
+            l2.get_style_context().add_class("cc-dim")
+            l3 = Gtk.Label(label=f"{_ft(dmin[i])} / {_ft(dmax[i])}", xalign=1)
+            r.pack_start(l1, False, False, 0)
+            r.pack_start(l2, True, True, 0)
+            r.pack_end(l3, False, False, 0)
+            self.days_box.pack_start(r, False, False, 0)
+        self.days_box.show_all()
+
+
 class UnityPanelShell:
     def __init__(self):
         install_mua_css()
@@ -2721,14 +2954,18 @@ class UnityPanelShell:
             "mpris": None,
         }
 
+        self.weather_data = None
+        self._weather_inflight = False
         self.cc_popup = ControlCenterPopup(self)
         self.notif_popup = NotificationCalendarPopup(self)
+        self.weather_popup = WeatherPanelPopup(self)
         self.osd_bubble = ClassicOsdBubble()
         self.snap_drag_monitor = SnapDragMonitor(self.chameleon)
         def _on_chameleon_changed(*_):
             update_mua_accent_css(self.chameleon.accent_hex)
             self.cc_popup.queue_draw()
             self.notif_popup.queue_draw()
+            self.weather_popup.queue_draw()
             self.refresh_async(force_emit=True)
 
         self.chameleon.connect("changed", _on_chameleon_changed)
@@ -2741,8 +2978,11 @@ class UnityPanelShell:
         self._peek_last_click_ts = 0.0
         self._peek_active_xid = 0
         self.refresh_async(force_emit=True)
+        self.refresh_weather_async()
         # Lightweight 15s background sync (pure D-Bus + /sys, 0 idle subprocesses when unchanged)
         GLib.timeout_add_seconds(15, self._periodic_refresh)
+        # Refresh panel weather every 15 minutes
+        GLib.timeout_add_seconds(900, lambda: (self.refresh_weather_async(), True)[1])
         # Lightweight top-right corner hover-to-peek monitor (0 subprocesses)
         GLib.timeout_add(120, self._poll_peek_hover)
 
@@ -2773,12 +3013,17 @@ class UnityPanelShell:
             GLib.idle_add(self.toggle_control_center)
         elif method == "ToggleNotificationCenter":
             GLib.idle_add(self.toggle_notification_center)
+        elif method == "ToggleWeatherPopup":
+            GLib.idle_add(self.toggle_weather_popup)
+        elif method == "RefreshWeather":
+            GLib.idle_add(self.refresh_weather_async)
         elif method == "ToggleShowDesktop":
             GLib.idle_add(self.toggle_show_desktop)
         elif method == "HideAll":
             GLib.idle_add(self.hide_all)
         elif method == "RequestStateSync":
             GLib.idle_add(self.refresh_async)
+            GLib.idle_add(self._emit_weather_state)
         elif method == "AdjustVolume":
             delta = params.unpack()[0]
             vol = self.cached_state["volume"][0]
@@ -2789,6 +3034,8 @@ class UnityPanelShell:
     def toggle_control_center(self):
         if self.notif_popup.is_open_or_opening():
             self.notif_popup.dismiss()
+        if self.weather_popup.is_open_or_opening():
+            self.weather_popup.dismiss()
         if self.cc_popup.is_open_or_opening():
             self.cc_popup.dismiss()
         elif self.cc_popup.recently_dismissed(0.45):
@@ -2804,6 +3051,8 @@ class UnityPanelShell:
     def toggle_notification_center(self):
         if self.cc_popup.is_open_or_opening():
             self.cc_popup.dismiss()
+        if self.weather_popup.is_open_or_opening():
+            self.weather_popup.dismiss()
         if self.notif_popup.is_open_or_opening():
             self.notif_popup.dismiss()
         elif self.notif_popup.recently_dismissed(0.45):
@@ -2817,9 +3066,78 @@ class UnityPanelShell:
             self.refresh_async(force_emit=True)
         return False
 
+    def toggle_weather_popup(self):
+        if self.cc_popup.is_open_or_opening():
+            self.cc_popup.dismiss()
+        if self.notif_popup.is_open_or_opening():
+            self.notif_popup.dismiss()
+        if self.weather_popup.is_open_or_opening():
+            self.weather_popup.dismiss()
+        elif self.weather_popup.recently_dismissed(0.45):
+            return False
+        else:
+            update_mua_accent_css(self.chameleon.accent_hex)
+            self.chameleon.refresh(animate=False)
+            self.weather_popup.refresh_ui()
+            self.weather_popup.show_anchored(margin_right=170)
+        return False
+
+    def refresh_weather_async(self):
+        if self._weather_inflight:
+            return False
+        self._weather_inflight = True
+
+        def _work():
+            try:
+                res = _fetch_panel_weather()
+            except Exception:
+                res = None
+            GLib.idle_add(self._on_weather_fetched, res)
+
+        EXECUTOR.submit(_work)
+        return False
+
+    def _on_weather_fetched(self, res):
+        self._weather_inflight = False
+        if res:
+            self.weather_data = res
+            self._emit_weather_state()
+            if self.weather_popup.get_visible():
+                self.weather_popup.refresh_ui()
+        return False
+
+    def _emit_weather_state(self):
+        if not self.weather_data:
+            return False
+        cur = self.weather_data.get("forecast", {}).get("current", {})
+        unit = self.weather_data.get("unit", "C")
+        temp_c = float(cur.get("temperature_2m", 0.0))
+        lbl = f"{temp_c * 9.0 / 5.0 + 32.0:.0f}°F" if unit == "F" else f"{temp_c:.0f}°C"
+        _desc, kind = _WX_WMO.get(int(cur.get("weather_code", 0)), ("Cloudy", "cloudy"))
+        _write_weather_svg(kind, int(cur.get("is_day", 1)))
+        try:
+            with open(WEATHER_TXT + ".tmp", "w", encoding="utf-8") as f:
+                f.write(lbl)
+            os.replace(WEATHER_TXT + ".tmp", WEATHER_TXT)
+        except Exception:
+            pass
+        if self._bus is not None:
+            try:
+                self._bus.emit_signal(
+                    None,
+                    OBJ_PATH,
+                    IFACE_NAME,
+                    "WeatherStateChanged",
+                    GLib.Variant("(ss)", (WEATHER_SVG, lbl)),
+                )
+            except Exception:
+                pass
+        return False
+
     def hide_all(self):
         self.cc_popup.dismiss()
         self.notif_popup.dismiss()
+        self.weather_popup.dismiss()
         return False
 
     def toggle_show_desktop(self):

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Screenshot & Recorder
+GenericName=Screen Capture
+Comment=Capture screenshots and record screen video (MUA)
+Exec=/opt/unity-7.8/bin/unity-screenshot
+Icon=unity-screenshot
+Terminal=false
+Categories=Utility;Graphics;AudioVideo;GTK;
+Keywords=screenshot;capture;snip;screen;record;screencast;
+StartupNotify=true
+StartupWMClass=unity-screenshot

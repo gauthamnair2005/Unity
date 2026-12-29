@@ -326,7 +326,15 @@ class MuaWindow(Gtk.ApplicationWindow):
     def __init__(self, app, title="MUA App", width=860, height=560, frameless=True, radius=8.0):
         super().__init__(application=app, title=title)
         self.app = app
-        self.chameleon = app.chameleon
+        self.chameleon = getattr(app, "chameleon", None)
+        if self.chameleon is None:
+            self.chameleon = ChameleonEngine()
+            install_mua_css(self.chameleon.accent_hex)
+            if app is not None:
+                try:
+                    app.chameleon = self.chameleon
+                except Exception:
+                    pass
         self._base_radius = radius if frameless else 0.0
         self._radius = self._base_radius
         self._frameless = frameless
@@ -374,6 +382,7 @@ class MuaWindow(Gtk.ApplicationWindow):
         # Authentic Unity 7 Dash frameless glass control bar (windowed only; merges into Unity Top Panel when maximized!)
         self._header_ev = None
         self.header_box = None
+        self.header_bar = None
         self.btn_close = None
         self.btn_min = None
         self.btn_max = None
@@ -419,6 +428,7 @@ class MuaWindow(Gtk.ApplicationWindow):
             self._root_box.pack_start(ev, False, False, 0)
             self._header_ev = ev
             self.header_box = hdr
+            self.header_bar = hdr
 
         # Main content area
         self.content_area = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
@@ -602,6 +612,8 @@ class MuaWindow(Gtk.ApplicationWindow):
     def set_lens_bar(self, lens_bar):
         self._root_box.pack_end(lens_bar, False, False, 0)
 
+    set_bottom_bar = set_lens_bar
+
     def show_toast(self, message, duration_ms=2200):
         self._toast_lbl.set_text(message)
         self._toast_lbl.show()
@@ -618,7 +630,7 @@ class MuaWindow(Gtk.ApplicationWindow):
 class MuaSearchBar(Gtk.Box):
     """Authentic Unity 7 Dash translucent search input with search_magnify & search_close SVGs."""
 
-    def __init__(self, placeholder="Search…", on_changed=None):
+    def __init__(self, placeholder="Search…", on_changed=None, on_activate=None):
         super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.get_style_context().add_class("mua-search-wrap")
 
@@ -653,6 +665,8 @@ class MuaSearchBar(Gtk.Box):
                 on_changed(txt)
 
         self.entry.connect("changed", _changed)
+        if on_activate:
+            self.entry.connect("activate", lambda e: on_activate(e.get_text()))
 
 
 class MuaSectionHeader(Gtk.Box):
@@ -935,7 +949,12 @@ class MuaDialog(Gtk.Window):
     Centered, frameless glass with crisp 1px white inner hairline & circular action buttons.
     """
 
-    def __init__(self, parent, chameleon, title, message, actions):
+    def __init__(self, parent, chameleon, title, message=None, actions=None):
+        if isinstance(chameleon, str) and actions is None:
+            actions = message if message is not None else []
+            message = title
+            title = chameleon
+            chameleon = getattr(parent, "chameleon", None) or ChameleonEngine()
         super().__init__(type=Gtk.WindowType.TOPLEVEL, title=title)
         self.chameleon = chameleon
         self.set_transient_for(parent)

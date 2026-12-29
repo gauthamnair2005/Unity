@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=System Logs
+GenericName=Journal Viewer
+Comment=Inspect systemd journal, kernel, and Unity 7.8 logs (MUA)
+Exec=/opt/unity-7.8/bin/unity-logs
+Icon=unity-logs
+Terminal=false
+Categories=System;Monitor;GTK;
+Keywords=logs;journal;journalctl;diagnostics;errors;kernel;
+StartupNotify=true
+StartupWMClass=unity-logs

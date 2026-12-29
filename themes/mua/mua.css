@@ -2367,3 +2367,53 @@ button.mua-lock-top-btn:hover {
     padding: 6px 14px;
 }
 
+
+/* ==========================================================================
+ *  21. MUA MAPS & WEATHER (.maps-*, .wx-*)
+ * ========================================================================== */
+
+button.maps-zoom-btn {
+    background-image: none;
+    background-color: rgba(12, 10, 18, 0.78);
+    border: 1px solid rgba(255, 255, 255, 0.28);
+    border-radius: 8px;
+    min-width: 34px;
+    min-height: 34px;
+    padding: 0;
+    font-size: 18px;
+    font-weight: 600;
+    color: @mua_fg;
+    box-shadow: 0 3px 12px rgba(0, 0, 0, 0.42);
+}
+button.maps-zoom-btn:hover {
+    background-color: alpha(@mua_accent_hover, 0.88);
+    border-color: alpha(@mua_accent_border, 0.80);
+    color: #FFFFFF;
+}
+.wx-hero-icon {
+    font-size: 46px;
+}
+.wx-hero-temp {
+    font-size: 52px;
+    font-weight: 200;
+    color: @mua_fg;
+}
+.wx-metric-tile {
+    background-color: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 8px;
+    padding: 8px 10px;
+}
+.wx-metric-val {
+    font-size: 15px;
+    font-weight: 600;
+    color: @mua_fg;
+}
+.wx-day-row {
+    background-color: rgba(255, 255, 255, 0.045);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 7px;
+    padding: 7px 12px;
+}
+
+
