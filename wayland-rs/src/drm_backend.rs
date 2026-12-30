@@ -480,6 +480,8 @@ pub fn run_drm(host_unity: bool, greeter_cmd: Option<String>) -> anyhow::Result<
         std::env::set_var("QT_QPA_PLATFORM", "wayland;xcb");
         std::env::set_var("MOZ_ENABLE_WAYLAND", "1");
         std::env::set_var("ELECTRON_OZONE_PLATFORM_HINT", "wayland");
+        std::env::set_var("GTK_MODULES", "appmenu-gtk-module");
+        std::env::set_var("UBUNTU_MENUPROXY", "1");
         std::env::set_var("UNITY_78_UNITE", "1");
         std::env::remove_var("DISPLAY");
         std::env::remove_var("XAUTHORITY");
@@ -493,6 +495,8 @@ pub fn run_drm(host_unity: bool, greeter_cmd: Option<String>) -> anyhow::Result<
                 "QT_QPA_PLATFORM",
                 "MOZ_ENABLE_WAYLAND",
                 "ELECTRON_OZONE_PLATFORM_HINT",
+                "GTK_MODULES",
+                "UBUNTU_MENUPROXY",
                 "MUA_SOFTWARE_GLASS",
                 "UNITY_78_UNITE",
             ])

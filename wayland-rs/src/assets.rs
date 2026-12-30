@@ -1073,6 +1073,8 @@ pub fn spawn_detached(cmd: &str) {
         .env("QT_QPA_PLATFORM", "wayland;xcb")
         .env("MOZ_ENABLE_WAYLAND", "1")
         .env("ELECTRON_OZONE_PLATFORM_HINT", "wayland")
+        .env("GTK_MODULES", "appmenu-gtk-module")
+        .env("UBUNTU_MENUPROXY", "1")
         .env("MUA_SOFTWARE_GLASS", "1")
         .env("UNITY_78_WAYLAND", "1")
         .env("UNITY_78_UNITE", "1");

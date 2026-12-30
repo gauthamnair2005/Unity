@@ -3,6 +3,10 @@
 //! xdg_decoration SSD, wl_data_device), 4 Virtual Desktops, Ambiance SSD window frames,
 //! native 3/4-finger libinput swipe/pinch gestures, live Dash scopes search, HUD, and Expo.
 
+use crate::appmenu::{
+    fetch_app_menu_for_window, invoke_dbus_menu_target, search_hud_items, AppMenuTree,
+    MenuInvokeTarget,
+};
 use crate::assets::{
     query_scope_daemon, resolve_scope_icon, running_comm_set, scan_audio_sinks, scan_bt_devices,
     scan_wifi_networks, search_local_files, set_backlight_pct, set_volume_pct, spawn_detached,
@@ -193,6 +197,10 @@ pub struct UnityState {
     pub pending_cc_wifi: Arc<Mutex<Option<Vec<WifiNetwork>>>>,
     pub pending_cc_bt: Arc<Mutex<Option<Vec<BtDevice>>>>,
     pub pending_cc_audio: Arc<Mutex<Option<Vec<AudioSink>>>>,
+    pub pending_app_menu: Arc<Mutex<Option<AppMenuTree>>>,
+    pub focused_menu_key: (u32, String),
+    pub menu_retry_at: Option<(Instant, u32, String, String)>,
+    pub alt_l_pressed_alone: bool,
     pub dash_search_seq: u64,
     pub socket_name: String,
 }
@@ -305,6 +313,10 @@ impl UnityState {
             pending_cc_wifi: Arc::new(Mutex::new(None)),
             pending_cc_bt: Arc::new(Mutex::new(None)),
             pending_cc_audio: Arc::new(Mutex::new(None)),
+            pending_app_menu: Arc::new(Mutex::new(None)),
+            focused_menu_key: (0, String::new()),
+            menu_retry_at: None,
+            alt_l_pressed_alone: false,
             dash_search_seq: 0,
             socket_name: String::new(),
         };
@@ -328,6 +340,70 @@ impl UnityState {
             })
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Application".to_string())
+    }
+
+    pub fn window_app_id(w: &Window) -> String {
+        w.toplevel()
+            .and_then(|t| {
+                with_states(t.wl_surface(), |states| {
+                    states
+                        .data_map
+                        .get::<XdgToplevelSurfaceData>()
+                        .and_then(|d| d.lock().ok().and_then(|g| g.app_id.clone()))
+                })
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn window_client_pid(&self, w: &Window) -> u32 {
+        w.toplevel()
+            .and_then(|t| self.display_handle.get_client(t.wl_surface().id()).ok())
+            .and_then(|c| c.get_credentials(&self.display_handle).ok())
+            .map(|cr| cr.pid as u32)
+            .unwrap_or(0)
+    }
+
+    fn resolve_icon_for_app(&self, app_id: &str, title: &str) -> String {
+        let aid = app_id.trim().to_lowercase();
+        let tl = title.trim().to_lowercase();
+        if !aid.is_empty() {
+            if let Some(found) = self.assets.apps_index.iter().find(|a| {
+                let id_stem = a.id.trim_end_matches(".desktop").to_lowercase();
+                id_stem == aid || a.bin_name == aid || aid.ends_with(&format!(".{}", a.bin_name))
+            }) {
+                return found.icon_name.clone();
+            }
+        }
+        if !tl.is_empty() {
+            if let Some(found) = self
+                .assets
+                .apps_index
+                .iter()
+                .find(|a| a.name.to_lowercase() == tl || tl.contains(&a.name.to_lowercase()))
+            {
+                return found.icon_name.clone();
+            }
+        }
+        String::new()
+    }
+
+    fn spawn_app_menu_fetch(&mut self, pid: u32, app_id: String, title: String) {
+        let dest = Arc::clone(&self.pending_app_menu);
+        std::thread::spawn(move || {
+            let tree = fetch_app_menu_for_window(pid, &app_id, &title);
+            if let Ok(mut g) = dest.lock() {
+                *g = Some(tree);
+            }
+        });
+    }
+
+    fn execute_menu_target(&mut self, target: MenuInvokeTarget) {
+        match target {
+            MenuInvokeTarget::None => {}
+            MenuInvokeTarget::WmAction(act) => self.handle_wm_action(&act),
+            MenuInvokeTarget::ShellCommand(cmd) => self.execute_command_or_logout(&cmd),
+            other => invoke_dbus_menu_target(other),
+        }
     }
 
     pub fn tick_periodic(&mut self) {
@@ -366,6 +442,43 @@ impl UnityState {
             if let Some(sinks) = guard.take() {
                 self.assets.cc.audio_sinks = sinks;
                 self.overlay_dirty = true;
+            }
+        }
+        // Consume async live Global Menu / AppMenu D-Bus fetch results
+        let incoming_menu = self
+            .pending_app_menu
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some(tree) = incoming_menu {
+            if tree.pid == self.focused_menu_key.0 {
+                let empty = tree.top_menus.is_empty();
+                let pid = tree.pid;
+                let aid = tree.app_id.clone();
+                let title = tree.app_title.clone();
+                self.ui.app_menu = tree;
+                if self.ui.hud_open {
+                    self.refresh_hud_items();
+                }
+                self.overlay_dirty = true;
+                // Newly launched apps often export their D-Bus menu ~250ms after first map;
+                // schedule a single retry if the initial fetch returned empty.
+                if empty && pid > 0 && self.menu_retry_at.is_none() {
+                    self.menu_retry_at =
+                        Some((Instant::now() + Duration::from_millis(550), pid, aid, title));
+                } else if !empty {
+                    self.menu_retry_at = None;
+                }
+            }
+        }
+        if let Some((due, pid, _, _)) = self.menu_retry_at.as_ref() {
+            if Instant::now() >= *due {
+                let (_, rpid, raid, rtitle) = self.menu_retry_at.take().unwrap();
+                if rpid == self.focused_menu_key.0 && self.ui.app_menu.top_menus.is_empty() {
+                    self.spawn_app_menu_fetch(rpid, raid, rtitle);
+                }
+            } else if *pid != self.focused_menu_key.0 {
+                self.menu_retry_at = None;
             }
         }
 
@@ -737,6 +850,8 @@ impl UnityState {
     // ---------------- SHELL OVERLAY & DASH LOGIC ----------------
     pub fn toggle_dash(&mut self) {
         self.ui.open_menu = IndicatorMenu::None;
+        self.ui.open_appmenu_idx = None;
+        self.ui.open_appmenu_sub_idx = None;
         self.ui.hud_open = false;
         self.ui.expo_open = false;
         self.ui.dash_open = !self.ui.dash_open;
@@ -754,11 +869,22 @@ impl UnityState {
 
     pub fn toggle_hud(&mut self) {
         self.ui.open_menu = IndicatorMenu::None;
+        self.ui.open_appmenu_idx = None;
+        self.ui.open_appmenu_sub_idx = None;
         self.ui.dash_open = false;
         self.ui.expo_open = false;
         self.ui.hud_open = !self.ui.hud_open;
         if self.ui.hud_open {
             self.ui.hud_query.clear();
+            self.ui.hud_selected_idx = 0;
+            // Refresh the focused app's live Global Menu tree so HUD is always up-to-date
+            if self.focused_menu_key.0 > 0 {
+                self.spawn_app_menu_fetch(
+                    self.focused_menu_key.0,
+                    self.ui.active_app_id.clone(),
+                    self.ui.active_title.clone(),
+                );
+            }
             self.refresh_hud_items();
         }
         self.overlay_dirty = true;
@@ -766,6 +892,8 @@ impl UnityState {
 
     pub fn toggle_expo(&mut self) {
         self.ui.open_menu = IndicatorMenu::None;
+        self.ui.open_appmenu_idx = None;
+        self.ui.open_appmenu_sub_idx = None;
         self.ui.dash_open = false;
         self.ui.hud_open = false;
         self.ui.expo_open = !self.ui.expo_open;
@@ -792,41 +920,53 @@ impl UnityState {
             .cloned();
         if let Some(w) = top {
             let wid = Self::window_id(&w);
-            self.ui.active_title = Self::window_title(&w);
+            let title = Self::window_title(&w);
+            let app_id = Self::window_app_id(&w);
+            let pid = self.window_client_pid(&w);
+            self.ui.active_title = title.clone();
+            self.ui.active_app_id = app_id.clone();
+            self.ui.active_app_icon = self.resolve_icon_for_app(&app_id, &title);
             self.ui.active_window_maximized =
                 self.window_meta.get(&wid).map(|m| m.maximized).unwrap_or(false);
+
+            let next_key = (pid, app_id.clone());
+            if next_key != self.focused_menu_key {
+                self.focused_menu_key = next_key;
+                self.ui.open_appmenu_idx = None;
+                self.ui.open_appmenu_sub_idx = None;
+                self.ui.app_menu = AppMenuTree {
+                    pid,
+                    app_id: app_id.clone(),
+                    app_title: title.clone(),
+                    top_menus: Vec::new(),
+                };
+                self.menu_retry_at = None;
+                if pid > 0 {
+                    self.spawn_app_menu_fetch(pid, app_id, title);
+                }
+            }
         } else {
             self.ui.active_title = self.assets.host_os_title.clone();
+            self.ui.active_app_id.clear();
+            self.ui.active_app_icon.clear();
             self.ui.active_window_maximized = false;
+            if self.focused_menu_key.0 != 0 {
+                self.focused_menu_key = (0, String::new());
+                self.ui.app_menu = AppMenuTree::default();
+                self.ui.open_appmenu_idx = None;
+                self.ui.open_appmenu_sub_idx = None;
+                self.menu_retry_at = None;
+            }
         }
         self.ui.show_desktop_active = self.show_desktop;
     }
 
     fn refresh_hud_items(&mut self) {
-        let q = self.ui.hud_query.trim().to_lowercase();
-        let mut all: Vec<(String, String)> = vec![
-            ("System Settings › Appearance & Wallpaper".into(), "/opt/unity-7.8/bin/unity-control-center appearance".into()),
-            ("System Settings › Displays".into(), "/opt/unity-7.8/bin/unity-control-center display".into()),
-            ("System Settings › Network".into(), "/opt/unity-7.8/bin/unity-control-center network".into()),
-            ("System Settings › Sound".into(), "/opt/unity-7.8/bin/unity-control-center sound".into()),
-            ("System Settings › Power".into(), "/opt/unity-7.8/bin/unity-control-center power".into()),
-            ("System Settings › Details (Unity 7.8.1)".into(), "/opt/unity-7.8/bin/unity-control-center info".into()),
-            ("Unity Tweak Tool › Touchpad Gestures".into(), "/opt/unity-7.8/bin/unity-tweak-tool --page gestures".into()),
-            ("Unity Tweak Tool › Virtual Desktops".into(), "/opt/unity-7.8/bin/unity-tweak-tool --page desktops".into()),
-            ("Unity Tweak Tool › Animations".into(), "/opt/unity-7.8/bin/unity-tweak-tool --page animations".into()),
-            ("Files › Open Home".into(), "/opt/unity-7.8/bin/unity-files".into()),
-            ("Clock › Open Unity Clock".into(), "/opt/unity-7.8/bin/unity-clock".into()),
-            ("Calculator › Open Unity Calculator".into(), "/opt/unity-7.8/bin/unity-calculator".into()),
-            ("Session › Log Out".into(), "__LOGOUT__".into()),
-        ];
-        for app in self.assets.apps_index.iter().take(60) {
-            all.push((format!("Application › {}", app.name), app.exec_cmd.clone()));
+        let has_win = self.focused_menu_key.0 > 0;
+        self.ui.hud_matches = search_hud_items(&self.ui.app_menu, has_win, &self.ui.hud_query);
+        if self.ui.hud_selected_idx >= self.ui.hud_matches.len() {
+            self.ui.hud_selected_idx = 0;
         }
-        self.ui.hud_items = all
-            .into_iter()
-            .filter(|(l, _)| q.is_empty() || l.to_lowercase().contains(&q))
-            .take(6)
-            .collect();
     }
 
     pub fn spawn_cc_scan(&mut self, page: CcPage) {
@@ -1091,6 +1231,7 @@ impl UnityState {
                     let mut is_backspace = false;
                     let mut is_enter = false;
                     let mut is_escape = false;
+                    let mut nav_dir: i8 = 0; // -1=Up, 1=Down, -2=Left, 2=Right
 
                     kb.input::<(), _>(self, code, state, serial, time, |st, mods, handle| {
                         // Sync hardware keyboard LEDs (Caps Lock / Num Lock) on every key transition
@@ -1100,6 +1241,22 @@ impl UnityState {
                             st.leds_dirty = true;
                         }
                         let sym = handle.modified_sym();
+                        // Iconic Canonical Unity 7 HUD trigger: bare Left-Alt press & release!
+                        if !passthrough_mode {
+                            if state == KeyState::Pressed {
+                                if sym == Keysym::Alt_L && !mods.ctrl && !mods.logo && !mods.shift {
+                                    st.alt_l_pressed_alone = true;
+                                } else {
+                                    st.alt_l_pressed_alone = false;
+                                }
+                            } else if state == KeyState::Released && sym == Keysym::Alt_L {
+                                if st.alt_l_pressed_alone {
+                                    st.alt_l_pressed_alone = false;
+                                    intercept_action = Some("toggle-hud".into());
+                                    return FilterResult::Intercept(());
+                                }
+                            }
+                        }
                         if state == KeyState::Pressed {
                             // Standard Linux TTY/VT switch: Ctrl+Alt+F1..F12 (XF86_Switch_VT_1..12)
                             let raw_sym = sym.raw();
@@ -1214,14 +1371,27 @@ impl UnityState {
                                 return FilterResult::Intercept(());
                             }
 
-                            // Capture typing when Dash / HUD / Expo / Menu is open
-                            if st.ui.dash_open || st.ui.hud_open || st.ui.expo_open || st.ui.open_menu != IndicatorMenu::None {
+                            // Capture typing & arrow navigation when Dash / HUD / Expo / Global Menu / Control Center is open
+                            if st.ui.dash_open
+                                || st.ui.hud_open
+                                || st.ui.expo_open
+                                || st.ui.open_menu != IndicatorMenu::None
+                                || st.ui.open_appmenu_idx.is_some()
+                            {
                                 if sym == Keysym::Escape {
                                     is_escape = true;
                                 } else if sym == Keysym::BackSpace {
                                     is_backspace = true;
-                                } else if sym == Keysym::Return {
+                                } else if sym == Keysym::Return || sym == Keysym::KP_Enter {
                                     is_enter = true;
+                                } else if sym == Keysym::Up {
+                                    nav_dir = -1;
+                                } else if sym == Keysym::Down {
+                                    nav_dir = 1;
+                                } else if sym == Keysym::Left {
+                                    nav_dir = -2;
+                                } else if sym == Keysym::Right {
+                                    nav_dir = 2;
                                 } else if let Some(ch) = sym.key_char() {
                                     if !ch.is_control() {
                                         typed_char = Some(ch);
@@ -1246,8 +1416,27 @@ impl UnityState {
                             self.ui.hud_open = false;
                             self.ui.expo_open = false;
                             self.ui.open_menu = IndicatorMenu::None;
+                            self.ui.cc_page = CcPage::Main;
+                            self.ui.open_appmenu_idx = None;
+                            self.ui.open_appmenu_sub_idx = None;
                         }
                         self.overlay_dirty = true;
+                    } else if self.ui.open_appmenu_idx.is_some() {
+                        let count = self.ui.app_menu.top_menus.len();
+                        if count > 0 {
+                            let cur = self.ui.open_appmenu_idx.unwrap_or(0);
+                            if nav_dir == 2 {
+                                self.ui.open_appmenu_idx = Some((cur + 1) % count);
+                                self.ui.open_appmenu_sub_idx = None;
+                                self.ui.hovered_appmenu_item = None;
+                                self.overlay_dirty = true;
+                            } else if nav_dir == -2 {
+                                self.ui.open_appmenu_idx = Some((cur + count - 1) % count);
+                                self.ui.open_appmenu_sub_idx = None;
+                                self.ui.hovered_appmenu_item = None;
+                                self.overlay_dirty = true;
+                            }
+                        }
                     } else if self.ui.dash_open {
                         if is_backspace {
                             self.ui.dash_query.pop();
@@ -1268,16 +1457,30 @@ impl UnityState {
                     } else if self.ui.hud_open {
                         if is_backspace {
                             self.ui.hud_query.pop();
+                            self.ui.hud_selected_idx = 0;
                             self.refresh_hud_items();
                             self.overlay_dirty = true;
+                        } else if nav_dir == 1 && !self.ui.hud_matches.is_empty() {
+                            self.ui.hud_selected_idx =
+                                (self.ui.hud_selected_idx + 1) % self.ui.hud_matches.len();
+                            self.overlay_dirty = true;
+                        } else if nav_dir == -1 && !self.ui.hud_matches.is_empty() {
+                            let len = self.ui.hud_matches.len();
+                            self.ui.hud_selected_idx = (self.ui.hud_selected_idx + len - 1) % len;
+                            self.overlay_dirty = true;
                         } else if is_enter {
-                            if let Some((_, cmd)) = self.ui.hud_items.first().cloned() {
+                            let idx = self
+                                .ui
+                                .hud_selected_idx
+                                .min(self.ui.hud_matches.len().saturating_sub(1));
+                            if let Some(item) = self.ui.hud_matches.get(idx).cloned() {
                                 self.ui.hud_open = false;
-                                self.execute_command_or_logout(&cmd);
                                 self.overlay_dirty = true;
+                                self.execute_menu_target(item.invoke);
                             }
                         } else if let Some(ch) = typed_char {
                             self.ui.hud_query.push(ch);
+                            self.ui.hud_selected_idx = 0;
                             self.refresh_hud_items();
                             self.overlay_dirty = true;
                         }
@@ -1339,6 +1542,11 @@ impl UnityState {
                     }
                 }
 
+                if st == ButtonState::Pressed {
+                    // Clicking while Alt is held cancels bare Alt-tap HUD trigger
+                    self.alt_l_pressed_alone = false;
+                }
+
                 if st == ButtonState::Pressed && btn == 0x110 && !self.host_unity_mode && !self.greeter_mode {
                     let (px, py) = (self.pointer_pos.x, self.pointer_pos.y);
 
@@ -1376,6 +1584,16 @@ impl UnityState {
                     if self.ui.open_menu != IndicatorMenu::None {
                         self.ui.open_menu = IndicatorMenu::None;
                         self.ui.cc_page = CcPage::Main;
+                        self.overlay_dirty = true;
+                        self.update_pointer(px, py, time);
+                        return;
+                    }
+                    // Dismiss open Global Menu dropdown if clicking outside
+                    if self.ui.open_appmenu_idx.is_some() {
+                        self.ui.open_appmenu_idx = None;
+                        self.ui.open_appmenu_sub_idx = None;
+                        self.ui.hovered_appmenu_item = None;
+                        self.ui.hovered_appmenu_sub_item = None;
                         self.overlay_dirty = true;
                         self.update_pointer(px, py, time);
                         return;
@@ -1421,6 +1639,7 @@ impl UnityState {
                         || self.ui.hud_open
                         || self.ui.expo_open
                         || self.ui.open_menu != IndicatorMenu::None
+                        || self.ui.open_appmenu_idx.is_some()
                     {
                         None
                     } else {
@@ -1726,9 +1945,79 @@ impl UnityState {
             self.overlay_dirty = true;
         }
 
+        // Update Top Panel Global Menu hover & seamless dropdown switching (File -> Edit -> View!)
+        let mut next_gtop = None;
+        for &(gx, gy, gw, gh, tidx) in &self.ui.global_menu_rects {
+            if x >= gx as f64 && x <= (gx + gw) as f64 && y >= gy as f64 && y <= (gy + gh) as f64 {
+                next_gtop = Some(tidx);
+                break;
+            }
+        }
+        if next_gtop != self.ui.hovered_appmenu_top {
+            self.ui.hovered_appmenu_top = next_gtop;
+            if let Some(new_idx) = next_gtop {
+                if self.ui.open_appmenu_idx.is_some() && self.ui.open_appmenu_idx != Some(new_idx) {
+                    self.ui.open_appmenu_idx = Some(new_idx);
+                    self.ui.open_appmenu_sub_idx = None;
+                    self.ui.hovered_appmenu_item = None;
+                    self.ui.hovered_appmenu_sub_item = None;
+                }
+            }
+            self.overlay_dirty = true;
+        }
+
+        // Update Global Menu dropdown item & cascading submenu hover
+        if self.ui.open_appmenu_idx.is_some() {
+            let mut next_item = None;
+            let mut next_sub_open = self.ui.open_appmenu_sub_idx;
+            for &(ix, iy, iw, ih, iidx, has_sub) in &self.ui.appmenu_item_rects {
+                if x >= ix as f64 && x <= (ix + iw) as f64 && y >= iy as f64 && y <= (iy + ih) as f64 {
+                    next_item = Some(iidx);
+                    next_sub_open = if has_sub { Some(iidx) } else { None };
+                    break;
+                }
+            }
+            let mut next_sub_item = None;
+            for &(sx, sy, sw, sh, sidx) in &self.ui.appmenu_sub_rects {
+                if x >= sx as f64 && x <= (sx + sw) as f64 && y >= sy as f64 && y <= (sy + sh) as f64 {
+                    next_sub_item = Some(sidx);
+                    break;
+                }
+            }
+            if next_item != self.ui.hovered_appmenu_item
+                || next_sub_open != self.ui.open_appmenu_sub_idx
+                || next_sub_item != self.ui.hovered_appmenu_sub_item
+            {
+                self.ui.hovered_appmenu_item = next_item;
+                if next_item.is_some() {
+                    self.ui.open_appmenu_sub_idx = next_sub_open;
+                }
+                self.ui.hovered_appmenu_sub_item = next_sub_item;
+                self.overlay_dirty = true;
+            }
+        }
+
+        // Update HUD hover selection
+        if self.ui.hud_open {
+            for &(rx, ry, rw, rh, idx) in &self.ui.hud_row_rects {
+                if x >= rx as f64 && x <= (rx + rw) as f64 && y >= ry as f64 && y <= (ry + rh) as f64 {
+                    if self.ui.hud_selected_idx != idx {
+                        self.ui.hud_selected_idx = idx;
+                        self.overlay_dirty = true;
+                    }
+                    break;
+                }
+            }
+        }
+
         // Forward pointer motion to focused Wayland client surface under cursor
         let serial = SERIAL_COUNTER.next_serial();
-        let under = if self.ui.dash_open || self.ui.hud_open || self.ui.expo_open || self.ui.open_menu != IndicatorMenu::None {
+        let under = if self.ui.dash_open
+            || self.ui.hud_open
+            || self.ui.expo_open
+            || self.ui.open_menu != IndicatorMenu::None
+            || self.ui.open_appmenu_idx.is_some()
+        {
             None
         } else {
             self.surface_under(self.pointer_pos)
@@ -2024,11 +2313,39 @@ impl UnityState {
                     uri.replace('\'', "'\\''")
                 ));
             }
+            UiHitAction::GlobalMenuTop(idx) => {
+                self.ui.open_menu = IndicatorMenu::None;
+                self.ui.dash_open = false;
+                self.ui.hud_open = false;
+                self.ui.expo_open = false;
+                self.ui.open_appmenu_sub_idx = None;
+                self.ui.hovered_appmenu_item = None;
+                self.ui.hovered_appmenu_sub_item = None;
+                self.ui.open_appmenu_idx = if self.ui.open_appmenu_idx == Some(idx) {
+                    None
+                } else {
+                    Some(idx)
+                };
+                self.overlay_dirty = true;
+            }
+            UiHitAction::GlobalMenuSub(sub_idx) => {
+                self.ui.open_appmenu_sub_idx = Some(sub_idx);
+                self.overlay_dirty = true;
+            }
+            UiHitAction::GlobalMenuItem(target) => {
+                self.ui.open_appmenu_idx = None;
+                self.ui.open_appmenu_sub_idx = None;
+                self.ui.hovered_appmenu_item = None;
+                self.ui.hovered_appmenu_sub_item = None;
+                self.overlay_dirty = true;
+                self.execute_menu_target(target);
+            }
             UiHitAction::OpenCommand(cmd) => {
                 if self.ui.dash_open {
                     self.toggle_dash();
                 }
                 self.ui.open_menu = IndicatorMenu::None;
+                self.ui.open_appmenu_idx = None;
                 spawn_detached(&cmd);
                 self.overlay_dirty = true;
             }
@@ -2036,13 +2353,14 @@ impl UnityState {
                 self.show_desktop = !self.show_desktop;
                 self.ui.show_desktop_active = self.show_desktop;
                 self.ui.open_menu = IndicatorMenu::None;
+                self.ui.open_appmenu_idx = None;
                 self.overlay_dirty = true;
             }
             UiHitAction::HudItem(idx) => {
-                if let Some((_, cmd)) = self.ui.hud_items.get(idx).cloned() {
+                if let Some(item) = self.ui.hud_matches.get(idx).cloned() {
                     self.ui.hud_open = false;
-                    self.execute_command_or_logout(&cmd);
                     self.overlay_dirty = true;
+                    self.execute_menu_target(item.invoke);
                 }
             }
             UiHitAction::ExpoDesktop(d) => {

@@ -7,12 +7,14 @@
 //!   unite --nested                         -> Nested Winit Wayland window
 //!   unite --render-preview PNG [--dash] [--metro] [--dock] [--right] [--bottom-panel] [--menu]
 
+mod appmenu;
 mod assets;
 mod drm_backend;
 mod state;
 mod ui;
 mod winit_backend;
 
+use appmenu::{search_hud_items, AppMenuItem, AppMenuTree, MenuInvokeTarget};
 use assets::{
     running_comm_set, scan_audio_sinks, scan_bt_devices, scan_wifi_networks, LauncherPos, PanelPos,
     ScopeItem, UnityAssets,
@@ -24,9 +26,103 @@ use ui::{
     IndicatorMenu, UiShellState, BORDER_W, TITLEBAR_H,
 };
 
+fn sample_app_menu() -> AppMenuTree {
+    let mk = |lbl: &str, acc: &str| AppMenuItem {
+        label: lbl.into(),
+        accel: acc.into(),
+        enabled: true,
+        is_separator: false,
+        children: Vec::new(),
+        invoke: MenuInvokeTarget::WmAction("noop".into()),
+    };
+    let sep = || AppMenuItem {
+        label: String::new(),
+        accel: String::new(),
+        enabled: false,
+        is_separator: true,
+        children: Vec::new(),
+        invoke: MenuInvokeTarget::None,
+    };
+    AppMenuTree {
+        pid: 0,
+        app_id: "org.unity78.Files".into(),
+        app_title: "Files".into(),
+        top_menus: vec![
+            AppMenuItem {
+                label: "File".into(),
+                accel: String::new(),
+                enabled: true,
+                is_separator: false,
+                children: vec![
+                    mk("New Window", "Ctrl+N"),
+                    mk("New Tab", "Ctrl+T"),
+                    mk("New Folder", "Ctrl+Shift+N"),
+                    sep(),
+                    mk("Open Terminal Here", "F4"),
+                    mk("Properties", "Alt+Return"),
+                    sep(),
+                    mk("Close Window", "Ctrl+Q"),
+                ],
+                invoke: MenuInvokeTarget::None,
+            },
+            AppMenuItem {
+                label: "Edit".into(),
+                accel: String::new(),
+                enabled: true,
+                is_separator: false,
+                children: vec![
+                    mk("Cut", "Ctrl+X"),
+                    mk("Copy", "Ctrl+C"),
+                    mk("Paste", "Ctrl+V"),
+                    sep(),
+                    mk("Select All", "Ctrl+A"),
+                    mk("Preferences", "Ctrl+,"),
+                ],
+                invoke: MenuInvokeTarget::None,
+            },
+            AppMenuItem {
+                label: "View".into(),
+                accel: String::new(),
+                enabled: true,
+                is_separator: false,
+                children: vec![
+                    mk("Show Hidden Files", "Ctrl+H"),
+                    mk("Zoom In", "Ctrl++"),
+                    mk("Zoom Out", "Ctrl+-"),
+                    sep(),
+                    mk("Toggle Fullscreen", "F11"),
+                ],
+                invoke: MenuInvokeTarget::None,
+            },
+            AppMenuItem {
+                label: "Go".into(),
+                accel: String::new(),
+                enabled: true,
+                is_separator: false,
+                children: vec![
+                    mk("Home", "Alt+Home"),
+                    mk("Back", "Alt+Left"),
+                    mk("Forward", "Alt+Right"),
+                ],
+                invoke: MenuInvokeTarget::None,
+            },
+            AppMenuItem {
+                label: "Help".into(),
+                accel: String::new(),
+                enabled: true,
+                is_separator: false,
+                children: vec![mk("About Files", "")],
+                invoke: MenuInvokeTarget::None,
+            },
+        ],
+    }
+}
+
 fn render_preview_png(
     out_path: &str,
     show_dash: bool,
+    show_hud: bool,
+    show_global_menu: bool,
     show_cc: bool,
     cc_page: CcPage,
     show_nc: bool,
@@ -48,9 +144,23 @@ fn render_preview_png(
     }
     let mut ui_state = UiShellState::default();
     ui_state.running_bins = running_comm_set();
-    ui_state.active_title = "System Settings".to_string();
+    ui_state.active_title = if show_hud || show_global_menu { "Files".to_string() } else { "System Settings".to_string() };
+    ui_state.active_app_icon = "system-file-manager".to_string();
     ui_state.dash_open = show_dash;
     ui_state.dash_maximized = dash_max;
+    if show_hud || show_global_menu {
+        ui_state.app_menu = sample_app_menu();
+    }
+    if show_global_menu {
+        ui_state.open_appmenu_idx = Some(0);
+        ui_state.hovered_appmenu_item = Some(2);
+    }
+    if show_hud {
+        ui_state.hud_open = true;
+        ui_state.hud_query = "new".to_string();
+        ui_state.hud_matches = search_hud_items(&ui_state.app_menu, true, &ui_state.hud_query);
+        ui_state.hud_selected_idx = 0;
+    }
     if show_cc {
         ui_state.open_menu = IndicatorMenu::ControlCenter;
         ui_state.cc_page = cc_page;
@@ -138,6 +248,8 @@ fn main() -> anyhow::Result<()> {
     if let Some(pos) = args.iter().position(|a| a == "--render-preview") {
         let out = args.get(pos + 1).map(|s| s.as_str()).unwrap_or("/tmp/unite_preview.png");
         let dash = args.iter().any(|a| a == "--dash");
+        let hud = args.iter().any(|a| a == "--hud");
+        let gmenu = args.iter().any(|a| a == "--global-menu");
         let cc_wifi = args.iter().any(|a| a == "--cc-wifi");
         let cc_bt = args.iter().any(|a| a == "--cc-bt");
         let cc_audio = args.iter().any(|a| a == "--cc-audio");
@@ -156,7 +268,7 @@ fn main() -> anyhow::Result<()> {
         let dock = args.iter().any(|a| a == "--dock");
         let right = args.iter().any(|a| a == "--right");
         let bottom_panel = args.iter().any(|a| a == "--bottom-panel");
-        return render_preview_png(out, dash, show_cc, cc_page, show_nc, dash_max, dock, right, bottom_panel);
+        return render_preview_png(out, dash, hud, gmenu, show_cc, cc_page, show_nc, dash_max, dock, right, bottom_panel);
     }
 
     let greeter_cmd = args

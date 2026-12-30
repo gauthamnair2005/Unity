@@ -9,6 +9,7 @@
 //!   - 1:1 Pure Classic Unity 7.8 / 7.5 Dash (windowed by default, fullscreen ONLY when Dash Maximize
 //!     toggle selected, scrollable grid, ALL 13 Scopes & Lenses, bottom Lens bar with active pip, Split Preview)
 
+use crate::appmenu::{AppMenuItem, AppMenuTree, HudMatch, MenuInvokeTarget};
 use crate::assets::{
     read_battery, DashSection, LauncherPos, LauncherTile, PanelPos, ScopeItem, ShellPrefs,
     TileKind, UnityAssets,
@@ -110,6 +111,10 @@ pub enum UiHitAction {
     DashPreviewBack,
     DashPreviewOpen(String),
     DashPreviewPlay(String),
+    // Panel Global Menu (1:1 Unity 7 AppMenu)
+    GlobalMenuTop(usize),
+    GlobalMenuItem(MenuInvokeTarget),
+    GlobalMenuSub(usize),
     // General
     OpenCommand(String),
     PeekDesktop,
@@ -137,6 +142,8 @@ impl HitRect {
 
 pub struct UiShellState {
     pub active_title: String,
+    pub active_app_id: String,
+    pub active_app_icon: String,
     pub active_window_maximized: bool,
     pub show_desktop_active: bool,
     pub hovered_launcher_idx: Option<i32>,
@@ -144,6 +151,16 @@ pub struct UiShellState {
     pub cc_page: CcPage,
     pub cc_brightness_rect: Option<(i32, i32, i32, i32)>,
     pub cc_volume_rect: Option<(i32, i32, i32, i32)>,
+    // Unity 7 Global Menu (Top Panel AppMenu)
+    pub app_menu: AppMenuTree,
+    pub open_appmenu_idx: Option<usize>,
+    pub open_appmenu_sub_idx: Option<usize>,
+    pub hovered_appmenu_top: Option<usize>,
+    pub hovered_appmenu_item: Option<usize>,
+    pub hovered_appmenu_sub_item: Option<usize>,
+    pub global_menu_rects: Vec<(i32, i32, i32, i32, usize)>,
+    pub appmenu_item_rects: Vec<(i32, i32, i32, i32, usize, bool)>,
+    pub appmenu_sub_rects: Vec<(i32, i32, i32, i32, usize)>,
     pub cal_year: i32,
     pub cal_month: u32,
     pub dash_open: bool,
@@ -155,9 +172,12 @@ pub struct UiShellState {
     pub dash_preview: Option<(String, ScopeItem, String)>,
     pub dash_scroll_y: i32,
     pub dash_max_scroll_y: i32,
+    // Authentic Canonical Unity 7 HUD (part of Launcher/Shell, searches live AppMenu!)
     pub hud_open: bool,
     pub hud_query: String,
-    pub hud_items: Vec<(String, String)>,
+    pub hud_matches: Vec<HudMatch>,
+    pub hud_selected_idx: usize,
+    pub hud_row_rects: Vec<(i32, i32, i32, i32, usize)>,
     pub expo_open: bool,
     pub current_desktop: usize,
     pub desktops_count: usize,
@@ -170,6 +190,8 @@ impl Default for UiShellState {
         let today = Local::now().date_naive();
         Self {
             active_title: "Unity 7.8 Desktop".to_string(),
+            active_app_id: String::new(),
+            active_app_icon: String::new(),
             active_window_maximized: false,
             show_desktop_active: false,
             hovered_launcher_idx: None,
@@ -177,6 +199,15 @@ impl Default for UiShellState {
             cc_page: CcPage::Main,
             cc_brightness_rect: None,
             cc_volume_rect: None,
+            app_menu: AppMenuTree::default(),
+            open_appmenu_idx: None,
+            open_appmenu_sub_idx: None,
+            hovered_appmenu_top: None,
+            hovered_appmenu_item: None,
+            hovered_appmenu_sub_item: None,
+            global_menu_rects: Vec::new(),
+            appmenu_item_rects: Vec::new(),
+            appmenu_sub_rects: Vec::new(),
             cal_year: today.year(),
             cal_month: today.month(),
             dash_open: false,
@@ -190,7 +221,9 @@ impl Default for UiShellState {
             dash_max_scroll_y: 0,
             hud_open: false,
             hud_query: String::new(),
-            hud_items: Vec::new(),
+            hud_matches: Vec::new(),
+            hud_selected_idx: 0,
+            hud_row_rects: Vec::new(),
             expo_open: false,
             current_desktop: 0,
             desktops_count: 4,
@@ -534,6 +567,10 @@ pub fn render_shell_overlay(
     h: i32,
 ) -> anyhow::Result<Vec<u8>> {
     ui.hit_rects.clear();
+    ui.global_menu_rects.clear();
+    ui.appmenu_item_rects.clear();
+    ui.appmenu_sub_rects.clear();
+    ui.hud_row_rects.clear();
     let mut surf = ImageSurface::create(Format::ARgb32, w, h)?;
     {
         let cr = Context::new(&surf)?;
@@ -630,19 +667,77 @@ pub fn render_shell_overlay(
 
         let title_display = if ui.dash_open {
             "Dash"
+        } else if ui.hud_open {
+            "HUD"
         } else {
             &ui.active_title
         };
-        draw_text(
+        let max_title_w = if !ui.dash_open && !ui.hud_open && !ui.app_menu.top_menus.is_empty() {
+            190
+        } else {
+            320
+        };
+        let (title_w, _) = draw_text(
             &cr,
             title_display,
             "Ubuntu Bold 10",
             left_x as f64,
             (panel_y + 4) as f64,
-            Some(320),
+            Some(max_title_w),
             (0.96, 0.96, 0.96, 0.96),
             false,
         );
+
+        // Unity 7 Global Menu Bar right inside Top Panel (for active app's exported D-Bus menus!)
+        if !ui.dash_open && !ui.hud_open && !ui.app_menu.top_menus.is_empty() {
+            let mut mx = left_x + title_w.min(max_title_w) + 12;
+            let right_limit = w - 340;
+            // Subtle vertical separator between Active App Title and Global Menu
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.22);
+            cr.rectangle((mx - 6) as f64, (panel_y + 6) as f64, 1.0, (PANEL_H - 12) as f64);
+            cr.fill()?;
+
+            for (idx, top_menu) in ui.app_menu.top_menus.iter().enumerate() {
+                let lay = pangocairo::functions::create_layout(&cr);
+                lay.set_font_description(Some(&FontDescription::from_string("Ubuntu 9.5")));
+                lay.set_text(&top_menu.label);
+                let (mw, _) = lay.pixel_size();
+                let pill_w = mw + 16;
+                if mx + pill_w > right_limit {
+                    break;
+                }
+                let is_open = ui.open_appmenu_idx == Some(idx);
+                let is_hov = ui.hovered_appmenu_top == Some(idx);
+                if is_open {
+                    draw_rounded_rect(&cr, mx as f64, (panel_y + 2) as f64, pill_w as f64, (PANEL_H - 4) as f64, 4.0);
+                    cr.set_source_rgba(ar, ag, ab, 0.88);
+                    cr.fill()?;
+                } else if is_hov {
+                    draw_rounded_rect(&cr, mx as f64, (panel_y + 2) as f64, pill_w as f64, (PANEL_H - 4) as f64, 4.0);
+                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.14);
+                    cr.fill()?;
+                }
+                draw_text(
+                    &cr,
+                    &top_menu.label,
+                    "Ubuntu 9.5",
+                    (mx + 8) as f64,
+                    (panel_y + 4) as f64,
+                    Some(mw + 4),
+                    (1.0, 1.0, 1.0, if is_open || is_hov { 1.0 } else { 0.88 }),
+                    false,
+                );
+                ui.global_menu_rects.push((mx, panel_y, pill_w, PANEL_H, idx));
+                ui.hit_rects.push(HitRect {
+                    x: mx,
+                    y: panel_y,
+                    w: pill_w,
+                    h: PANEL_H,
+                    action: UiHitAction::GlobalMenuTop(idx),
+                });
+                mx += pill_w + 2;
+            }
+        }
 
         // Right-to-left: EXACT 1:1 Unity 7.8 Panel Shell (Peek | Date+Time+Notif | Control Center Pill | Weather Pill)
         let mut rx = w;
@@ -943,23 +1038,26 @@ pub fn render_shell_overlay(
         }
 
         // ============================================================
-        // 3. 1:1 FROSTED CHAMELEON CONTROL CENTER & NOTIFICATION CENTER
+        // 3. 1:1 FROSTED CHAMELEON CONTROL CENTER, NOTIFICATION CENTER & GLOBAL MENU DROPDOWN
         // ============================================================
         match ui.open_menu {
             IndicatorMenu::ControlCenter => render_control_center(&cr, assets, ui, w, h)?,
             IndicatorMenu::NotificationCenter => render_notification_center(&cr, assets, ui, w, h)?,
             IndicatorMenu::None => {}
         }
+        if ui.open_appmenu_idx.is_some() && !ui.dash_open && !ui.hud_open {
+            render_global_menu_dropdown(&cr, assets, ui, w, h)?;
+        }
 
         // ============================================================
-        // 4. FROSTED UNITY 7.8 DASH (Classic AND Windows 7 Media Center!)
+        // 4. PURE CLASSIC UNITY 7.8 / 7.5 DASH (ALL 13 SCOPES & LENSES!)
         // ============================================================
         if ui.dash_open {
             render_dash(&cr, assets, ui, w, h)?;
         }
 
         // ============================================================
-        // 5. CLASSIC UNITY 7 HUD
+        // 5. AUTHENTIC CANONICAL UNITY 7 HUD (PART OF LAUNCHER & PANEL!)
         // ============================================================
         if ui.hud_open {
             render_hud(&cr, assets, ui, w, h)?;
@@ -2012,16 +2110,230 @@ fn render_dash(
     Ok(())
 }
 
-fn render_hud(
+/// Draws a single Global Menu dropdown list (used for top-level dropdown & nested submenus).
+fn render_menu_list_panel(
+    cr: &Context,
+    assets: &UnityAssets,
+    items: &[AppMenuItem],
+    mx: i32,
+    my: i32,
+    screen_w: i32,
+    screen_h: i32,
+    hovered_idx: Option<usize>,
+    open_sub_idx: Option<usize>,
+    is_submenu: bool,
+    ui_hit_rects: &mut Vec<HitRect>,
+    out_item_rects: &mut Vec<(i32, i32, i32, i32, usize, bool)>,
+    out_sub_rects: &mut Vec<(i32, i32, i32, i32, usize)>,
+) -> cairo::Result<Option<(i32, i32, usize)>> {
+    let (ar, ag, ab) = assets.prefs.accent_rgb;
+    let mut max_lbl = 160i32;
+    let mut max_acc = 0i32;
+    for it in items {
+        if it.is_separator {
+            continue;
+        }
+        let lay = pangocairo::functions::create_layout(cr);
+        lay.set_font_description(Some(&FontDescription::from_string("Ubuntu 9.5")));
+        lay.set_text(&it.label);
+        let (lw, _) = lay.pixel_size();
+        if lw > max_lbl {
+            max_lbl = lw;
+        }
+        if !it.accel.is_empty() {
+            lay.set_font_description(Some(&FontDescription::from_string("Ubuntu 8.5")));
+            lay.set_text(&it.accel);
+            let (aw, _) = lay.pixel_size();
+            if aw > max_acc {
+                max_acc = aw;
+            }
+        }
+    }
+    let pw = (max_lbl + max_acc + 54).clamp(210, 360);
+    let mut ph = 12i32;
+    for it in items {
+        ph += if it.is_separator { 9 } else { 28 };
+    }
+    let ph = ph.min(screen_h - PANEL_H - 24).max(40);
+    let px = mx.clamp(4, (screen_w - pw - 4).max(4));
+    let py = my.clamp(4, (screen_h - ph - 4).max(4));
+
+    paint_chameleon_glass_panel(cr, assets, px as f64, py as f64, pw as f64, ph as f64, 7.0, 0.94)?;
+
+    let mut cy = py + 6;
+    let mut child_anchor: Option<(i32, i32, usize)> = None;
+    for (idx, it) in items.iter().enumerate() {
+        if it.is_separator {
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.14);
+            cr.rectangle((px + 10) as f64, (cy + 4) as f64, (pw - 20) as f64, 1.0);
+            cr.fill()?;
+            cy += 9;
+            continue;
+        }
+        if cy + 28 > py + ph - 4 {
+            break;
+        }
+        let has_sub = !it.children.is_empty();
+        let is_hov = hovered_idx == Some(idx) || open_sub_idx == Some(idx);
+        if is_hov && it.enabled {
+            draw_rounded_rect(cr, (px + 5) as f64, cy as f64, (pw - 10) as f64, 26.0, 4.0);
+            cr.set_source_rgba(ar, ag, ab, 0.84);
+            cr.fill()?;
+        }
+        let alpha = if !it.enabled { 0.38 } else if is_hov { 1.0 } else { 0.92 };
+        draw_text(
+            cr,
+            &it.label,
+            "Ubuntu 9.5",
+            (px + 14) as f64,
+            (cy + 4) as f64,
+            Some(pw - max_acc - 38),
+            (1.0, 1.0, 1.0, alpha),
+            false,
+        );
+        if has_sub {
+            draw_text(
+                cr,
+                "›",
+                "Ubuntu Bold 10",
+                (px + pw - 22) as f64,
+                (cy + 3) as f64,
+                Some(16),
+                (1.0, 1.0, 1.0, alpha),
+                true,
+            );
+            if open_sub_idx == Some(idx) {
+                let sub_x = if px + pw + 220 < screen_w { px + pw - 4 } else { (px - 220).max(4) };
+                child_anchor = Some((sub_x, cy - 6, idx));
+            }
+        } else if !it.accel.is_empty() {
+            draw_text(
+                cr,
+                &it.accel,
+                "Ubuntu 8.5",
+                (px + pw - max_acc - 16) as f64,
+                (cy + 6) as f64,
+                Some(max_acc + 6),
+                (1.0, 1.0, 1.0, if is_hov { 0.92 } else { 0.56 }),
+                false,
+            );
+        }
+
+        if is_submenu {
+            out_sub_rects.push((px + 5, cy, pw - 10, 26, idx));
+        } else {
+            out_item_rects.push((px + 5, cy, pw - 10, 26, idx, has_sub));
+        }
+
+        if it.enabled {
+            let act = if has_sub && !is_submenu {
+                UiHitAction::GlobalMenuSub(idx)
+            } else {
+                UiHitAction::GlobalMenuItem(it.invoke.clone())
+            };
+            ui_hit_rects.push(HitRect {
+                x: px + 5,
+                y: cy,
+                w: pw - 10,
+                h: 26,
+                action: act,
+            });
+        }
+        cy += 28;
+    }
+
+    Ok(child_anchor)
+}
+
+fn render_global_menu_dropdown(
     cr: &Context,
     assets: &UnityAssets,
     ui: &mut UiShellState,
     screen_w: i32,
     screen_h: i32,
 ) -> cairo::Result<()> {
+    let Some(top_idx) = ui.open_appmenu_idx else { return Ok(()) };
+    let Some(top_menu) = ui.app_menu.top_menus.get(top_idx).cloned() else { return Ok(()) };
+    if top_menu.children.is_empty() {
+        return Ok(());
+    }
+    let anchor_x = ui
+        .global_menu_rects
+        .iter()
+        .find(|(_, _, _, _, i)| *i == top_idx)
+        .map(|(x, _, _, _, _)| *x)
+        .unwrap_or(100);
+    let anchor_y = match assets.prefs.panel_pos {
+        PanelPos::Top => PANEL_H + 2,
+        PanelPos::Bottom => (screen_h - PANEL_H - (top_menu.children.len() as i32) * 28 - 20).max(8),
+    };
+
+    let mut hit_rects_tmp = Vec::new();
+    let mut item_rects_tmp = Vec::new();
+    let mut sub_rects_tmp = Vec::new();
+    let child_anchor = render_menu_list_panel(
+        cr,
+        assets,
+        &top_menu.children,
+        anchor_x,
+        anchor_y,
+        screen_w,
+        screen_h,
+        ui.hovered_appmenu_item,
+        ui.open_appmenu_sub_idx,
+        false,
+        &mut hit_rects_tmp,
+        &mut item_rects_tmp,
+        &mut sub_rects_tmp,
+    )?;
+
+    if let Some((sx, sy, sidx)) = child_anchor {
+        if let Some(sub_item) = top_menu.children.get(sidx) {
+            if !sub_item.children.is_empty() {
+                let _ = render_menu_list_panel(
+                    cr,
+                    assets,
+                    &sub_item.children,
+                    sx,
+                    sy,
+                    screen_w,
+                    screen_h,
+                    ui.hovered_appmenu_sub_item,
+                    None,
+                    true,
+                    &mut hit_rects_tmp,
+                    &mut item_rects_tmp,
+                    &mut sub_rects_tmp,
+                )?;
+            }
+        }
+    }
+
+    ui.hit_rects.extend(hit_rects_tmp);
+    ui.appmenu_item_rects = item_rects_tmp;
+    ui.appmenu_sub_rects = sub_rects_tmp;
+    Ok(())
+}
+
+/// Authentic Canonical Unity 7 HUD — 100% part of the Launcher & Top Panel (ZERO separate window!).
+/// Morphs the Launcher's top BFB tile into the active app's icon with a luminous bridge right into
+/// the docked Chameleon Glass HUD search bar, live-searching the focused app's real Global Menu!
+fn render_hud(
+    cr: &Context,
+    assets: &mut UnityAssets,
+    ui: &mut UiShellState,
+    screen_w: i32,
+    screen_h: i32,
+) -> cairo::Result<()> {
     let (wx, wy, ww, wh) = work_area(&assets.prefs, screen_w, screen_h);
-    let hw = 540;
-    let hh = 64 + (ui.hud_items.len().min(6) as i32) * 32;
+    let (ar, ag, ab) = assets.prefs.accent_rgb;
+    let (cr_r, cr_g, cr_b) = assets.chameleon;
+
+    let n_rows = ui.hud_matches.len().min(7) as i32;
+    let row_h = 34;
+    let hw = ((ww as f64) * 0.62).round().clamp(540.0, 820.0) as i32;
+    let hh = 68 + n_rows * row_h + if n_rows == 0 { 36 } else { 10 };
+
     let hx = match assets.prefs.launcher_pos {
         LauncherPos::Right => wx + ww - hw,
         _ => wx,
@@ -2030,19 +2342,130 @@ fn render_hud(
         PanelPos::Top => wy,
         PanelPos::Bottom => wy + wh - hh,
     };
-    let (ar, ag, ab) = assets.prefs.accent_rgb;
 
-    paint_chameleon_glass_panel(cr, assets, hx as f64, hy as f64, hw as f64, hh as f64, 8.0, 0.92)?;
+    // 1. Canonical Unity 7 Launcher BFB Integration:
+    //    Morph the top BFB slot on the Launcher into the focused application's icon
+    //    with a seamless Chameleon Glass bridge connecting straight into the HUD!
+    if assets.prefs.launcher_pos == LauncherPos::Left && !assets.prefs.launcher_dock_mode {
+        let bx = 6.0;
+        let by = (wy + 6) as f64;
+        // Seamless Chameleon bridge from Launcher right edge into HUD
+        cr.set_source_rgba(cr_r * 0.90, cr_g * 0.90, cr_b * 0.90, 0.94);
+        cr.rectangle(0.0, wy as f64, LAUNCHER_W as f64 + 4.0, 66.0);
+        cr.fill()?;
+        // Glowing Canonical HUD app-icon tile on Launcher's BFB slot
+        draw_rounded_rect(cr, bx, by, 54.0, 54.0, 8.0);
+        cr.set_source_rgba(ar, ag, ab, 0.42);
+        cr.fill_preserve()?;
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.65);
+        cr.set_line_width(1.4);
+        cr.stroke()?;
+        // Draw focused app's real icon (fallback to OS BFB icon)
+        let icon_name = ui.active_app_icon.clone();
+        if !icon_name.is_empty() {
+            if let Some(ic) = assets.get_icon_or_file(&icon_name, 38) {
+                let iw = ic.width() as f64;
+                let ih = ic.height() as f64;
+                cr.set_source_surface(ic, bx + (54.0 - iw) / 2.0, by + (54.0 - ih) / 2.0)?;
+                cr.paint()?;
+            }
+        } else if let Some(tile) = assets.launcher_tiles.first() {
+            if let Some(ref ic) = tile.icon {
+                let iw = ic.width() as f64;
+                let ih = ic.height() as f64;
+                cr.set_source_surface(ic, bx + (54.0 - iw) / 2.0, by + (54.0 - ih) / 2.0)?;
+                cr.paint()?;
+            }
+        }
+        // Subtle Canonical pointer notch bridging tile into HUD bar
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.85);
+        cr.move_to(LAUNCHER_W as f64 - 6.0, by + 27.0);
+        cr.line_to(LAUNCHER_W as f64 + 1.0, by + 21.0);
+        cr.line_to(LAUNCHER_W as f64 + 1.0, by + 33.0);
+        cr.close_path();
+        cr.fill()?;
+    }
 
-    draw_rounded_rect(cr, (hx + 12) as f64, (hy + 12) as f64, (hw - 24) as f64, 36.0, 5.0);
-    cr.set_source_rgba(0.0, 0.0, 0.0, 0.35);
-    cr.fill_preserve()?;
-    cr.set_source_rgba(1.0, 1.0, 1.0, 0.45);
+    // 2. Docked Frosted Chameleon Glass HUD Body (flush against Panel & Launcher!)
+    cr.save()?;
+    // Drop shadow
+    cr.set_source_rgba(0.0, 0.0, 0.0, 0.44);
+    draw_rounded_rect(cr, (hx + 2) as f64, (hy + 4) as f64, hw as f64, hh as f64, 8.0);
+    cr.fill()?;
+
+    // Clipped Chameleon Frosted Glass body (flush top-left, rounded outer bottom corner)
+    let r = 8.0;
+    cr.new_sub_path();
+    cr.move_to(hx as f64, hy as f64);
+    cr.line_to((hx + hw) as f64, hy as f64);
+    cr.line_to((hx + hw) as f64, (hy + hh) as f64 - r);
+    cr.arc((hx + hw) as f64 - r, (hy + hh) as f64 - r, r, 0.0, PI / 2.0);
+    cr.line_to(hx as f64, (hy + hh) as f64);
+    cr.close_path();
+    cr.clip_preserve();
+    cr.set_source_rgba(cr_r * 0.90, cr_g * 0.90, cr_b * 0.90, 0.94);
+    cr.fill()?;
+    if let Some(ref sheen) = assets.dash_sheen {
+        cr.set_source_surface(sheen, hx as f64, hy as f64)?;
+        cr.paint_with_alpha(0.34)?;
+    }
+    cr.restore()?;
+
+    // Crisp outer rim
+    cr.new_sub_path();
+    cr.move_to(hx as f64, hy as f64);
+    cr.line_to((hx + hw) as f64, hy as f64);
+    cr.line_to((hx + hw) as f64, (hy + hh) as f64 - r);
+    cr.arc((hx + hw) as f64 - r, (hy + hh) as f64 - r, r, 0.0, PI / 2.0);
+    cr.line_to(hx as f64, (hy + hh) as f64);
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.22);
+    cr.set_line_width(1.0);
     cr.stroke()?;
+
+    // 3. Classic Unity HUD Search Box
+    let sbx = hx + 14;
+    let sby = hy + 12;
+    let sbw = hw - 28;
+    let sbh = 40;
+    draw_rounded_rect(cr, sbx as f64, sby as f64, sbw as f64, sbh as f64, 5.0);
+    cr.set_source_rgba(0.0, 0.0, 0.0, 0.34);
+    cr.fill_preserve()?;
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.42);
+    cr.set_line_width(1.0);
+    cr.stroke()?;
+
     if let Some(ref mag) = assets.search_magnify {
-        cr.set_source_surface(mag, (hx + 20) as f64, (hy + 20) as f64)?;
+        cr.set_source_surface(mag, (sbx + 10) as f64, (sby + 10) as f64)?;
         cr.paint()?;
     }
+
+    // Active app badge inside search bar right side
+    let app_menu_count: usize = ui
+        .app_menu
+        .top_menus
+        .iter()
+        .map(|m| m.children.iter().filter(|c| !c.is_separator).count())
+        .sum();
+    let badge_txt = if app_menu_count > 0 {
+        format!("{} • {} menus", ui.active_title, app_menu_count)
+    } else {
+        ui.active_title.clone()
+    };
+    let badge_w = 170;
+    draw_rounded_rect(cr, (sbx + sbw - badge_w - 8) as f64, (sby + 8) as f64, badge_w as f64, 24.0, 12.0);
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.10);
+    cr.fill()?;
+    draw_text(
+        cr,
+        &badge_txt,
+        "Ubuntu 8.5",
+        (sbx + sbw - badge_w - 4) as f64,
+        (sby + 13) as f64,
+        Some(badge_w - 8),
+        (1.0, 1.0, 1.0, 0.78),
+        true,
+    );
+
     let prompt = if ui.hud_query.is_empty() {
         "Type your command".to_string()
     } else {
@@ -2051,24 +2474,106 @@ fn render_hud(
     draw_text(
         cr,
         &prompt,
-        "Ubuntu Light 13",
-        (hx + 48) as f64,
-        (hy + 19) as f64,
-        Some(hw - 70),
-        (1.0, 1.0, 1.0, if ui.hud_query.is_empty() { 0.55 } else { 1.0 }),
+        "Ubuntu Light 13.5",
+        (sbx + 38) as f64,
+        (sby + 9) as f64,
+        Some(sbw - badge_w - 58),
+        (1.0, 1.0, 1.0, if ui.hud_query.is_empty() { 0.52 } else { 1.0 }),
         false,
     );
 
-    let mut cy = hy + 56;
-    for (idx, (lbl, _)) in ui.hud_items.iter().take(6).enumerate() {
-        if idx == 0 {
-            draw_rounded_rect(cr, (hx + 10) as f64, cy as f64, (hw - 20) as f64, 30.0, 4.0);
-            cr.set_source_rgba(ar, ag, ab, 0.72);
-            cr.fill()?;
+    // 4. Fuzzy-Matched App Menu Results (Canonical Unity 7 Breadcrumb Style!)
+    let mut cy = hy + 62;
+    if ui.hud_matches.is_empty() {
+        draw_text(
+            cr,
+            "No matching menu commands",
+            "Ubuntu 10",
+            (hx + 20) as f64,
+            (cy + 6) as f64,
+            Some(hw - 40),
+            (1.0, 1.0, 1.0, 0.55),
+            false,
+        );
+    } else {
+        let sel = ui.hud_selected_idx.min(ui.hud_matches.len().saturating_sub(1));
+        for (idx, item) in ui.hud_matches.iter().take(7).enumerate() {
+            let is_sel = idx == sel;
+            if is_sel {
+                draw_rounded_rect(cr, (hx + 12) as f64, cy as f64, (hw - 24) as f64, (row_h - 2) as f64, 5.0);
+                cr.set_source_rgba(ar, ag, ab, 0.80);
+                cr.fill_preserve()?;
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.25);
+                cr.set_line_width(1.0);
+                cr.stroke()?;
+            }
+
+            // Two-tone Canonical Unity breadcrumb: dimmed "File › " + crisp bright "New Window"
+            let mut tx = hx + 22;
+            let right_reserve = if item.accel.is_empty() { 96 } else { 150 };
+            if !item.parent_path.is_empty() {
+                let ptxt = format!("{} › ", item.parent_path);
+                let (pw_px, _) = draw_text(
+                    cr,
+                    &ptxt,
+                    "Ubuntu 10",
+                    tx as f64,
+                    (cy + 7) as f64,
+                    Some((hw - right_reserve) / 2),
+                    (1.0, 1.0, 1.0, if is_sel { 0.86 } else { 0.58 }),
+                    false,
+                );
+                tx += pw_px;
+            }
+            draw_text(
+                cr,
+                &item.leaf_label,
+                if is_sel { "Ubuntu Bold 10.5" } else { "Ubuntu 10.5" },
+                tx as f64,
+                (cy + 6) as f64,
+                Some((hx + hw - right_reserve - tx).max(80)),
+                (1.0, 1.0, 1.0, if is_sel { 1.0 } else { 0.94 }),
+                false,
+            );
+
+            // Right-aligned keyboard shortcut pill (if present) or subtle source badge
+            if !item.accel.is_empty() {
+                draw_rounded_rect(cr, (hx + hw - 96) as f64, (cy + 6) as f64, 76.0, 20.0, 4.0);
+                cr.set_source_rgba(0.0, 0.0, 0.0, if is_sel { 0.28 } else { 0.20 });
+                cr.fill()?;
+                draw_text(
+                    cr,
+                    &item.accel,
+                    "Ubuntu 8.5",
+                    (hx + hw - 96) as f64,
+                    (cy + 9) as f64,
+                    Some(76),
+                    (1.0, 1.0, 1.0, 0.86),
+                    true,
+                );
+            } else {
+                draw_text(
+                    cr,
+                    &item.app_badge,
+                    "Ubuntu 8.5",
+                    (hx + hw - 104) as f64,
+                    (cy + 9) as f64,
+                    Some(84),
+                    (1.0, 1.0, 1.0, if is_sel { 0.78 } else { 0.44 }),
+                    true,
+                );
+            }
+
+            ui.hud_row_rects.push((hx + 12, cy, hw - 24, row_h - 2, idx));
+            ui.hit_rects.push(HitRect {
+                x: hx + 12,
+                y: cy,
+                w: hw - 24,
+                h: row_h - 2,
+                action: UiHitAction::HudItem(idx),
+            });
+            cy += row_h;
         }
-        draw_text(cr, lbl, "Ubuntu 10", (hx + 18) as f64, (cy + 6) as f64, Some(hw - 36), (1.0, 1.0, 1.0, 0.96), false);
-        ui.hit_rects.push(HitRect { x: hx + 10, y: cy, w: hw - 20, h: 30, action: UiHitAction::HudItem(idx) });
-        cy += 32;
     }
     Ok(())
 }

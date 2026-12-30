@@ -68,6 +68,8 @@ pub fn run_winit(host_unity: bool, greeter_cmd: Option<String>) -> anyhow::Resul
         std::env::set_var("QT_QPA_PLATFORM", "wayland;xcb");
         std::env::set_var("MOZ_ENABLE_WAYLAND", "1");
         std::env::set_var("ELECTRON_OZONE_PLATFORM_HINT", "wayland");
+        std::env::set_var("GTK_MODULES", "appmenu-gtk-module");
+        std::env::set_var("UBUNTU_MENUPROXY", "1");
         // Ensure ALL 13 Unity 7.8 Dash Scopes & Lenses work live inside nested Smithay too!
         let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
         let scope_sock = format!("{runtime}/unity-78-scopes.sock");

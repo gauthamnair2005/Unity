@@ -373,11 +373,29 @@ class MuaWindow(Gtk.ApplicationWindow):
         self._root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self._overlay.add(self._root_box)
 
-        # Unity Global Menu / HUD bar (exported via appmenu-gtk-module to top panel & Alt HUD)
+        # Unity Global Menu / HUD bar (exported via appmenu-gtk-module on X11,
+        # and directly via native GIO org.gtk.Menus / org.gtk.Actions on pure Wayland Unite!)
         self.menubar = Gtk.MenuBar()
+        self._is_wayland_unite = (
+            os.environ.get("UNITY_78_UNITE") == "1"
+            or os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
+        )
+        if self._is_wayland_unite:
+            # Never show a duplicate inline menubar inside frameless glass MUA windows on Unite
+            self.menubar.set_no_show_all(True)
+            self.menubar.hide()
         self._root_box.pack_start(self.menubar, False, False, 0)
         self.accel_group = Gtk.AccelGroup()
         self.add_accel_group(self.accel_group)
+        self._wl_gmenu = None
+        self._wl_actions = None
+        self._wl_dbus_conn = None
+        self._wl_menu_export_id = 0
+        self._wl_action_export_id = 0
+        self._wl_action_seq = 0
+        self._wl_menu_path = None
+        if self._is_wayland_unite:
+            self._init_wayland_global_menu()
 
         # Authentic Unity 7 Dash frameless glass control bar (windowed only; merges into Unity Top Panel when maximized!)
         self._header_ev = None
@@ -559,6 +577,40 @@ class MuaWindow(Gtk.ApplicationWindow):
             except Exception:
                 pass
             self._snap_popup = None
+        self._cleanup_wayland_global_menu()
+
+    def _init_wayland_global_menu(self):
+        try:
+            conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            seq = getattr(MuaWindow, "_wl_win_counter", 0)
+            MuaWindow._wl_win_counter = seq + 1
+            path = f"/org/unity78/menu/window/{seq}"
+            self._wl_gmenu = Gio.Menu()
+            self._wl_actions = Gio.SimpleActionGroup()
+            self._wl_dbus_conn = conn
+            self._wl_menu_path = path
+            self._wl_menu_export_id = conn.export_menu_model(path, self._wl_gmenu)
+            self._wl_action_export_id = conn.export_action_group(path, self._wl_actions)
+        except Exception:
+            self._wl_gmenu = None
+            self._wl_actions = None
+
+    def _cleanup_wayland_global_menu(self):
+        conn = getattr(self, "_wl_dbus_conn", None)
+        if conn is not None:
+            if getattr(self, "_wl_menu_export_id", 0):
+                try:
+                    conn.unexport_menu_model(self._wl_menu_export_id)
+                except Exception:
+                    pass
+                self._wl_menu_export_id = 0
+            if getattr(self, "_wl_action_export_id", 0):
+                try:
+                    conn.unexport_action_group(self._wl_action_export_id)
+                except Exception:
+                    pass
+                self._wl_action_export_id = 0
+            self._wl_dbus_conn = None
 
     def toggle_maximize(self):
         """
@@ -592,9 +644,17 @@ class MuaWindow(Gtk.ApplicationWindow):
         """Register a top-level menu into Unity's Global Menu & HUD (supports optional accelerator tuple)."""
         top = Gtk.MenuItem.new_with_mnemonic(label)
         sub = Gtk.Menu()
+        g_sub = Gio.Menu() if getattr(self, "_wl_gmenu", None) is not None else None
+        g_sec = Gio.Menu() if g_sub is not None else None
+        g_sec_has_items = False
+
         for entry in items:
             if entry is None:
                 sub.append(Gtk.SeparatorMenuItem())
+                if g_sub is not None and g_sec_has_items:
+                    g_sub.append_section(None, g_sec)
+                    g_sec = Gio.Menu()
+                    g_sec_has_items = False
             else:
                 lbl = entry[0]
                 cb = entry[1]
@@ -606,8 +666,25 @@ class MuaWindow(Gtk.ApplicationWindow):
                         mi.add_accelerator("activate", self.accel_group, key, mods, Gtk.AccelFlags.VISIBLE)
                 mi.connect("activate", lambda _w, fn=cb: fn())
                 sub.append(mi)
+
+                if g_sec is not None and self._wl_actions is not None:
+                    self._wl_action_seq += 1
+                    aid = f"m{self._wl_action_seq}"
+                    act = Gio.SimpleAction.new(aid, None)
+                    act.connect("activate", lambda _a, _p, fn=cb: GLib.idle_add(lambda: (fn(), False)[1]))
+                    self._wl_actions.add_action(act)
+                    gmi = Gio.MenuItem.new(lbl, f"win.{aid}")
+                    if accel:
+                        gmi.set_attribute_value("accel", GLib.Variant.new_string(accel))
+                    g_sec.append_item(gmi)
+                    g_sec_has_items = True
+
         top.set_submenu(sub)
         self.menubar.append(top)
+        if g_sub is not None:
+            if g_sec_has_items:
+                g_sub.append_section(None, g_sec)
+            self._wl_gmenu.append_submenu(label, g_sub)
 
     def set_lens_bar(self, lens_bar):
         self._root_box.pack_end(lens_bar, False, False, 0)
