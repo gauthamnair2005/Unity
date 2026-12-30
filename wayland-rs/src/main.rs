@@ -13,20 +13,23 @@ mod state;
 mod ui;
 mod winit_backend;
 
-use assets::{running_comm_set, DashLayoutMode, LauncherPos, PanelPos, ScopeItem, UnityAssets};
+use assets::{
+    running_comm_set, scan_audio_sinks, scan_bt_devices, scan_wifi_networks, LauncherPos, PanelPos,
+    ScopeItem, UnityAssets,
+};
 use cairo::{Context, Format, ImageSurface};
 use std::fs::File;
 use ui::{
-    render_shell_overlay, render_wallpaper_buffer, render_window_frame, work_area, IndicatorMenu,
-    UiShellState, BORDER_W, TITLEBAR_H,
+    render_shell_overlay, render_wallpaper_buffer, render_window_frame, work_area, CcPage,
+    IndicatorMenu, UiShellState, BORDER_W, TITLEBAR_H,
 };
 
 fn render_preview_png(
     out_path: &str,
     show_dash: bool,
     show_cc: bool,
+    cc_page: CcPage,
     show_nc: bool,
-    media_center: bool,
     dash_max: bool,
     dock: bool,
     right_launcher: bool,
@@ -34,11 +37,6 @@ fn render_preview_png(
 ) -> anyhow::Result<()> {
     let (w, h) = (1366, 768);
     let mut assets = UnityAssets::load();
-    if media_center {
-        assets.prefs.dash_layout_mode = DashLayoutMode::MediaCenter;
-    } else if show_dash {
-        assets.prefs.dash_layout_mode = DashLayoutMode::Classic;
-    }
     if dock {
         assets.prefs.launcher_dock_mode = true;
     }
@@ -55,6 +53,13 @@ fn render_preview_png(
     ui_state.dash_maximized = dash_max;
     if show_cc {
         ui_state.open_menu = IndicatorMenu::ControlCenter;
+        ui_state.cc_page = cc_page;
+        match cc_page {
+            CcPage::Wifi => assets.cc.wifi_networks = scan_wifi_networks(),
+            CcPage::Bluetooth => assets.cc.bt_devices = scan_bt_devices(),
+            CcPage::Audio => assets.cc.audio_sinks = scan_audio_sinks(),
+            CcPage::Main => {}
+        }
     } else if show_nc {
         ui_state.open_menu = IndicatorMenu::NotificationCenter;
     }
@@ -71,6 +76,7 @@ fn render_preview_png(
                     subtitle: a.comment.clone(),
                     comment: a.comment.clone(),
                     uri: a.exec_cmd.clone(),
+                    stream_uri: String::new(),
                     icon: a.icon_name.clone(),
                 })
                 .collect(),
@@ -132,14 +138,25 @@ fn main() -> anyhow::Result<()> {
     if let Some(pos) = args.iter().position(|a| a == "--render-preview") {
         let out = args.get(pos + 1).map(|s| s.as_str()).unwrap_or("/tmp/unite_preview.png");
         let dash = args.iter().any(|a| a == "--dash");
-        let show_cc = args.iter().any(|a| a == "--cc" || a == "--menu");
+        let cc_wifi = args.iter().any(|a| a == "--cc-wifi");
+        let cc_bt = args.iter().any(|a| a == "--cc-bt");
+        let cc_audio = args.iter().any(|a| a == "--cc-audio");
+        let show_cc = cc_wifi || cc_bt || cc_audio || args.iter().any(|a| a == "--cc" || a == "--menu");
+        let cc_page = if cc_wifi {
+            CcPage::Wifi
+        } else if cc_bt {
+            CcPage::Bluetooth
+        } else if cc_audio {
+            CcPage::Audio
+        } else {
+            CcPage::Main
+        };
         let show_nc = args.iter().any(|a| a == "--nc");
-        let mc = args.iter().any(|a| a == "--media-center" || a == "--metro");
         let dash_max = args.iter().any(|a| a == "--maximized");
         let dock = args.iter().any(|a| a == "--dock");
         let right = args.iter().any(|a| a == "--right");
         let bottom_panel = args.iter().any(|a| a == "--bottom-panel");
-        return render_preview_png(out, dash, show_cc, show_nc, mc, dash_max, dock, right, bottom_panel);
+        return render_preview_png(out, dash, show_cc, cc_page, show_nc, dash_max, dock, right, bottom_panel);
     }
 
     let greeter_cmd = args

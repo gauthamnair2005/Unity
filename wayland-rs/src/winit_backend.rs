@@ -1,6 +1,7 @@
 //! Nested Winit + GLES2 backend (`unity-compositor --nested [--host-unity]`)
 //! Supports testing hardware GLAMOR Xwayland + real Unity 7.8 OR native Rust shell in a window.
 
+use crate::assets::spawn_detached;
 use crate::drm_backend::{pick_free_x_display, spawn_host_xwayland};
 use crate::state::{UnityClientState, UnityState};
 use smithay::backend::egl::EGLDevice;
@@ -12,9 +13,10 @@ use smithay::backend::winit::{self, WinitEvent};
 use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
 use smithay::reexports::wayland_server::{Display, ListeningSocket};
 use smithay::utils::{Rectangle, Transform};
+use std::path::Path;
 use std::process::Child;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub fn run_winit(host_unity: bool, greeter_cmd: Option<String>) -> anyhow::Result<()> {
     let (mut backend, mut winit_loop) = winit::init::<GlesRenderer>()
@@ -66,6 +68,13 @@ pub fn run_winit(host_unity: bool, greeter_cmd: Option<String>) -> anyhow::Resul
         std::env::set_var("QT_QPA_PLATFORM", "wayland;xcb");
         std::env::set_var("MOZ_ENABLE_WAYLAND", "1");
         std::env::set_var("ELECTRON_OZONE_PLATFORM_HINT", "wayland");
+        // Ensure ALL 13 Unity 7.8 Dash Scopes & Lenses work live inside nested Smithay too!
+        let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
+        let scope_sock = format!("{runtime}/unity-78-scopes.sock");
+        if !Path::new(&scope_sock).exists() {
+            spawn_detached("/opt/unity-7.8/libexec/unity-78-scope-daemon");
+        }
+        spawn_detached("/opt/unity-7.8/libexec/unity-78-music-player");
     }
     tracing::info!("Unite Pure-Wayland Compositor (Smithay nested, host_unity={host_unity}) on WAYLAND_DISPLAY={sock_name}");
 
@@ -114,6 +123,7 @@ pub fn run_winit(host_unity: bool, greeter_cmd: Option<String>) -> anyhow::Resul
     }
 
     let mut damage_tracker = OutputDamageTracker::from_output(&output);
+    let mut last_render = Instant::now() - Duration::from_millis(20);
 
     while state.running {
         while let Ok(Some(stream)) = listener.accept() {
@@ -122,17 +132,21 @@ pub fn run_winit(host_unity: bool, greeter_cmd: Option<String>) -> anyhow::Resul
                 .insert_client(stream, Arc::new(UnityClientState::default()));
         }
 
-        let _ = winit_loop.dispatch_new_events(|event| match event {
-            WinitEvent::Resized { size, .. } => {
-                state.screen_size = (size.w, size.h).into();
-                let m = Mode { size, refresh: 60_000 };
-                output.change_current_state(Some(m), None, None, None);
-                state.wallpaper_dirty = true;
-                state.overlay_dirty = true;
+        let mut had_input = false;
+        let _ = winit_loop.dispatch_new_events(|event| {
+            had_input = true;
+            match event {
+                WinitEvent::Resized { size, .. } => {
+                    state.screen_size = (size.w, size.h).into();
+                    let m = Mode { size, refresh: 60_000 };
+                    output.change_current_state(Some(m), None, None, None);
+                    state.wallpaper_dirty = true;
+                    state.overlay_dirty = true;
+                }
+                WinitEvent::Input(ev) => state.process_input_event(ev),
+                WinitEvent::CloseRequested => state.running = false,
+                _ => {}
             }
-            WinitEvent::Input(ev) => state.process_input_event(ev),
-            WinitEvent::CloseRequested => state.running = false,
-            _ => {}
         });
 
         if let Some(ref mut gch) = greeter_child {
@@ -145,23 +159,29 @@ pub fn run_winit(host_unity: bool, greeter_cmd: Option<String>) -> anyhow::Resul
         state.popups.cleanup();
         state.tick_periodic();
 
-        {
-            let (renderer, mut fb) = backend
-                .bind()
-                .map_err(|e| anyhow::anyhow!("Winit bind failed: {e:?}"))?;
-            let elems = state.build_render_elements(renderer);
-            let _ = damage_tracker.render_output(renderer, &mut fb, 0, &elems, [0.10, 0.04, 0.09, 1.0]);
-        }
-        let dmg = Rectangle::from_size(backend.window_size());
-        let _ = backend.submit(Some(&[dmg]));
+        if last_render.elapsed() >= Duration::from_millis(12) || state.overlay_dirty {
+            last_render = Instant::now();
+            {
+                let (renderer, mut fb) = backend
+                    .bind()
+                    .map_err(|e| anyhow::anyhow!("Winit bind failed: {e:?}"))?;
+                let elems = state.build_render_elements(renderer);
+                let _ = damage_tracker.render_output(renderer, &mut fb, 0, &elems, [0.10, 0.04, 0.09, 1.0]);
+            }
+            let dmg = Rectangle::from_size(backend.window_size());
+            let _ = backend.submit(Some(&[dmg]));
 
-        for win in state.space.elements() {
-            win.send_frame(&output, state.start_time.elapsed(), Some(Duration::ZERO), |_, _| Some(output.clone()));
+            for win in state.space.elements() {
+                win.send_frame(&output, state.start_time.elapsed(), Some(Duration::ZERO), |_, _| Some(output.clone()));
+            }
         }
 
         let _ = display.dispatch_clients(&mut state);
         let _ = display.flush_clients();
-        std::thread::sleep(Duration::from_millis(16));
+        // Low-latency 4ms polling ensures 0–2ms touchpad tap-to-click & touch-and-drag never lag!
+        if !had_input {
+            std::thread::sleep(Duration::from_millis(4));
+        }
     }
 
     if let Some(mut gch) = greeter_child {

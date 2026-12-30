@@ -6,12 +6,12 @@
 //!     live MPRIS2 Now Playing media card with rounded art thumbnail, Battery + Settings + 4 circular Power buttons)
 //!   - 1:1 Frosted Chameleon Glass Notification & Calendar Center (DND, Clear All, live clock, full interactive monthly calendar)
 //!   - 1:1 Unity 7.8 Chameleon Launcher / Compact Floating Dock (Left/Right/Bottom, Clean or Glass tiles, adaptive accent)
-//!   - 1:1 Dash: Windowed by default (fullscreen ONLY when Dash Maximize toggle selected!),
-//!     with Classic scrollable grid AND Windows 7 Media Center horizontal cross-bar showcase UI!
+//!   - 1:1 Pure Classic Unity 7.8 / 7.5 Dash (windowed by default, fullscreen ONLY when Dash Maximize
+//!     toggle selected, scrollable grid, ALL 13 Scopes & Lenses, bottom Lens bar with active pip, Split Preview)
 
 use crate::assets::{
-    read_battery, DashLayoutMode, DashSection, LauncherPos, LauncherTile, PanelPos, ScopeItem,
-    ShellPrefs, TileKind, UnityAssets,
+    read_battery, DashSection, LauncherPos, LauncherTile, PanelPos, ScopeItem, ShellPrefs,
+    TileKind, UnityAssets,
 };
 use cairo::{Context, Format, ImageSurface, LinearGradient, Operator};
 use chrono::{Datelike, Local, NaiveDate};
@@ -24,13 +24,13 @@ pub const LAUNCHER_W: i32 = 65;
 pub const TITLEBAR_H: i32 = 28;
 pub const BORDER_W: i32 = 1;
 
-pub const MEDIA_CENTER_CATEGORIES: &[&str] = &[
-    "Featured",
-    "Applications",
-    "Media & Music",
-    "Files & Utilities",
-    "System & Info",
-];
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CcPage {
+    Main,
+    Wifi,
+    Bluetooth,
+    Audio,
+}
 
 /// Computes the free client work-area `(x, y, w, h)` respecting Top/Bottom Panel
 /// and Left/Bottom/Right Launcher (or Floating Dock).
@@ -79,8 +79,13 @@ pub enum UiHitAction {
     Indicator(IndicatorMenu),
     ClosePopups,
     // Control Center actions
+    CcOpenPage(CcPage),
+    CcRefreshSubpage,
     CcToggleWifi,
+    CcConnectWifi(String, bool),
     CcToggleBt,
+    CcToggleBtDevice(String, bool),
+    CcSelectAudioSink(String),
     CcToggleDnd,
     CcCyclePower,
     CcToggleFnLock,
@@ -97,7 +102,7 @@ pub enum UiHitAction {
     PanelWinClose,
     PanelWinMin,
     PanelWinUnmax,
-    // Dash actions
+    // Dash actions (pure Classic Unity 7.8 / 7.5 Dash!)
     DashClose,
     DashToggleMaximize,
     DashLens(String),
@@ -105,10 +110,6 @@ pub enum UiHitAction {
     DashPreviewBack,
     DashPreviewOpen(String),
     DashPreviewPlay(String),
-    DashScrollBy(i32),
-    DashScrollYBy(i32),
-    ToggleDashLayout,
-    MediaCenterCat(usize),
     // General
     OpenCommand(String),
     PeekDesktop,
@@ -140,6 +141,9 @@ pub struct UiShellState {
     pub show_desktop_active: bool,
     pub hovered_launcher_idx: Option<i32>,
     pub open_menu: IndicatorMenu,
+    pub cc_page: CcPage,
+    pub cc_brightness_rect: Option<(i32, i32, i32, i32)>,
+    pub cc_volume_rect: Option<(i32, i32, i32, i32)>,
     pub cal_year: i32,
     pub cal_month: u32,
     pub dash_open: bool,
@@ -147,12 +151,10 @@ pub struct UiShellState {
     pub dash_query: String,
     pub dash_lens: String,
     pub dash_sections: Vec<DashSection>,
+    pub dash_searching: bool,
     pub dash_preview: Option<(String, ScopeItem, String)>,
-    pub dash_scroll_x: i32,
-    pub dash_max_scroll_x: i32,
     pub dash_scroll_y: i32,
     pub dash_max_scroll_y: i32,
-    pub mc_category_idx: usize,
     pub hud_open: bool,
     pub hud_query: String,
     pub hud_items: Vec<(String, String)>,
@@ -172,6 +174,9 @@ impl Default for UiShellState {
             show_desktop_active: false,
             hovered_launcher_idx: None,
             open_menu: IndicatorMenu::None,
+            cc_page: CcPage::Main,
+            cc_brightness_rect: None,
+            cc_volume_rect: None,
             cal_year: today.year(),
             cal_month: today.month(),
             dash_open: false,
@@ -179,12 +184,10 @@ impl Default for UiShellState {
             dash_query: String::new(),
             dash_lens: "home".to_string(),
             dash_sections: Vec::new(),
+            dash_searching: false,
             dash_preview: None,
-            dash_scroll_x: 0,
-            dash_max_scroll_x: 0,
             dash_scroll_y: 0,
             dash_max_scroll_y: 0,
-            mc_category_idx: 0,
             hud_open: false,
             hud_query: String::new(),
             hud_items: Vec::new(),
@@ -626,11 +629,7 @@ pub fn render_shell_overlay(
         }
 
         let title_display = if ui.dash_open {
-            if assets.prefs.dash_layout_mode == DashLayoutMode::MediaCenter {
-                "Dash • Media Center"
-            } else {
-                "Dash"
-            }
+            "Dash"
         } else {
             &ui.active_title
         };
@@ -1121,7 +1120,7 @@ fn draw_cc_glyph(cr: &Context, kind: &str, cx: f64, cy: f64, r: f64) -> cairo::R
 }
 
 // ============================================================================
-// 1:1 UNITY 7.8 CHAMELEON GLASS CONTROL CENTER
+// 1:1 UNITY 7.8 CHAMELEON GLASS CONTROL CENTER (WITH WIFI / BT / AUDIO SUB-PAGES!)
 // ============================================================================
 fn render_control_center(
     cr: &Context,
@@ -1130,10 +1129,15 @@ fn render_control_center(
     screen_w: i32,
     screen_h: i32,
 ) -> cairo::Result<()> {
+    ui.cc_brightness_rect = None;
+    ui.cc_volume_rect = None;
     let (ar, ag, ab) = assets.prefs.accent_rgb;
+    let pw = 368;
     let has_media = assets.cc.media.is_some();
-    let pw = 362;
-    let ph = if has_media { 494 } else { 404 };
+    let ph = match ui.cc_page {
+        CcPage::Main => if has_media { 494 } else { 404 },
+        CcPage::Wifi | CcPage::Bluetooth | CcPage::Audio => 420,
+    };
     let px = (screen_w - pw - 14).max(12);
     let py = match assets.prefs.panel_pos {
         PanelPos::Top => PANEL_H + 8,
@@ -1142,11 +1146,192 @@ fn render_control_center(
 
     paint_chameleon_glass_panel(cr, assets, px as f64, py as f64, pw as f64, ph as f64, 12.0, 0.88)?;
 
-    let mut cy = py + 14;
     let pad = 14;
     let inner_w = pw - pad * 2;
+    let mut cy = py + 14;
 
-    // Header
+    // Sub-pages: Wi-Fi Network Picker, Bluetooth Device Manager, Audio Output Switcher
+    if ui.cc_page != CcPage::Main {
+        let title = match ui.cc_page {
+            CcPage::Wifi => "Wi-Fi Networks",
+            CcPage::Bluetooth => "Bluetooth Devices",
+            CcPage::Audio => "Audio Output",
+            CcPage::Main => unreachable!(),
+        };
+        // Back arrow button
+        draw_rounded_rect(cr, (px + pad) as f64, (cy - 2) as f64, 28.0, 24.0, 6.0);
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.12);
+        cr.fill()?;
+        draw_text(cr, "‹", "Ubuntu Bold 13", (px + pad) as f64, (cy - 3) as f64, Some(28), (1.0, 1.0, 1.0, 0.96), true);
+        ui.hit_rects.push(HitRect { x: px + pad, y: cy - 2, w: 28, h: 24, action: UiHitAction::CcOpenPage(CcPage::Main) });
+
+        draw_text(cr, title, "Ubuntu Bold 11", (px + pad + 36) as f64, cy as f64, Some(inner_w - 102), (1.0, 1.0, 1.0, 0.96), false);
+
+        // Refresh button
+        let ref_x = px + pw - pad - 56;
+        draw_rounded_rect(cr, ref_x as f64, (cy - 2) as f64, 26.0, 24.0, 6.0);
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.10);
+        cr.fill()?;
+        draw_cc_glyph(cr, "reboot", (ref_x + 13) as f64, (cy + 10) as f64, 7.0)?;
+        ui.hit_rects.push(HitRect { x: ref_x, y: cy - 2, w: 26, h: 24, action: UiHitAction::CcRefreshSubpage });
+
+        // Close button
+        let cls_x = px + pw - pad - 24;
+        draw_rounded_rect(cr, cls_x as f64, (cy - 2) as f64, 24.0, 24.0, 6.0);
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.10);
+        cr.fill()?;
+        draw_text(cr, "×", "Ubuntu Bold 11", cls_x as f64, (cy - 2) as f64, Some(24), (1.0, 1.0, 1.0, 0.92), true);
+        ui.hit_rects.push(HitRect { x: cls_x, y: cy - 2, w: 24, h: 24, action: UiHitAction::ClosePopups });
+        cy += 34;
+
+        let list_bottom = py + ph - 50;
+        match ui.cc_page {
+            CcPage::Wifi => {
+                if !assets.cc.wifi_on {
+                    draw_text(cr, "Wi-Fi is turned off", "Ubuntu 10", (px + pad) as f64, (cy + 80) as f64, Some(inner_w), (1.0, 1.0, 1.0, 0.65), true);
+                } else if assets.cc.wifi_networks.is_empty() {
+                    draw_text(cr, "Scanning Wi-Fi networks…", "Ubuntu 10", (px + pad) as f64, (cy + 80) as f64, Some(inner_w), (1.0, 1.0, 1.0, 0.65), true);
+                } else {
+                    for net in assets.cc.wifi_networks.iter() {
+                        if cy + 38 > list_bottom {
+                            break;
+                        }
+                        draw_rounded_rect(cr, (px + pad) as f64, cy as f64, inner_w as f64, 36.0, 7.0);
+                        if net.active {
+                            cr.set_source_rgba(ar, ag, ab, 0.84);
+                            cr.fill_preserve()?;
+                            cr.set_source_rgba(1.0, 1.0, 1.0, 0.32);
+                        } else {
+                            cr.set_source_rgba(1.0, 1.0, 1.0, 0.08);
+                            cr.fill_preserve()?;
+                            cr.set_source_rgba(1.0, 1.0, 1.0, 0.14);
+                        }
+                        cr.set_line_width(1.0);
+                        cr.stroke()?;
+
+                        draw_cc_glyph(cr, "wifi", (px + pad + 18) as f64, (cy + 18) as f64, 7.5)?;
+                        draw_text(cr, &net.ssid, if net.active { "Ubuntu Bold 9.5" } else { "Ubuntu 9.5" }, (px + pad + 34) as f64, (cy + 9) as f64, Some(inner_w - 108), (1.0, 1.0, 1.0, 0.96), false);
+
+                        let meta = if net.active {
+                            format!("✓ {}%", net.signal)
+                        } else if net.secured {
+                            format!("{}%", net.signal)
+                        } else {
+                            format!("Open {}%", net.signal)
+                        };
+                        if net.secured && !net.active {
+                            draw_cc_glyph(cr, "lock", (px + pw - pad - 56) as f64, (cy + 18) as f64, 5.5)?;
+                        }
+                        draw_text(cr, &meta, "Ubuntu 8", (px + pw - pad - 48) as f64, (cy + 11) as f64, Some(44), (1.0, 1.0, 1.0, 0.82), true);
+                        ui.hit_rects.push(HitRect {
+                            x: px + pad,
+                            y: cy,
+                            w: inner_w,
+                            h: 36,
+                            action: UiHitAction::CcConnectWifi(net.ssid.clone(), net.secured),
+                        });
+                        cy += 41;
+                    }
+                }
+                let fy = py + ph - 40;
+                draw_rounded_rect(cr, (px + pad) as f64, fy as f64, inner_w as f64, 28.0, 6.0);
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.12);
+                cr.fill()?;
+                draw_text(cr, "Open Network & Wi-Fi Settings…", "Ubuntu 9", (px + pad) as f64, (fy + 6) as f64, Some(inner_w), (1.0, 1.0, 1.0, 0.94), true);
+                ui.hit_rects.push(HitRect { x: px + pad, y: fy, w: inner_w, h: 28, action: UiHitAction::OpenCommand("/opt/unity-7.8/bin/unity-connectivity".into()) });
+            }
+            CcPage::Bluetooth => {
+                if !assets.cc.bt_on {
+                    draw_text(cr, "Bluetooth is turned off", "Ubuntu 10", (px + pad) as f64, (cy + 80) as f64, Some(inner_w), (1.0, 1.0, 1.0, 0.65), true);
+                } else if assets.cc.bt_devices.is_empty() {
+                    draw_text(cr, "No paired Bluetooth devices", "Ubuntu 10", (px + pad) as f64, (cy + 80) as f64, Some(inner_w), (1.0, 1.0, 1.0, 0.65), true);
+                } else {
+                    for dev in assets.cc.bt_devices.iter() {
+                        if cy + 38 > list_bottom {
+                            break;
+                        }
+                        draw_rounded_rect(cr, (px + pad) as f64, cy as f64, inner_w as f64, 36.0, 7.0);
+                        if dev.connected {
+                            cr.set_source_rgba(ar, ag, ab, 0.84);
+                            cr.fill_preserve()?;
+                            cr.set_source_rgba(1.0, 1.0, 1.0, 0.32);
+                        } else {
+                            cr.set_source_rgba(1.0, 1.0, 1.0, 0.08);
+                            cr.fill_preserve()?;
+                            cr.set_source_rgba(1.0, 1.0, 1.0, 0.14);
+                        }
+                        cr.set_line_width(1.0);
+                        cr.stroke()?;
+
+                        draw_cc_glyph(cr, "bt", (px + pad + 18) as f64, (cy + 18) as f64, 7.5)?;
+                        draw_text(cr, &dev.name, if dev.connected { "Ubuntu Bold 9.5" } else { "Ubuntu 9.5" }, (px + pad + 34) as f64, (cy + 9) as f64, Some(inner_w - 118), (1.0, 1.0, 1.0, 0.96), false);
+                        draw_text(cr, if dev.connected { "Connected" } else { "Connect" }, "Ubuntu 8", (px + pw - pad - 76) as f64, (cy + 11) as f64, Some(70), (1.0, 1.0, 1.0, 0.86), true);
+                        ui.hit_rects.push(HitRect {
+                            x: px + pad,
+                            y: cy,
+                            w: inner_w,
+                            h: 36,
+                            action: UiHitAction::CcToggleBtDevice(dev.mac.clone(), dev.connected),
+                        });
+                        cy += 41;
+                    }
+                }
+                let fy = py + ph - 40;
+                draw_rounded_rect(cr, (px + pad) as f64, fy as f64, inner_w as f64, 28.0, 6.0);
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.12);
+                cr.fill()?;
+                draw_text(cr, "Pair & Manage Bluetooth Devices…", "Ubuntu 9", (px + pad) as f64, (fy + 6) as f64, Some(inner_w), (1.0, 1.0, 1.0, 0.94), true);
+                ui.hit_rects.push(HitRect { x: px + pad, y: fy, w: inner_w, h: 28, action: UiHitAction::OpenCommand("/opt/unity-7.8/bin/unity-connectivity --tab bluetooth".into()) });
+            }
+            CcPage::Audio => {
+                if assets.cc.audio_sinks.is_empty() {
+                    draw_text(cr, "No audio output devices found", "Ubuntu 10", (px + pad) as f64, (cy + 80) as f64, Some(inner_w), (1.0, 1.0, 1.0, 0.65), true);
+                } else {
+                    for sink in assets.cc.audio_sinks.iter() {
+                        if cy + 38 > list_bottom {
+                            break;
+                        }
+                        draw_rounded_rect(cr, (px + pad) as f64, cy as f64, inner_w as f64, 36.0, 7.0);
+                        if sink.active {
+                            cr.set_source_rgba(ar, ag, ab, 0.84);
+                            cr.fill_preserve()?;
+                            cr.set_source_rgba(1.0, 1.0, 1.0, 0.32);
+                        } else {
+                            cr.set_source_rgba(1.0, 1.0, 1.0, 0.08);
+                            cr.fill_preserve()?;
+                            cr.set_source_rgba(1.0, 1.0, 1.0, 0.14);
+                        }
+                        cr.set_line_width(1.0);
+                        cr.stroke()?;
+
+                        draw_cc_glyph(cr, "vol", (px + pad + 18) as f64, (cy + 18) as f64, 7.5)?;
+                        draw_text(cr, &sink.desc, if sink.active { "Ubuntu Bold 9" } else { "Ubuntu 9" }, (px + pad + 34) as f64, (cy + 10) as f64, Some(inner_w - 64), (1.0, 1.0, 1.0, 0.96), false);
+                        if sink.active {
+                            draw_text(cr, "✓", "Ubuntu Bold 10", (px + pw - pad - 24) as f64, (cy + 8) as f64, Some(20), (1.0, 1.0, 1.0, 0.98), true);
+                        }
+                        ui.hit_rects.push(HitRect {
+                            x: px + pad,
+                            y: cy,
+                            w: inner_w,
+                            h: 36,
+                            action: UiHitAction::CcSelectAudioSink(sink.name.clone()),
+                        });
+                        cy += 41;
+                    }
+                }
+                let fy = py + ph - 40;
+                draw_rounded_rect(cr, (px + pad) as f64, fy as f64, inner_w as f64, 28.0, 6.0);
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.12);
+                cr.fill()?;
+                draw_text(cr, "Open Sound Settings…", "Ubuntu 9", (px + pad) as f64, (fy + 6) as f64, Some(inner_w), (1.0, 1.0, 1.0, 0.94), true);
+                ui.hit_rects.push(HitRect { x: px + pad, y: fy, w: inner_w, h: 28, action: UiHitAction::OpenCommand("/opt/unity-7.8/bin/unity-control-center sound".into()) });
+            }
+            CcPage::Main => {}
+        }
+        return Ok(());
+    }
+
+    // Main Control Center Page
     draw_text(cr, "Control Center", "Ubuntu Bold 11", (px + pad) as f64, cy as f64, Some(inner_w - 30), (1.0, 1.0, 1.0, 0.96), false);
     draw_rounded_rect(cr, (px + pw - pad - 24) as f64, (cy - 2) as f64, 24.0, 22.0, 6.0);
     cr.set_source_rgba(1.0, 1.0, 1.0, 0.10);
@@ -1155,19 +1340,20 @@ fn render_control_center(
     ui.hit_rects.push(HitRect { x: px + pw - pad - 24, y: cy - 2, w: 24, h: 22, action: UiHitAction::ClosePopups });
     cy += 30;
 
-    // 2x3 Quick Toggles Grid (active tiles colored in LIVE ACCENT — matching sliders!)
+    // 2x3 Quick Toggles Grid — Wi-Fi & Bluetooth are SPLIT TILES with right `›` selector arrow!
     let tile_w = (inner_w - 8) / 2;
     let tile_h = 48;
-    let tiles: [(&str, &str, String, bool, UiHitAction); 6] = [
-        ("wifi", "Wi-Fi", assets.cc.wifi_ssid.clone(), assets.cc.wifi_on, UiHitAction::CcToggleWifi),
-        ("bt", "Bluetooth", assets.cc.bt_label.clone(), assets.cc.bt_on, UiHitAction::CcToggleBt),
-        ("dnd", "Do Not Disturb", if assets.cc.dnd_on { "On".into() } else { "Off".into() }, assets.cc.dnd_on, UiHitAction::CcToggleDnd),
-        ("power_mode", "Power Mode", assets.cc.power_profile.clone(), assets.cc.power_profile == "Performance", UiHitAction::CcCyclePower),
-        ("fnlock", "Fn-Lock", if assets.cc.fn_lock { "F-Keys".into() } else { "Media Keys".into() }, assets.cc.fn_lock, UiHitAction::CcToggleFnLock),
-        ("clipboard", "Clipboard", "History & Emoji".into(), false, UiHitAction::OpenCommand("/opt/unity-7.8/libexec/unity-78-clipboard-emoji --clipboard".into())),
+    let arrow_w = 28;
+    let tiles: [(&str, &str, String, bool, UiHitAction, Option<CcPage>); 6] = [
+        ("wifi", "Wi-Fi", assets.cc.wifi_ssid.clone(), assets.cc.wifi_on, UiHitAction::CcToggleWifi, Some(CcPage::Wifi)),
+        ("bt", "Bluetooth", assets.cc.bt_label.clone(), assets.cc.bt_on, UiHitAction::CcToggleBt, Some(CcPage::Bluetooth)),
+        ("dnd", "Do Not Disturb", if assets.cc.dnd_on { "On".into() } else { "Off".into() }, assets.cc.dnd_on, UiHitAction::CcToggleDnd, None),
+        ("power_mode", "Power Mode", assets.cc.power_profile.clone(), assets.cc.power_profile == "Performance", UiHitAction::CcCyclePower, None),
+        ("fnlock", "Fn-Lock", if assets.cc.fn_lock { "F-Keys".into() } else { "Media Keys".into() }, assets.cc.fn_lock, UiHitAction::CcToggleFnLock, None),
+        ("clipboard", "Clipboard", "History & Emoji".into(), false, UiHitAction::OpenCommand("/opt/unity-7.8/libexec/unity-78-clipboard-emoji --clipboard".into()), None),
     ];
 
-    for (idx, (glyph, title, sub, active, act)) in tiles.into_iter().enumerate() {
+    for (idx, (glyph, title, sub, active, act, subpage)) in tiles.into_iter().enumerate() {
         let col = (idx % 2) as i32;
         let row = (idx / 2) as i32;
         let tx = px + pad + col * (tile_w + 8);
@@ -1185,14 +1371,27 @@ fn render_control_center(
         cr.set_line_width(1.0);
         cr.stroke()?;
 
-        draw_cc_glyph(cr, glyph, (tx + 21) as f64, (ty + 24) as f64, 9.0)?;
-        draw_text(cr, title, "Ubuntu Bold 9", (tx + 38) as f64, (ty + 8) as f64, Some(tile_w - 44), (1.0, 1.0, 1.0, 0.98), false);
-        draw_text(cr, &sub, "Ubuntu 8", (tx + 38) as f64, (ty + 26) as f64, Some(tile_w - 44), (1.0, 1.0, 1.0, if active { 0.88 } else { 0.65 }), false);
-        ui.hit_rects.push(HitRect { x: tx, y: ty, w: tile_w, h: tile_h, action: act });
+        let text_max_w = if subpage.is_some() { tile_w - 42 - arrow_w } else { tile_w - 44 };
+        draw_cc_glyph(cr, glyph, (tx + 20) as f64, (ty + 24) as f64, 8.5)?;
+        draw_text(cr, title, "Ubuntu Bold 9", (tx + 36) as f64, (ty + 8) as f64, Some(text_max_w), (1.0, 1.0, 1.0, 0.98), false);
+        draw_text(cr, &sub, "Ubuntu 8", (tx + 36) as f64, (ty + 26) as f64, Some(text_max_w), (1.0, 1.0, 1.0, if active { 0.88 } else { 0.65 }), false);
+
+        if let Some(page) = subpage {
+            // Subtle vertical split hairline + crisp › arrow button
+            let ax = tx + tile_w - arrow_w;
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.24);
+            cr.rectangle(ax as f64, (ty + 9) as f64, 1.0, (tile_h - 18) as f64);
+            cr.fill()?;
+            draw_text(cr, "›", "Ubuntu Bold 13", ax as f64, (ty + 11) as f64, Some(arrow_w), (1.0, 1.0, 1.0, 0.95), true);
+            ui.hit_rects.push(HitRect { x: tx, y: ty, w: tile_w - arrow_w, h: tile_h, action: act });
+            ui.hit_rects.push(HitRect { x: ax, y: ty, w: arrow_w, h: tile_h, action: UiHitAction::CcOpenPage(page) });
+        } else {
+            ui.hit_rects.push(HitRect { x: tx, y: ty, w: tile_w, h: tile_h, action: act });
+        }
     }
     cy += 3 * (tile_h + 8) + 4;
 
-    // Sliders Section Card (Brightness + Volume with live accent fill!)
+    // Sliders Section Card (Smooth draggable Brightness + Volume + Audio Output › arrow!)
     let sec_h = 84;
     draw_rounded_rect(cr, (px + pad) as f64, cy as f64, inner_w as f64, sec_h as f64, 8.0);
     cr.set_source_rgba(0.0, 0.0, 0.0, 0.24);
@@ -1202,46 +1401,49 @@ fn render_control_center(
     cr.stroke()?;
 
     let sx = px + pad + 36;
-    let sw = inner_w - 84;
+    let sw_b = inner_w - 86;
+    let sw_v = inner_w - 112;
 
-    // Brightness slider
+    // Brightness slider (draggable 5%..100%)
     let by = cy + 16;
     draw_cc_glyph(cr, "sun", (px + pad + 20) as f64, (by + 7) as f64, 8.0)?;
-    draw_rounded_rect(cr, sx as f64, (by + 4) as f64, sw as f64, 6.0, 3.0);
+    draw_rounded_rect(cr, sx as f64, (by + 4) as f64, sw_b as f64, 6.0, 3.0);
     cr.set_source_rgba(1.0, 1.0, 1.0, 0.18);
     cr.fill()?;
-    let bfill = ((sw as f64) * (assets.cc.brightness_pct as f64 / 100.0)).clamp(6.0, sw as f64);
+    let bfill = ((sw_b as f64) * (assets.cc.brightness_pct as f64 / 100.0)).clamp(6.0, sw_b as f64);
     draw_rounded_rect(cr, sx as f64, (by + 4) as f64, bfill, 6.0, 3.0);
     cr.set_source_rgb(ar, ag, ab);
     cr.fill()?;
     cr.arc(sx as f64 + bfill, (by + 7) as f64, 6.5, 0.0, 2.0 * PI);
     cr.set_source_rgb(1.0, 1.0, 1.0);
     cr.fill()?;
-    draw_text(cr, &format!("{}%", assets.cc.brightness_pct), "Ubuntu 8.5", (sx + sw + 8) as f64, by as f64, Some(36), (1.0, 1.0, 1.0, 0.80), false);
-    for step in (10..=100).step_by(10) {
-        let bx = sx + ((sw * (step - 10)) / 100);
-        ui.hit_rects.push(HitRect { x: bx, y: by - 4, w: sw / 10 + 4, h: 22, action: UiHitAction::CcBrightnessSlider(step) });
-    }
+    draw_text(cr, &format!("{}%", assets.cc.brightness_pct), "Ubuntu 8.5", (sx + sw_b + 8) as f64, by as f64, Some(38), (1.0, 1.0, 1.0, 0.80), false);
+    ui.cc_brightness_rect = Some((sx, by - 6, sw_b, 26));
 
-    // Volume slider
+    // Volume slider (draggable 0%..100%) + Audio Output › arrow
     let vy = cy + 52;
     draw_cc_glyph(cr, if assets.cc.volume_muted { "vol_mute" } else { "vol" }, (px + pad + 20) as f64, (vy + 7) as f64, 8.0)?;
     ui.hit_rects.push(HitRect { x: px + pad + 6, y: vy - 4, w: 26, h: 22, action: UiHitAction::CcVolumeMute });
-    draw_rounded_rect(cr, sx as f64, (vy + 4) as f64, sw as f64, 6.0, 3.0);
+    draw_rounded_rect(cr, sx as f64, (vy + 4) as f64, sw_v as f64, 6.0, 3.0);
     cr.set_source_rgba(1.0, 1.0, 1.0, 0.18);
     cr.fill()?;
-    let vfill = ((sw as f64) * ((assets.cc.volume_pct.min(100)) as f64 / 100.0)).clamp(4.0, sw as f64);
+    let vfill = ((sw_v as f64) * ((assets.cc.volume_pct.min(100)) as f64 / 100.0)).clamp(4.0, sw_v as f64);
     draw_rounded_rect(cr, sx as f64, (vy + 4) as f64, vfill, 6.0, 3.0);
     cr.set_source_rgb(ar, ag, ab);
     cr.fill()?;
     cr.arc(sx as f64 + vfill, (vy + 7) as f64, 6.5, 0.0, 2.0 * PI);
     cr.set_source_rgb(1.0, 1.0, 1.0);
     cr.fill()?;
-    draw_text(cr, &format!("{}%", assets.cc.volume_pct), "Ubuntu 8.5", (sx + sw + 8) as f64, vy as f64, Some(36), (1.0, 1.0, 1.0, 0.80), false);
-    for step in (0..=100).step_by(10) {
-        let vx = sx + ((sw * step) / 110);
-        ui.hit_rects.push(HitRect { x: vx, y: vy - 4, w: sw / 10 + 4, h: 22, action: UiHitAction::CcVolumeSlider(step) });
-    }
+    draw_text(cr, &format!("{}%", assets.cc.volume_pct), "Ubuntu 8.5", (sx + sw_v + 6) as f64, vy as f64, Some(36), (1.0, 1.0, 1.0, 0.80), false);
+    ui.cc_volume_rect = Some((sx, vy - 6, sw_v, 26));
+
+    // Audio Output Switcher › button
+    let aox = px + pw - pad - 28;
+    draw_rounded_rect(cr, aox as f64, (vy - 3) as f64, 22.0, 20.0, 5.0);
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.10);
+    cr.fill()?;
+    draw_text(cr, "›", "Ubuntu Bold 12", aox as f64, (vy - 4) as f64, Some(22), (1.0, 1.0, 1.0, 0.92), true);
+    ui.hit_rects.push(HitRect { x: aox, y: vy - 3, w: 22, h: 20, action: UiHitAction::CcOpenPage(CcPage::Audio) });
     cy += sec_h + 10;
 
     // Live Now Playing Media Controls Card with Thumbnail Preview
@@ -1289,7 +1491,7 @@ fn render_control_center(
         cy += mh + 10;
     }
 
-    // Footer: Battery pill + Settings gear + 4 Circular Power Action buttons (monochrome crisp vectors!)
+    // Footer: Battery pill + Settings gear + 4 Circular Power Action buttons
     draw_cc_glyph(cr, "battery", (px + pad + 10) as f64, (cy + 18) as f64, 8.0)?;
     let bat_txt = match read_battery() {
         Some((cap, st)) => format!("{cap}% ({st})"),
@@ -1512,184 +1714,8 @@ fn render_notification_center(
 }
 
 // ============================================================================
-// 1:1 UNITY 7.8 DASH — CLASSIC SCROLLABLE GRID & WINDOWS 7 MEDIA CENTER UI
-// (Windowed by default — Fullscreen ONLY when Dash Maximize toggle selected!)
+// 1:1 CLASSIC UNITY 7.8 / 7.5 DASH (FULL SCOPES & LENSES + SPLIT PREVIEW)
 // ============================================================================
-fn build_media_center_items(assets: &UnityAssets, ui: &UiShellState, cat_idx: usize) -> Vec<(String, ScopeItem)> {
-    // If the user typed a search query, show ALL matching search results across apps/files/scopes!
-    if !ui.dash_query.trim().is_empty() {
-        let mut out = Vec::new();
-        for sec in &ui.dash_sections {
-            for it in &sec.items {
-                out.push((sec.kind.clone(), it.clone()));
-            }
-        }
-        return out;
-    }
-
-    let mut out: Vec<(String, ScopeItem)> = Vec::new();
-    match cat_idx {
-        0 => {
-            // Featured: Unity 7.8 Flagship MUA Suite + Live Info cards
-            let featured_ids = [
-                "unity-files.desktop",
-                "unity-control-center.desktop",
-                "unity-software.desktop",
-                "unity-terminal.desktop",
-                "unity-media-player.desktop",
-                "unity-music.desktop",
-                "unity-photos.desktop",
-                "unity-weather.desktop",
-                "unity-calendar.desktop",
-                "unity-clock.desktop",
-                "unity-maps.desktop",
-                "unity-task-manager.desktop",
-                "unity-notes.desktop",
-                "unity-calculator.desktop",
-            ];
-            for fid in featured_ids {
-                if let Some(a) = assets.apps_index.iter().find(|x| x.id == fid) {
-                    out.push((
-                        "app".into(),
-                        ScopeItem {
-                            title: a.name.clone(),
-                            subtitle: if !a.comment.is_empty() { a.comment.clone() } else { a.generic_name.clone() },
-                            comment: a.comment.clone(),
-                            uri: a.exec_cmd.clone(),
-                            icon: a.icon_name.clone(),
-                        },
-                    ));
-                }
-            }
-            if out.is_empty() {
-                for a in assets.apps_index.iter().take(24) {
-                    out.push(("app".into(), ScopeItem {
-                        title: a.name.clone(),
-                        subtitle: a.comment.clone(),
-                        comment: a.comment.clone(),
-                        uri: a.exec_cmd.clone(),
-                        icon: a.icon_name.clone(),
-                    }));
-                }
-            }
-        }
-        1 => {
-            // ALL installed Applications (searchable & scrollable!)
-            for a in &assets.apps_index {
-                out.push((
-                    "app".into(),
-                    ScopeItem {
-                        title: a.name.clone(),
-                        subtitle: if !a.comment.is_empty() { a.comment.clone() } else { a.generic_name.clone() },
-                        comment: a.comment.clone(),
-                        uri: a.exec_cmd.clone(),
-                        icon: a.icon_name.clone(),
-                    },
-                ));
-            }
-        }
-        2 => {
-            // Media & Music
-            for a in &assets.apps_index {
-                let c = a.categories.to_lowercase();
-                let n = a.name.to_lowercase();
-                if c.contains("audiovideo") || c.contains("audio") || c.contains("video") || c.contains("graphics")
-                    || n.contains("music") || n.contains("media") || n.contains("photo") || n.contains("camera") || n.contains("sound")
-                {
-                    out.push((
-                        "app".into(),
-                        ScopeItem {
-                            title: a.name.clone(),
-                            subtitle: a.comment.clone(),
-                            comment: a.comment.clone(),
-                            uri: a.exec_cmd.clone(),
-                            icon: a.icon_name.clone(),
-                        },
-                    ));
-                }
-            }
-        }
-        3 => {
-            // Files & Utilities
-            for f in crate::assets::search_local_files("", 16) {
-                out.push(("file".into(), f));
-            }
-            for a in &assets.apps_index {
-                let c = a.categories.to_lowercase();
-                if c.contains("utility") || c.contains("office") || c.contains("filesystem") {
-                    out.push((
-                        "app".into(),
-                        ScopeItem {
-                            title: a.name.clone(),
-                            subtitle: a.comment.clone(),
-                            comment: a.comment.clone(),
-                            uri: a.exec_cmd.clone(),
-                            icon: a.icon_name.clone(),
-                        },
-                    ));
-                }
-            }
-        }
-        _ => {
-            // System & Live Info (Live Clock, Weather, Task Manager, Disks, Settings, Logs, Connectivity)
-            let now = Local::now();
-            out.push((
-                "app".into(),
-                ScopeItem {
-                    title: now.format("%l:%M %p").to_string().trim().to_string(),
-                    subtitle: now.format("%A, %B %e, %Y").to_string(),
-                    comment: "Open Unity Clock".into(),
-                    uri: "/opt/unity-7.8/bin/unity-clock".into(),
-                    icon: "unity-clock".into(),
-                },
-            ));
-            let (wx_t, wx_s) = match assets.weather {
-                Some(ref wx) => (format!("{} {}", wx.glyph, wx.temp_text), format!("{} • {}", wx.condition, wx.location)),
-                None => ("Weather".into(), "Open Unity Weather to sync".into()),
-            };
-            out.push((
-                "app".into(),
-                ScopeItem {
-                    title: wx_t,
-                    subtitle: wx_s,
-                    comment: "Open Unity Weather".into(),
-                    uri: "/opt/unity-7.8/bin/unity-weather".into(),
-                    icon: "unity-weather".into(),
-                },
-            ));
-            out.push((
-                "app".into(),
-                ScopeItem {
-                    title: format!("CPU {:.0}% • RAM {:.1} GB", assets.telemetry.cpu_pct, assets.telemetry.ram_used_gb),
-                    subtitle: match assets.telemetry.bat_pct {
-                        Some(b) => format!("Battery {b}% ({}) • Task Manager", assets.telemetry.bat_status),
-                        None => "AC Power • Open Task Manager".into(),
-                    },
-                    comment: "Task Manager".into(),
-                    uri: "/opt/unity-7.8/bin/unity-task-manager".into(),
-                    icon: "unity-task-manager".into(),
-                },
-            ));
-            for a in &assets.apps_index {
-                let c = a.categories.to_lowercase();
-                if c.contains("settings") || c.contains("system") {
-                    out.push((
-                        "app".into(),
-                        ScopeItem {
-                            title: a.name.clone(),
-                            subtitle: a.comment.clone(),
-                            comment: a.comment.clone(),
-                            uri: a.exec_cmd.clone(),
-                            icon: a.icon_name.clone(),
-                        },
-                    ));
-                }
-            }
-        }
-    }
-    out
-}
-
 fn render_dash(
     cr: &Context,
     assets: &mut UnityAssets,
@@ -1698,9 +1724,8 @@ fn render_dash(
     screen_h: i32,
 ) -> cairo::Result<()> {
     let (wx, wy, ww, wh) = work_area(&assets.prefs, screen_w, screen_h);
-    let is_mc = assets.prefs.dash_layout_mode == DashLayoutMode::MediaCenter;
 
-    // Windowed by default! Fullscreen ONLY when user selects the Dash Maximize toggle!
+    // Classic Unity 7.8 windowed Dash by default; expands to fullscreen ONLY when Dash Maximize toggle selected!
     let (dw, dh) = if ui.dash_maximized {
         (ww, wh)
     } else {
@@ -1733,7 +1758,6 @@ fn render_dash(
     }
     cr.restore()?;
 
-    // Crisp Unity 7.8 outer glass bevel (windowed only)
     if !ui.dash_maximized {
         cr.set_source_rgba(1.0, 1.0, 1.0, 0.22);
         cr.rectangle((dx + dw - 2) as f64, dy as f64, 1.0, (dh - 1) as f64);
@@ -1745,19 +1769,16 @@ fn render_dash(
         cr.fill()?;
     }
 
-    // Search Box + Mode Pill + Maximize/Restore Toggle
+    // Authentic Classic Unity 7.8 Full-Width Search Box
     let sx = dx + 18;
     let sy = dy + 16;
     let sw = dw - 36;
     let sh = 40;
-    let max_btn_w = 34;
-    let badge_w = 122;
-    let search_w = sw - badge_w - max_btn_w - 18;
 
-    draw_rounded_rect(cr, sx as f64, sy as f64, search_w as f64, sh as f64, 6.0);
+    draw_rounded_rect(cr, sx as f64, sy as f64, sw as f64, sh as f64, 4.0);
     cr.set_source_rgba(0.0, 0.0, 0.0, 0.34);
     cr.fill_preserve()?;
-    cr.set_source_rgba(1.0, 1.0, 1.0, 0.44);
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.46);
     cr.set_line_width(1.0);
     cr.stroke()?;
 
@@ -1765,74 +1786,43 @@ fn render_dash(
         cr.set_source_surface(mag, (sx + 10) as f64, (sy + 10) as f64)?;
         cr.paint()?;
     }
+    let lens_label = assets
+        .lens_icons
+        .iter()
+        .find(|(id, _, _)| id == &ui.dash_lens)
+        .map(|(_, lbl, _)| lbl.as_str())
+        .unwrap_or("your computer");
     if ui.dash_query.is_empty() {
+        let placeholder = if ui.dash_lens == "home" {
+            "Search your computer".to_string()
+        } else {
+            format!("Search {lens_label}…")
+        };
         draw_text(
             cr,
-            &format!("Search your computer ({} apps)…", assets.apps_index.len()),
-            "Ubuntu Light 13.5",
+            &placeholder,
+            "Ubuntu Light 14",
             (sx + 38) as f64,
-            (sy + 9) as f64,
-            Some(search_w - 54),
-            (1.0, 1.0, 1.0, 0.55),
+            (sy + 8) as f64,
+            Some(sw - 54),
+            (1.0, 1.0, 1.0, 0.54),
             false,
         );
     } else {
         draw_text(
             cr,
             &format!("{}|", ui.dash_query),
-            "Ubuntu Light 13.5",
+            "Ubuntu Light 14",
             (sx + 38) as f64,
-            (sy + 9) as f64,
-            Some(search_w - 54),
+            (sy + 8) as f64,
+            Some(sw - 54),
             (1.0, 1.0, 1.0, 0.98),
             false,
         );
     }
 
-    // Classic / Media Center mode toggle pill
-    let bx = sx + search_w + 9;
-    draw_rounded_rect(cr, bx as f64, (sy + 3) as f64, badge_w as f64, (sh - 6) as f64, 6.0);
-    if is_mc {
-        cr.set_source_rgba(ar, ag, ab, 0.85);
-    } else {
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.14);
-    }
-    cr.fill_preserve()?;
-    cr.set_source_rgba(1.0, 1.0, 1.0, 0.30);
-    cr.set_line_width(1.0);
-    cr.stroke()?;
-    draw_text(
-        cr,
-        if is_mc { "Media Center" } else { "Classic Dash" },
-        "Ubuntu Bold 9",
-        bx as f64,
-        (sy + 11) as f64,
-        Some(badge_w),
-        (1.0, 1.0, 1.0, 0.96),
-        true,
-    );
-    ui.hit_rects.push(HitRect { x: bx, y: sy + 3, w: badge_w, h: sh - 6, action: UiHitAction::ToggleDashLayout });
-
-    // Dash Maximize / Restore toggle button (non-fullscreen unless user selects this!)
-    let mx_btn = bx + badge_w + 9;
-    draw_rounded_rect(cr, mx_btn as f64, (sy + 3) as f64, max_btn_w as f64, (sh - 6) as f64, 6.0);
-    cr.set_source_rgba(1.0, 1.0, 1.0, if ui.dash_maximized { 0.24 } else { 0.12 });
-    cr.fill_preserve()?;
-    cr.set_source_rgba(1.0, 1.0, 1.0, 0.28);
-    cr.stroke()?;
-    let max_ic = if ui.dash_maximized {
-        assets.dash_btn_unmax.as_ref().or(assets.dash_btn_max.as_ref())
-    } else {
-        assets.dash_btn_max.as_ref()
-    };
-    if let Some(ic) = max_ic {
-        cr.set_source_surface(ic, (mx_btn + 7) as f64, (sy + 10) as f64)?;
-        cr.paint()?;
-    }
-    ui.hit_rects.push(HitRect { x: mx_btn, y: sy + 3, w: max_btn_w, h: sh - 6, action: UiHitAction::DashToggleMaximize });
-
     let content_top = sy + sh + 12;
-    let lens_bar_h = 40;
+    let lens_bar_h = 44;
     let content_bottom = dy + dh - lens_bar_h - 6;
 
     if let Some((ref sc_id, ref item, ref desc)) = ui.dash_preview.clone() {
@@ -1846,7 +1836,7 @@ fn render_dash(
         ui.hit_rects.push(HitRect { x: sx, y: content_top, w: 96, h: 30, action: UiHitAction::DashPreviewBack });
 
         let py = content_top + 46;
-        if let Some(ic) = assets.get_icon(&item.icon, 160) {
+        if let Some(ic) = assets.get_icon_or_file(&item.icon, 160) {
             cr.set_source_surface(ic, (sx + 10) as f64, py as f64)?;
             cr.paint()?;
         }
@@ -1862,7 +1852,8 @@ fn render_dash(
             cr.set_source_rgba(ar, ag, ab, 0.88);
             cr.fill()?;
             draw_text(cr, "▶ Play Song", "Ubuntu Bold 10", abx as f64, (by + 7) as f64, Some(130), (1.0, 1.0, 1.0, 1.0), true);
-            ui.hit_rects.push(HitRect { x: abx, y: by, w: 130, h: 32, action: UiHitAction::DashPreviewPlay(item.uri.clone()) });
+            let play_uri = if !item.stream_uri.is_empty() { item.stream_uri.clone() } else { item.uri.clone() };
+            ui.hit_rects.push(HitRect { x: abx, y: by, w: 130, h: 32, action: UiHitAction::DashPreviewPlay(play_uri) });
             abx += 144;
         }
         if !item.uri.is_empty() {
@@ -1875,227 +1866,31 @@ fn render_dash(
             draw_text(cr, lbl, "Ubuntu 10", abx as f64, (by + 7) as f64, Some(150), (1.0, 1.0, 1.0, 1.0), true);
             ui.hit_rects.push(HitRect { x: abx, y: by, w: 150, h: 32, action: UiHitAction::DashPreviewOpen(item.uri.clone()) });
         }
-    } else if is_mc {
-        // ============================================================
-        // WINDOWS 7 MEDIA CENTER-STYLE CROSS-BAR UI IN DASH
-        // (Windowed by default, expands gracefully when maximized!)
-        // ============================================================
-        let ribbon_y = content_top + 6;
-        let ribbon_h = 44;
-
-        // 1. Cinematic Horizontal Category Ribbon (like Windows 7 Media Center main strip)
-        let cat_w = (sw / MEDIA_CENTER_CATEGORIES.len() as i32).clamp(130, 210);
-        let ribbon_start_x = sx + ((sw - cat_w * MEDIA_CENTER_CATEGORIES.len() as i32) / 2).max(0);
-        for (idx, cat_name) in MEDIA_CENTER_CATEGORIES.iter().enumerate() {
-            let cx = ribbon_start_x + (idx as i32) * cat_w;
-            let active = ui.dash_query.is_empty() && idx == ui.mc_category_idx;
-            draw_text(
-                cr,
-                cat_name,
-                if active { "Ubuntu Light 15" } else { "Ubuntu Light 12" },
-                cx as f64,
-                (ribbon_y + if active { 4 } else { 8 }) as f64,
-                Some(cat_w - 6),
-                (1.0, 1.0, 1.0, if active { 1.0 } else { 0.50 }),
-                true,
-            );
-            if active {
-                // Luminous Media Center accent underline bar
-                draw_rounded_rect(cr, (cx + 18) as f64, (ribbon_y + 34) as f64, (cat_w - 36) as f64, 3.0, 1.5);
-                cr.set_source_rgba(ar, ag, ab, 0.96);
-                cr.fill()?;
-            }
-            ui.hit_rects.push(HitRect {
-                x: cx,
-                y: ribbon_y,
-                w: cat_w,
-                h: ribbon_h,
-                action: UiHitAction::MediaCenterCat(idx),
-            });
-        }
-
-        // Subtle glass horizon line below category ribbon
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.14);
-        cr.rectangle(sx as f64, (ribbon_y + ribbon_h) as f64, sw as f64, 1.0);
-        cr.fill()?;
-
-        // 2. Media Center Horizontal Showcase Carousel
-        let info_bar_h = if assets.prefs.dash_info_strip { 44 } else { 0 };
-        let vp_x = sx;
-        let vp_y = ribbon_y + ribbon_h + 14;
-        let vp_w = sw;
-        let vp_h = (content_bottom - vp_y - info_bar_h - 26).max(170);
-
-        let items = build_media_center_items(assets, ui, ui.mc_category_idx);
-        let card_w = if ui.dash_maximized { 204 } else { 184 };
-        let card_h = (vp_h - 14).clamp(160, 224);
-        let card_gap = 16;
-        let n_rows = if ui.dash_maximized && vp_h >= 410 { 2 } else { 1 };
-        let actual_card_h = if n_rows == 2 { (vp_h - 24) / 2 } else { card_h };
-        let card_y0 = vp_y + (vp_h - (n_rows * actual_card_h + (n_rows - 1) * 14)) / 2;
-
-        let n_cols = ((items.len() as i32) + n_rows - 1) / n_rows;
-        let total_w = (n_cols * (card_w + card_gap)).max(vp_w);
-        ui.dash_max_scroll_x = (total_w - vp_w).max(0);
-        if ui.dash_scroll_x > ui.dash_max_scroll_x {
-            ui.dash_scroll_x = ui.dash_max_scroll_x;
-        }
-
-        cr.save()?;
-        cr.rectangle(vp_x as f64, vp_y as f64, vp_w as f64, vp_h as f64);
-        cr.clip();
-
-        for (idx, (kind, item)) in items.iter().enumerate() {
-            let col = (idx as i32) / n_rows;
-            let row = (idx as i32) % n_rows;
-            let tx = vp_x + 4 + col * (card_w + card_gap) - ui.dash_scroll_x;
-            let ty = card_y0 + row * (actual_card_h + 14);
-            if tx + card_w < vp_x || tx > vp_x + vp_w {
-                continue;
-            }
-            let is_lead = idx == 0;
-
-            // Cinematic Aero/Chameleon glass showcase card
-            draw_rounded_rect(cr, (tx + 2) as f64, (ty + 4) as f64, card_w as f64, actual_card_h as f64, 10.0);
-            cr.set_source_rgba(0.0, 0.0, 0.0, 0.32);
-            cr.fill()?;
-
-            let cgrad = LinearGradient::new(tx as f64, ty as f64, tx as f64, (ty + actual_card_h) as f64);
-            if is_lead {
-                cgrad.add_color_stop_rgba(0.0, ar * 0.55 + 0.16, ag * 0.55 + 0.16, ab * 0.55 + 0.16, 0.52);
-                cgrad.add_color_stop_rgba(0.48, 1.0, 1.0, 1.0, 0.12);
-                cgrad.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.34);
-            } else {
-                cgrad.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.18);
-                cgrad.add_color_stop_rgba(0.45, 1.0, 1.0, 1.0, 0.07);
-                cgrad.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.30);
-            }
-            draw_rounded_rect(cr, tx as f64, ty as f64, card_w as f64, actual_card_h as f64, 10.0);
-            cr.set_source(&cgrad)?;
-            cr.fill_preserve()?;
-            if is_lead {
-                cr.set_source_rgba(ar, ag, ab, 0.92);
-                cr.set_line_width(1.8);
-            } else {
-                cr.set_source_rgba(1.0, 1.0, 1.0, 0.24);
-                cr.set_line_width(1.0);
-            }
-            cr.stroke()?;
-
-            // Top glass specular gleam
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.20);
-            cr.rectangle((tx + 12) as f64, (ty + 2) as f64, (card_w - 24) as f64, 1.0);
-            cr.fill()?;
-
-            // Crisp 56px centered icon
-            if let Some(ic) = assets.get_icon(&item.icon, 56) {
-                let iw = ic.width();
-                cr.set_source_surface(ic, (tx + (card_w - iw) / 2) as f64, (ty + 22) as f64)?;
-                cr.paint()?;
-            }
-
-            // Title + clean subtitle
-            draw_text(
-                cr,
-                &item.title,
-                "Ubuntu Bold 10",
-                (tx + 10) as f64,
-                (ty + actual_card_h - 62) as f64,
-                Some(card_w - 20),
-                (1.0, 1.0, 1.0, 0.98),
-                true,
-            );
-            if !item.subtitle.is_empty() {
-                draw_text(
-                    cr,
-                    &item.subtitle,
-                    "Ubuntu 8",
-                    (tx + 10) as f64,
-                    (ty + actual_card_h - 40) as f64,
-                    Some(card_w - 20),
-                    (0.92, 0.92, 0.94, 0.72),
-                    true,
-                );
-            }
-
-            let vis_x = tx.max(vp_x);
-            let vis_w = (tx + card_w).min(vp_x + vp_w) - vis_x;
-            if vis_w > 8 {
-                ui.hit_rects.push(HitRect {
-                    x: vis_x,
-                    y: ty,
-                    w: vis_w,
-                    h: actual_card_h,
-                    action: UiHitAction::DashResult(kind.clone(), item.clone()),
-                });
-            }
-        }
-        cr.restore()?;
-
-        // Horizontal Carousel Scroll Rail + Prev/Next arrows
-        let rail_y = vp_y + vp_h + 6;
-        if ui.dash_max_scroll_x > 0 {
-            let track_x = vp_x + 30;
-            let track_w = (vp_w - 60).max(80);
-            draw_rounded_rect(cr, track_x as f64, rail_y as f64, track_w as f64, 5.0, 2.5);
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.16);
-            cr.fill()?;
-            let thumb_w = ((vp_w as f64 / total_w.max(1) as f64) * track_w as f64).clamp(40.0, track_w as f64);
-            let frac = ui.dash_scroll_x as f64 / ui.dash_max_scroll_x.max(1) as f64;
-            let thumb_x = track_x as f64 + frac * (track_w as f64 - thumb_w);
-            draw_rounded_rect(cr, thumb_x, rail_y as f64, thumb_w, 5.0, 2.5);
-            cr.set_source_rgba(ar, ag, ab, 0.92);
-            cr.fill()?;
-
-            draw_text(cr, "‹", "Ubuntu Bold 12", (vp_x + 4) as f64, (rail_y - 8) as f64, Some(22), (1.0, 1.0, 1.0, 0.88), true);
-            ui.hit_rects.push(HitRect { x: vp_x, y: rail_y - 8, w: 26, h: 22, action: UiHitAction::DashScrollBy(-240) });
-            draw_text(cr, "›", "Ubuntu Bold 12", (vp_x + vp_w - 26) as f64, (rail_y - 8) as f64, Some(22), (1.0, 1.0, 1.0, 0.88), true);
-            ui.hit_rects.push(HitRect { x: vp_x + vp_w - 26, y: rail_y - 8, w: 26, h: 22, action: UiHitAction::DashScrollBy(240) });
-        }
-
-        // 3. Compact Windows 7 Media Center Live Info Strip directly above Lens Bar
-        if assets.prefs.dash_info_strip {
-            let iy = content_bottom - 38;
-            draw_rounded_rect(cr, sx as f64, iy as f64, sw as f64, 34.0, 7.0);
-            cr.set_source_rgba(0.0, 0.0, 0.0, 0.28);
-            cr.fill_preserve()?;
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.12);
-            cr.stroke()?;
-
-            let now = Local::now();
-            let t_txt = now.format("%l:%M %p  •  %a, %b %e").to_string().trim().to_string();
-            draw_text(cr, &t_txt, "Ubuntu Bold 9", (sx + 14) as f64, (iy + 9) as f64, Some(210), (1.0, 1.0, 1.0, 0.94), false);
-            ui.hit_rects.push(HitRect { x: sx, y: iy, w: 220, h: 34, action: UiHitAction::OpenCommand("/opt/unity-7.8/bin/unity-clock".into()) });
-
-            let wx_txt = match assets.weather {
-                Some(ref wx) => format!("{} {}  •  {}", wx.glyph, wx.temp_text, wx.condition),
-                None => "☀ Weather".to_string(),
-            };
-            let wx_x = sx + sw / 2 - 110;
-            draw_text(cr, &wx_txt, "Ubuntu 9", wx_x as f64, (iy + 9) as f64, Some(220), (1.0, 1.0, 1.0, 0.88), true);
-            ui.hit_rects.push(HitRect { x: wx_x, y: iy, w: 220, h: 34, action: UiHitAction::OpenCommand("/opt/unity-7.8/bin/unity-weather".into()) });
-
-            let tel_txt = format!(
-                "CPU {:.0}%  •  RAM {:.1}/{:.0} GB{}",
-                assets.telemetry.cpu_pct,
-                assets.telemetry.ram_used_gb,
-                assets.telemetry.ram_total_gb,
-                assets.telemetry.bat_pct.map(|b| format!("  •  BAT {b}%")).unwrap_or_default()
-            );
-            let tel_x = sx + sw - 260;
-            draw_text(cr, &tel_txt, "Ubuntu 8.5", tel_x as f64, (iy + 9) as f64, Some(246), (1.0, 1.0, 1.0, 0.82), false);
-            ui.hit_rects.push(HitRect { x: tel_x, y: iy, w: 256, h: 34, action: UiHitAction::OpenCommand("/opt/unity-7.8/bin/unity-task-manager".into()) });
-        }
+    } else if ui.dash_sections.is_empty() {
+        let msg = if ui.dash_searching {
+            format!("Searching {lens_label}…")
+        } else if ui.dash_query.is_empty() {
+            format!("Type to search {lens_label}")
+        } else {
+            format!("No results found in {lens_label} for \"{}\"", ui.dash_query)
+        };
+        draw_text(
+            cr,
+            &msg,
+            "Ubuntu Light 14",
+            sx as f64,
+            (content_top + 120) as f64,
+            Some(sw),
+            (1.0, 1.0, 1.0, 0.62),
+            true,
+        );
     } else {
-        // ============================================================
-        // CLASSIC UNITY 7.8 SCROLLABLE BORDERLESS ICON GRID (ALL APPS!)
-        // ============================================================
+        // Classic Unity 7.8 Scrollable Borderless 6-Column Icon-Over-Label Grid (ALL Apps, Files & Scopes!)
         let vp_h = (content_bottom - content_top).max(160);
         let cols = if ui.dash_maximized { 8 } else { 6 };
         let cell_w = (sw - 12) / cols;
         let cell_h = 92;
 
-        // Calculate total vertical height across all sections
         let mut total_h = 0;
         for sec in &ui.dash_sections {
             let rows_used = ((sec.items.len() as i32) + cols - 1) / cols;
@@ -2115,7 +1910,7 @@ fn render_dash(
             if cy + 28 >= content_top && cy <= content_bottom {
                 draw_text(
                     cr,
-                    &format!("{} ({})", sec.title, sec.items.len()),
+                    &sec.title,
                     "Ubuntu 11",
                     sx as f64,
                     cy as f64,
@@ -2137,7 +1932,7 @@ fn render_dash(
                 if iy + cell_h < content_top || iy > content_bottom {
                     continue;
                 }
-                if let Some(ic) = assets.get_icon(&item.icon, 52) {
+                if let Some(ic) = assets.get_icon_or_file(&item.icon, 52) {
                     let iw = ic.width();
                     cr.set_source_surface(ic, (ix + (cell_w - iw) / 2) as f64, (iy + 4) as f64)?;
                     cr.paint()?;
@@ -2169,7 +1964,6 @@ fn render_dash(
         }
         cr.restore()?;
 
-        // Sleek vertical scrollbar on right when content overflows
         if ui.dash_max_scroll_y > 0 {
             let sb_x = sx + sw - 6;
             draw_rounded_rect(cr, sb_x as f64, content_top as f64, 4.0, vp_h as f64, 2.0);
@@ -2184,9 +1978,9 @@ fn render_dash(
         }
     }
 
-    // Classic Unity 7 Bottom Monochrome Icon-Only Lens Bar
+    // Authentic Unity 7.5 / 7.8 Bottom Monochrome Lens Bar with white downward active triangle pip
     let ly = dy + dh - lens_bar_h;
-    cr.set_source_rgba(0.0, 0.0, 0.0, 0.28);
+    cr.set_source_rgba(0.0, 0.0, 0.0, 0.32);
     cr.rectangle(dx as f64, ly as f64, dw as f64, lens_bar_h as f64);
     cr.fill()?;
     cr.set_source_rgba(1.0, 1.0, 1.0, 0.14);
@@ -2199,14 +1993,19 @@ fn render_dash(
     for (idx, (sid, _lbl, ic_opt)) in assets.lens_icons.iter().enumerate() {
         let lx = start_x + (idx as i32) * step;
         let is_act = ui.dash_lens == *sid;
-        if let Some(ref ic) = ic_opt {
-            cr.set_source_surface(ic, (lx + 12) as f64, (ly + 10) as f64)?;
-            cr.paint_with_alpha(if is_act { 1.0 } else { 0.55 })?;
-        }
         if is_act {
-            cr.set_source_rgba(ar, ag, ab, 0.98);
-            cr.rectangle((lx + 8) as f64, (ly + lens_bar_h - 3) as f64, 28.0, 2.5);
+            // Classic Unity 7 downward white triangle pip at top of active Lens
+            let cx = (lx + step / 2) as f64;
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.96);
+            cr.move_to(cx - 5.0, (ly + 1) as f64);
+            cr.line_to(cx + 5.0, (ly + 1) as f64);
+            cr.line_to(cx, (ly + 7) as f64);
+            cr.close_path();
             cr.fill()?;
+        }
+        if let Some(ref ic) = ic_opt {
+            cr.set_source_surface(ic, (lx + 12) as f64, (ly + 13) as f64)?;
+            cr.paint_with_alpha(if is_act { 1.0 } else { 0.50 })?;
         }
         ui.hit_rects.push(HitRect { x: lx, y: ly, w: step, h: lens_bar_h, action: UiHitAction::DashLens(sid.clone()) });
     }

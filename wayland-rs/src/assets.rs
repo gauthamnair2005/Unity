@@ -56,10 +56,12 @@ pub struct ScopeItem {
     pub title: String,
     #[serde(default)]
     pub subtitle: String,
-    #[serde(default)]
+    #[serde(default, alias = "summary")]
     pub comment: String,
     #[serde(default)]
     pub uri: String,
+    #[serde(default)]
+    pub stream_uri: String,
     #[serde(default)]
     pub icon: String,
 }
@@ -84,20 +86,12 @@ pub enum PanelPos {
     Bottom,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DashLayoutMode {
-    Classic,
-    MediaCenter,
-}
-
 #[derive(Clone, Debug)]
 pub struct ShellPrefs {
     pub launcher_pos: LauncherPos,
     pub launcher_dock_mode: bool,
     pub launcher_glass_tiles: bool,
     pub panel_pos: PanelPos,
-    pub dash_layout_mode: DashLayoutMode,
-    pub dash_info_strip: bool,
     pub show_panel_weather: bool,
     pub accent_rgb: (f64, f64, f64),
     pub accent_mode_chameleon: bool,
@@ -110,8 +104,6 @@ impl Default for ShellPrefs {
             launcher_dock_mode: false,
             launcher_glass_tiles: false,
             panel_pos: PanelPos::Top,
-            dash_layout_mode: DashLayoutMode::Classic,
-            dash_info_strip: true,
             show_panel_weather: true,
             accent_rgb: (0xDD as f64 / 255.0, 0x48 as f64 / 255.0, 0x14 as f64 / 255.0),
             accent_mode_chameleon: false,
@@ -149,9 +141,32 @@ pub struct MediaNowPlaying {
 }
 
 #[derive(Clone, Debug)]
+pub struct WifiNetwork {
+    pub ssid: String,
+    pub signal: i32,
+    pub secured: bool,
+    pub active: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct BtDevice {
+    pub mac: String,
+    pub name: String,
+    pub connected: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct AudioSink {
+    pub name: String,
+    pub desc: String,
+    pub active: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct NotifEntry {
     pub app: String,
     pub summary: String,
+    #[allow(dead_code)]
     pub body: String,
     pub time: String,
 }
@@ -160,8 +175,11 @@ pub struct NotifEntry {
 pub struct ControlCenterState {
     pub wifi_on: bool,
     pub wifi_ssid: String,
+    pub wifi_networks: Vec<WifiNetwork>,
     pub bt_on: bool,
     pub bt_label: String,
+    pub bt_devices: Vec<BtDevice>,
+    pub audio_sinks: Vec<AudioSink>,
     pub dnd_on: bool,
     pub power_profile: String,
     pub fn_lock: bool,
@@ -177,8 +195,11 @@ impl Default for ControlCenterState {
         Self {
             wifi_on: true,
             wifi_ssid: "Connected".to_string(),
+            wifi_networks: Vec::new(),
             bt_on: false,
             bt_label: "Off".to_string(),
+            bt_devices: Vec::new(),
+            audio_sinks: Vec::new(),
             dnd_on: false,
             power_profile: "Balanced".to_string(),
             fn_lock: false,
@@ -210,13 +231,19 @@ pub struct UnityAssets {
 
     // Ambiance fallback window buttons (for SSD apps)
     pub btn_close_active: Option<ImageSurface>,
+    #[allow(dead_code)]
     pub btn_close_hover: Option<ImageSurface>,
+    #[allow(dead_code)]
     pub btn_close_inactive: Option<ImageSurface>,
     pub btn_min_active: Option<ImageSurface>,
+    #[allow(dead_code)]
     pub btn_min_hover: Option<ImageSurface>,
+    #[allow(dead_code)]
     pub btn_min_inactive: Option<ImageSurface>,
     pub btn_max_active: Option<ImageSurface>,
+    #[allow(dead_code)]
     pub btn_max_hover: Option<ImageSurface>,
+    #[allow(dead_code)]
     pub btn_max_inactive: Option<ImageSurface>,
 
     // Panel monochrome indicator icons
@@ -895,6 +922,14 @@ impl UnityAssets {
         }
         self.icon_cache.get(&key)
     }
+
+    pub fn get_icon_or_file(&mut self, name_or_path: &str, size: i32) -> Option<&ImageSurface> {
+        if name_or_path.starts_with('/') && Path::new(name_or_path).is_file() {
+            self.get_file_image(name_or_path, size)
+        } else {
+            self.get_icon(name_or_path, size)
+        }
+    }
 }
 
 /// Queries the persistent Unity 7.8 multi-threaded scopes daemon over Unix socket.
@@ -902,19 +937,82 @@ pub fn query_scope_daemon(payload: &serde_json::Value) -> serde_json::Value {
     let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
     let sock_path = format!("{runtime}/unity-78-scopes.sock");
     let Ok(mut stream) = UnixStream::connect(&sock_path) else {
-        return serde_json::json!({});
+        return serde_json::json!([]);
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(2500)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(5500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(1000)));
     if writeln!(stream, "{}", payload).is_err() {
-        return serde_json::json!({});
+        return serde_json::json!([]);
     }
     let mut line = String::new();
     let mut reader = BufReader::new(stream);
     if reader.read_line(&mut line).is_ok() {
-        serde_json::from_str(&line).unwrap_or_else(|_| serde_json::json!({}))
+        serde_json::from_str(&line).unwrap_or_else(|_| serde_json::json!([]))
     } else {
-        serde_json::json!({})
+        serde_json::json!([])
+    }
+}
+
+/// Resolves a remote scope icon URL (http/https) into a local cached thumbnail or provider SVG.
+pub fn resolve_scope_icon(kind: &str, raw_icon: &str) -> String {
+    let ic = raw_icon.trim();
+    if ic.starts_with("http://") || ic.starts_with("https://") {
+        let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
+        let cache_dir = format!("{runtime}/unity-78-thumbs");
+        let _ = fs::create_dir_all(&cache_dir);
+        // Deterministic FNV-1a 64-bit hash for URL filename
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in ic.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        let dst = format!("{cache_dir}/{h:016x}.img");
+        if Path::new(&dst).is_file() {
+            return dst;
+        }
+        let ok = Command::new("curl")
+            .args([
+                "-fsSL",
+                "--max-time",
+                "2",
+                "--max-filesize",
+                "2097152",
+                "-A",
+                "Mozilla/5.0 Unity-7.8",
+                "-o",
+                &dst,
+                ic,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok && Path::new(&dst).metadata().map(|m| m.len() > 64).unwrap_or(false) {
+            return dst;
+        }
+        let _ = fs::remove_file(&dst);
+    } else if !ic.is_empty() {
+        return ic.to_string();
+    }
+    let fallback = match kind {
+        "knowledge" => format!("{UNITY_ICONS}/provider-wikipedia.svg"),
+        "news" => format!("{UNITY_ICONS}/provider-news.svg"),
+        "chat" => format!("{UNITY_ICONS}/provider-chat.svg"),
+        "amazon" => format!("{UNITY_ICONS}/provider-amazon.svg"),
+        "books" => format!("{UNITY_ICONS}/provider-books.svg"),
+        "recipes" => format!("{UNITY_ICONS}/provider-recipes.svg"),
+        "video" => format!("{UNITY_ICONS}/provider-video.svg"),
+        "music" => format!("{UNITY_ICONS}/provider-music.svg"),
+        "photos" => format!("{UNITY_ICONS}/provider-photos.svg"),
+        "weather" => format!("{UNITY_ICONS}/provider-weather.svg"),
+        _ => "applications-internet".to_string(),
+    };
+    if Path::new(&fallback).is_file() {
+        fallback
+    } else {
+        "applications-internet".to_string()
     }
 }
 
@@ -937,6 +1035,7 @@ pub fn search_local_files(query: &str, limit: usize) -> Vec<ScopeItem> {
                     subtitle: sub.to_string(),
                     comment: root.to_string_lossy().to_string(),
                     uri: format!("file://{}", entry.path().to_string_lossy()),
+                    stream_uri: String::new(),
                     icon: if is_dir {
                         "folder".to_string()
                     } else {
@@ -1162,6 +1261,123 @@ impl ControlCenterState {
     }
 }
 
+pub fn scan_wifi_networks() -> Vec<WifiNetwork> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let Ok(res) = Command::new("nmcli")
+        .args(["-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list"])
+        .output()
+    else {
+        return out;
+    };
+    if !res.status.success() {
+        return out;
+    }
+    let txt = String::from_utf8_lossy(&res.stdout);
+    for line in txt.lines() {
+        let parts: Vec<&str> = line.split(':').collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        let active = parts[0].trim() == "*";
+        let ssid = parts[1].trim().to_string();
+        if ssid.is_empty() || !seen.insert(ssid.clone()) {
+            continue;
+        }
+        let signal = parts[2].trim().parse::<i32>().unwrap_or(50);
+        let sec = parts[3].trim();
+        let secured = !sec.is_empty() && sec != "--";
+        out.push(WifiNetwork {
+            ssid,
+            signal,
+            secured,
+            active,
+        });
+    }
+    out.sort_by(|a, b| b.active.cmp(&a.active).then_with(|| b.signal.cmp(&a.signal)));
+    out.truncate(12);
+    out
+}
+
+pub fn scan_bt_devices() -> Vec<BtDevice> {
+    let mut out = Vec::new();
+    let Ok(res) = Command::new("bluetoothctl").args(["devices"]).output() else {
+        return out;
+    };
+    if !res.status.success() {
+        return out;
+    }
+    let txt = String::from_utf8_lossy(&res.stdout);
+    for line in txt.lines() {
+        let Some(rest) = line.strip_prefix("Device ") else { continue };
+        let mut parts = rest.splitn(2, ' ');
+        let Some(mac) = parts.next() else { continue };
+        let name = parts.next().unwrap_or(mac).trim().to_string();
+        let connected = Command::new("bluetoothctl")
+            .args(["info", mac])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains("Connected: yes"))
+            .unwrap_or(false);
+        out.push(BtDevice {
+            mac: mac.to_string(),
+            name,
+            connected,
+        });
+    }
+    out.sort_by(|a, b| b.connected.cmp(&a.connected).then_with(|| a.name.cmp(&b.name)));
+    out.truncate(10);
+    out
+}
+
+pub fn scan_audio_sinks() -> Vec<AudioSink> {
+    let mut out = Vec::new();
+    let def_sink = Command::new("pactl")
+        .arg("get-default-sink")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    let Ok(res) = Command::new("pactl").args(["list", "sinks"]).output() else {
+        return out;
+    };
+    if !res.status.success() {
+        return out;
+    }
+    let txt = String::from_utf8_lossy(&res.stdout);
+    let mut cur_name = String::new();
+    let mut cur_desc = String::new();
+    for line in txt.lines() {
+        let l = line.trim();
+        if l.starts_with("Sink #") {
+            if !cur_name.is_empty() {
+                let active = cur_name == def_sink;
+                out.push(AudioSink {
+                    name: cur_name.clone(),
+                    desc: if cur_desc.is_empty() { cur_name.clone() } else { cur_desc.clone() },
+                    active,
+                });
+            }
+            cur_name.clear();
+            cur_desc.clear();
+        } else if let Some(v) = l.strip_prefix("Name:") {
+            cur_name = v.trim().to_string();
+        } else if let Some(v) = l.strip_prefix("Description:") {
+            cur_desc = v.trim().to_string();
+        }
+    }
+    if !cur_name.is_empty() {
+        let active = cur_name == def_sink;
+        out.push(AudioSink {
+            name: cur_name.clone(),
+            desc: if cur_desc.is_empty() { cur_name } else { cur_desc },
+            active,
+        });
+    }
+    out.truncate(8);
+    out
+}
+
 fn read_mpris_now_playing() -> Option<MediaNowPlaying> {
     let out = Command::new("playerctl")
         .args(["metadata", "--format", "{{playerName}}\t{{status}}\t{{title}}\t{{artist}}\t{{mpris:artUrl}}"])
@@ -1358,15 +1574,6 @@ pub fn read_shell_prefs(raw_wp_rgb: (f64, f64, f64)) -> ShellPrefs {
                         p.panel_pos = PanelPos::Bottom;
                     }
                 }
-                if let Some(v) = obj.get("dash_layout_mode").and_then(|v| v.as_str()) {
-                    let vl = v.to_lowercase();
-                    if vl == "mediacenter" || vl == "media-center" || vl == "metro" {
-                        p.dash_layout_mode = DashLayoutMode::MediaCenter;
-                    }
-                }
-                if let Some(v) = obj.get("dash_metro_info_tiles").and_then(|v| v.as_bool()) {
-                    p.dash_info_strip = v;
-                }
             }
         }
     }
@@ -1389,19 +1596,6 @@ pub fn read_shell_prefs(raw_wp_rgb: (f64, f64, f64)) -> ShellPrefs {
         p.panel_pos = PanelPos::Bottom;
     } else if ppos.eq_ignore_ascii_case("top") {
         p.panel_pos = PanelPos::Top;
-    }
-    let dmode = read_gsettings_string("com.canonical.Unity.Dash", "layout-mode");
-    let dl = dmode.to_lowercase();
-    if dl == "mediacenter" || dl == "media-center" || dl == "metro" {
-        p.dash_layout_mode = DashLayoutMode::MediaCenter;
-    } else if dl == "classic" {
-        p.dash_layout_mode = DashLayoutMode::Classic;
-    }
-    let minfo = read_gsettings_string("com.canonical.Unity.Dash", "metro-live-info-tiles");
-    if minfo == "true" {
-        p.dash_info_strip = true;
-    } else if minfo == "false" {
-        p.dash_info_strip = false;
     }
 
     p

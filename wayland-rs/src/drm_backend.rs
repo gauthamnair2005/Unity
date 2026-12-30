@@ -25,7 +25,9 @@ use smithay::backend::session::{Event as SessionEvent, Session};
 use smithay::backend::udev::{all_gpus, primary_gpu};
 use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
 use smithay::reexports::drm::control::{connector, Device as ControlDevice};
-use smithay::reexports::input::{Device as InputDevice, Led, Libinput, ScrollMethod};
+use smithay::reexports::input::{
+    ClickMethod, Device as InputDevice, Led, Libinput, ScrollMethod, TapButtonMap,
+};
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_server::{Display, ListeningSocket};
 use smithay::utils::{DeviceFd, Transform};
@@ -130,7 +132,10 @@ fn apply_input_prefs(dev: &mut InputDevice, prefs: &InputPrefs) {
     let is_touchpad = dev.config_tap_finger_count() > 0;
     if is_touchpad {
         let _ = dev.config_tap_set_enabled(prefs.touchpad_tap_to_click);
+        let _ = dev.config_tap_set_button_map(TapButtonMap::LeftRightMiddle);
         let _ = dev.config_tap_set_drag_enabled(prefs.touchpad_tap_and_drag);
+        let _ = dev.config_tap_set_drag_lock_enabled(prefs.touchpad_tap_and_drag);
+        let _ = dev.config_click_set_method(ClickMethod::Clickfinger);
         let _ = dev.config_dwt_set_enabled(prefs.touchpad_dwt);
         let _ = dev.config_scroll_set_natural_scroll_enabled(prefs.touchpad_natural_scroll);
         let _ = dev.config_scroll_set_method(if prefs.touchpad_two_finger_scroll {

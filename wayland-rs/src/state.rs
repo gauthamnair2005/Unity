@@ -4,13 +4,14 @@
 //! native 3/4-finger libinput swipe/pinch gestures, live Dash scopes search, HUD, and Expo.
 
 use crate::assets::{
-    query_scope_daemon, running_comm_set, search_local_files, set_backlight_pct, set_volume_pct,
-    spawn_detached, toggle_volume_mute, DashLayoutMode, DashSection, ScopeItem, TileKind,
-    UnityAssets,
+    query_scope_daemon, resolve_scope_icon, running_comm_set, scan_audio_sinks, scan_bt_devices,
+    scan_wifi_networks, search_local_files, set_backlight_pct, set_volume_pct, spawn_detached,
+    toggle_volume_mute, AudioSink, BtDevice, DashSection, ScopeItem, TileKind, UnityAssets,
+    WifiNetwork,
 };
 use crate::ui::{
-    render_shell_overlay, render_wallpaper_buffer, render_window_frame, work_area, IndicatorMenu,
-    UiHitAction, UiShellState, BORDER_W, TITLEBAR_H,
+    render_shell_overlay, render_wallpaper_buffer, render_window_frame, work_area, CcPage,
+    IndicatorMenu, UiHitAction, UiShellState, BORDER_W, TITLEBAR_H,
 };
 use chrono::{Datelike, Local};
 use cairo::{Context, Format, ImageSurface};
@@ -108,6 +109,20 @@ pub struct ActiveDrag {
     pub start_win_loc: Point<i32, Logical>,
 }
 
+pub struct ActiveResize {
+    pub window: Window,
+    pub edges: xdg_toplevel::ResizeEdge,
+    pub start_pointer: Point<f64, Logical>,
+    pub start_win_loc: Point<i32, Logical>,
+    pub start_win_size: Size<i32, Logical>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActiveSlider {
+    Brightness,
+    Volume,
+}
+
 #[allow(dead_code)]
 pub struct UnityState {
     pub display_handle: DisplayHandle,
@@ -150,6 +165,9 @@ pub struct UnityState {
     pub output: Option<Output>,
     pub window_meta: HashMap<u32, WindowMeta>,
     pub active_drag: Option<ActiveDrag>,
+    pub active_resize: Option<ActiveResize>,
+    pub active_slider: Option<ActiveSlider>,
+    pub last_slider_hw_apply: Instant,
     pub pointer_pos: Point<f64, Logical>,
     pub show_desktop: bool,
 
@@ -172,6 +190,9 @@ pub struct UnityState {
     pub last_status_tick: Instant,
     pub pending_dash_results: Arc<Mutex<Option<(u64, Vec<DashSection>)>>>,
     pub pending_dash_preview: Arc<Mutex<Option<(String, ScopeItem, String)>>>,
+    pub pending_cc_wifi: Arc<Mutex<Option<Vec<WifiNetwork>>>>,
+    pub pending_cc_bt: Arc<Mutex<Option<Vec<BtDevice>>>>,
+    pub pending_cc_audio: Arc<Mutex<Option<Vec<AudioSink>>>>,
     pub dash_search_seq: u64,
     pub socket_name: String,
 }
@@ -260,6 +281,9 @@ impl UnityState {
             output: None,
             window_meta: HashMap::new(),
             active_drag: None,
+            active_resize: None,
+            active_slider: None,
+            last_slider_hw_apply: Instant::now() - Duration::from_secs(1),
             pointer_pos: Point::from(((screen_w / 2) as f64, (screen_h / 2) as f64)),
             show_desktop: false,
             swipe_fingers: 0,
@@ -278,6 +302,9 @@ impl UnityState {
             last_status_tick: Instant::now(),
             pending_dash_results: Arc::new(Mutex::new(None)),
             pending_dash_preview: Arc::new(Mutex::new(None)),
+            pending_cc_wifi: Arc::new(Mutex::new(None)),
+            pending_cc_bt: Arc::new(Mutex::new(None)),
+            pending_cc_audio: Arc::new(Mutex::new(None)),
             dash_search_seq: 0,
             socket_name: String::new(),
         };
@@ -309,6 +336,7 @@ impl UnityState {
             if let Some((seq, secs)) = guard.take() {
                 if seq == self.dash_search_seq && self.ui.dash_open {
                     self.ui.dash_sections = secs;
+                    self.ui.dash_searching = false;
                     self.overlay_dirty = true;
                 }
             }
@@ -319,6 +347,25 @@ impl UnityState {
                     self.ui.dash_preview = Some(prev);
                     self.overlay_dirty = true;
                 }
+            }
+        }
+        // Consume async Control Center Wi-Fi / Bluetooth / Audio scan results
+        if let Ok(mut guard) = self.pending_cc_wifi.lock() {
+            if let Some(nets) = guard.take() {
+                self.assets.cc.wifi_networks = nets;
+                self.overlay_dirty = true;
+            }
+        }
+        if let Ok(mut guard) = self.pending_cc_bt.lock() {
+            if let Some(devs) = guard.take() {
+                self.assets.cc.bt_devices = devs;
+                self.overlay_dirty = true;
+            }
+        }
+        if let Ok(mut guard) = self.pending_cc_audio.lock() {
+            if let Some(sinks) = guard.take() {
+                self.assets.cc.audio_sinks = sinks;
+                self.overlay_dirty = true;
             }
         }
 
@@ -782,6 +829,39 @@ impl UnityState {
             .collect();
     }
 
+    pub fn spawn_cc_scan(&mut self, page: CcPage) {
+        match page {
+            CcPage::Wifi => {
+                let dest = Arc::clone(&self.pending_cc_wifi);
+                std::thread::spawn(move || {
+                    let nets = scan_wifi_networks();
+                    if let Ok(mut g) = dest.lock() {
+                        *g = Some(nets);
+                    }
+                });
+            }
+            CcPage::Bluetooth => {
+                let dest = Arc::clone(&self.pending_cc_bt);
+                std::thread::spawn(move || {
+                    let devs = scan_bt_devices();
+                    if let Ok(mut g) = dest.lock() {
+                        *g = Some(devs);
+                    }
+                });
+            }
+            CcPage::Audio => {
+                let dest = Arc::clone(&self.pending_cc_audio);
+                std::thread::spawn(move || {
+                    let sinks = scan_audio_sinks();
+                    if let Ok(mut g) = dest.lock() {
+                        *g = Some(sinks);
+                    }
+                });
+            }
+            CcPage::Main => {}
+        }
+    }
+
     pub fn trigger_dash_search(&mut self) {
         self.dash_search_seq += 1;
         let seq = self.dash_search_seq;
@@ -789,6 +869,8 @@ impl UnityState {
         let lens = self.ui.dash_lens.clone();
         let apps = self.assets.apps_index.clone();
         let dest = Arc::clone(&self.pending_dash_results);
+        self.ui.dash_searching = true;
+        self.overlay_dirty = true;
 
         std::thread::spawn(move || {
             let mut sections: Vec<DashSection> = Vec::new();
@@ -827,6 +909,7 @@ impl UnityState {
                         subtitle: if !a.comment.is_empty() { a.comment.clone() } else { a.generic_name.clone() },
                         comment: a.comment.clone(),
                         uri: a.exec_cmd.clone(),
+                        stream_uri: String::new(),
                         icon: a.icon_name.clone(),
                     })
                     .collect();
@@ -839,9 +922,9 @@ impl UnityState {
                 }
             }
 
-            // 2. Local Files SECOND
-            if (lens == "home" || lens == "files") && !q.is_empty() {
-                let files = search_local_files(&q, 6);
+            // 2. Local Files SECOND (always populated on Files lens, or on Home lens when typing)
+            if lens == "files" || (lens == "home" && !q.is_empty()) {
+                let files = search_local_files(&q, if lens == "files" { 36 } else { 6 });
                 if !files.is_empty() {
                     sections.push(DashSection {
                         title: "Files & Folders".to_string(),
@@ -851,7 +934,7 @@ impl UnityState {
                 }
             }
 
-            // 3. Remote Scopes in strict Unity 7.8 hierarchy (Wikipedia -> Photos -> News -> Rest)
+            // 3. ALL 10 Online Unity 7.8 Scopes via persistent unity-78-scope-daemon Unix socket
             let spec_map = [
                 ("wiki:", "knowledge"),
                 ("weather:", "weather"),
@@ -878,35 +961,63 @@ impl UnityState {
                 }
             }
 
+            let scope_title = |id: &str| -> &'static str {
+                match id {
+                    "knowledge" => "Reference — Wikipedia",
+                    "photos" => "Photos & Pictures",
+                    "news" => "News & Headlines",
+                    "chat" => "AI Chat",
+                    "weather" => "Weather",
+                    "video" => "Videos — YouTube",
+                    "music" => "Music",
+                    "amazon" => "Shopping",
+                    "books" => "Books",
+                    "recipes" => "Recipes",
+                    _ => "Results",
+                }
+            };
+
+            let dedicated_lens = forced.is_some() || (lens != "home" && lens != "applications" && lens != "files");
             let targets: Vec<(&str, &str)> = if let Some(fsc) = forced {
-                vec![(fsc, fsc)]
+                vec![(fsc, scope_title(fsc))]
             } else if lens != "home" && lens != "applications" && lens != "files" {
-                vec![(lens.as_str(), lens.as_str())]
+                vec![(lens.as_str(), scope_title(lens.as_str()))]
             } else if lens == "home" && !eff_q.is_empty() {
                 vec![
                     ("knowledge", "Reference — Wikipedia"),
                     ("photos", "Photos & Pictures"),
-                    ("news", "News"),
+                    ("news", "News & Headlines"),
                     ("chat", "AI Chat"),
                     ("weather", "Weather"),
                     ("music", "Music"),
+                    ("video", "Videos — YouTube"),
                 ]
             } else {
                 Vec::new()
             };
 
+            let daemon_mode = if dedicated_lens { "local" } else { "global" };
+            let per_scope_limit = if dedicated_lens { 24 } else { 6 };
+
             for (sc_id, sc_title) in targets {
                 let resp = query_scope_daemon(&serde_json::json!({
-                    "action": "search",
-                    "scope": sc_id,
+                    "kind": sc_id,
                     "query": eff_q,
+                    "mode": daemon_mode,
+                    "filters": [],
                 }));
-                if let Some(arr) = resp.get("results").and_then(|v| v.as_array()) {
-                    let items: Vec<ScopeItem> = arr
+                let arr_opt = resp
+                    .as_array()
+                    .or_else(|| resp.get("results").and_then(|v| v.as_array()));
+                if let Some(arr) = arr_opt {
+                    let mut items: Vec<ScopeItem> = arr
                         .iter()
-                        .take(6)
+                        .take(per_scope_limit)
                         .filter_map(|v| serde_json::from_value(v.clone()).ok())
                         .collect();
+                    for it in &mut items {
+                        it.icon = resolve_scope_icon(sc_id, &it.icon);
+                    }
                     if !items.is_empty() {
                         sections.push(DashSection {
                             title: sc_title.to_string(),
@@ -929,13 +1040,15 @@ impl UnityState {
         let dest = Arc::clone(&self.pending_dash_preview);
         std::thread::spawn(move || {
             let resp = query_scope_daemon(&serde_json::json!({
-                "action": "preview",
-                "scope": scope_id,
+                "cmd": "detail",
+                "kind": scope_id,
                 "uri": item.uri,
-                "item": item,
+                "title": item.title,
             }));
             let desc = resp
                 .get("description")
+                .or_else(|| resp.get("summary"))
+                .or_else(|| resp.get("body"))
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
                 .filter(|s| !s.is_empty())
@@ -1189,21 +1302,98 @@ impl UnityState {
                 let st = event.state();
                 let time = Event::time_msec(&event);
 
+                // 1. Clean release for active slider drag, window move drag (with edge snap!), or window resize
                 if st == ButtonState::Released {
-                    self.active_drag = None;
+                    if let Some(sl) = self.active_slider.take() {
+                        self.apply_slider_from_x(sl, self.pointer_pos.x, true);
+                        return;
+                    }
+                    if let Some(drag) = self.active_drag.take() {
+                        let (wax, way, waw, _) =
+                            work_area(&self.assets.prefs, self.screen_size.w, self.screen_size.h);
+                        let px = self.pointer_pos.x;
+                        let py = self.pointer_pos.y;
+                        if py <= (way as f64) + 6.0 {
+                            let wid = Self::window_id(&drag.window);
+                            if !self.window_meta.get(&wid).map(|m| m.maximized).unwrap_or(false) {
+                                self.toggle_maximize_window(&drag.window);
+                            }
+                        } else if px <= (wax as f64) + 10.0 {
+                            self.snap_window(&drag.window, "snap-left");
+                        } else if px >= (wax + waw - 10) as f64 {
+                            self.snap_window(&drag.window, "snap-right");
+                        }
+                        // Immediately re-enter surface under cursor so the very next tap-to-click never drops!
+                        self.update_pointer(self.pointer_pos.x, self.pointer_pos.y, time);
+                        return;
+                    }
+                    if let Some(rz) = self.active_resize.take() {
+                        if let Some(top) = rz.window.toplevel() {
+                            top.with_pending_state(|s| {
+                                s.states.unset(xdg_toplevel::State::Resizing);
+                            });
+                            top.send_configure();
+                        }
+                        self.update_pointer(self.pointer_pos.x, self.pointer_pos.y, time);
+                        return;
+                    }
                 }
 
                 if st == ButtonState::Pressed && btn == 0x110 && !self.host_unity_mode && !self.greeter_mode {
-                    // 1. Check Unity Shell chrome hit regions first
-                    if self.try_handle_shell_click(self.pointer_pos.x, self.pointer_pos.y) {
+                    let (px, py) = (self.pointer_pos.x, self.pointer_pos.y);
+
+                    // 1a. Press-and-drag Control Center Brightness / Volume sliders with generous touch target!
+                    if self.ui.open_menu == IndicatorMenu::ControlCenter && self.ui.cc_page == CcPage::Main {
+                        if let Some((rx, ry, rw, rh)) = self.ui.cc_brightness_rect {
+                            if px >= (rx - 6) as f64
+                                && px <= (rx + rw + 6) as f64
+                                && py >= (ry - 10) as f64
+                                && py <= (ry + rh + 10) as f64
+                            {
+                                self.active_slider = Some(ActiveSlider::Brightness);
+                                self.apply_slider_from_x(ActiveSlider::Brightness, px, true);
+                                return;
+                            }
+                        }
+                        if let Some((rx, ry, rw, rh)) = self.ui.cc_volume_rect {
+                            if px >= (rx - 6) as f64
+                                && px <= (rx + rw + 6) as f64
+                                && py >= (ry - 10) as f64
+                                && py <= (ry + rh + 10) as f64
+                            {
+                                self.active_slider = Some(ActiveSlider::Volume);
+                                self.apply_slider_from_x(ActiveSlider::Volume, px, true);
+                                return;
+                            }
+                        }
+                    }
+
+                    // 1b. Check Unity Shell chrome hit regions first
+                    if self.try_handle_shell_click(px, py) {
                         return;
                     }
-                    // Dismiss open indicator menu if clicking outside
+                    // Dismiss open indicator menu if clicking outside (and consume click so windows below aren't misfired)
                     if self.ui.open_menu != IndicatorMenu::None {
                         self.ui.open_menu = IndicatorMenu::None;
+                        self.ui.cc_page = CcPage::Main;
                         self.overlay_dirty = true;
+                        self.update_pointer(px, py, time);
+                        return;
                     }
-                    // 2. Check Ambiance SSD titlebars & window focus
+                    // Dismiss Dash / HUD / Expo if clicking outside them
+                    if self.ui.dash_open {
+                        self.toggle_dash();
+                        self.update_pointer(px, py, time);
+                        return;
+                    }
+                    if self.ui.hud_open || self.ui.expo_open {
+                        self.ui.hud_open = false;
+                        self.ui.expo_open = false;
+                        self.overlay_dirty = true;
+                        self.update_pointer(px, py, time);
+                        return;
+                    }
+                    // 2. Check Ambiance SSD titlebars & raise/focus clicked window
                     if self.try_handle_window_click(serial) {
                         return;
                     }
@@ -1222,6 +1412,41 @@ impl UnityState {
                         self.host_pointer_reenter = true;
                         self.update_pointer(self.pointer_pos.x, self.pointer_pos.y, time);
                     }
+                } else if !self.greeter_mode {
+                    // CRITICAL FOR TOUCHPAD TAP-TO-CLICK:
+                    // Always sync wl_pointer surface focus to the exact surface under pointer_pos
+                    // BEFORE delivering PointerButton so rapid 0–2ms libinput tap-to-click bursts
+                    // (or clicks right after raising a window / closing Dash) NEVER drop!
+                    let under = if self.ui.dash_open
+                        || self.ui.hud_open
+                        || self.ui.expo_open
+                        || self.ui.open_menu != IndicatorMenu::None
+                    {
+                        None
+                    } else {
+                        self.surface_under(self.pointer_pos)
+                    };
+                    if let Some(ptr) = self.seat.get_pointer() {
+                        let cur_focus = ptr.current_focus();
+                        let mismatch = match (&cur_focus, &under) {
+                            (Some(a), Some((b, _))) => a != b,
+                            (None, Some(_)) => true,
+                            (Some(_), None) => true,
+                            (None, None) => false,
+                        };
+                        if mismatch {
+                            ptr.motion(
+                                self,
+                                under,
+                                &MotionEvent {
+                                    location: self.pointer_pos,
+                                    serial: SERIAL_COUNTER.next_serial(),
+                                    time,
+                                },
+                            );
+                            ptr.frame(self);
+                        }
+                    }
                 }
 
                 if let Some(ptr) = self.seat.get_pointer() {
@@ -1230,22 +1455,9 @@ impl UnityState {
                 }
             }
             InputEvent::PointerAxis { event, .. } => {
-                // Smooth scroll inside Dash (horizontal in Media Center, vertical in Classic!)
+                // Smooth vertical scroll inside Classic Unity 7.8 Dash
                 if !self.host_unity_mode && !self.greeter_mode && self.ui.dash_open {
-                    if self.assets.prefs.dash_layout_mode == DashLayoutMode::MediaCenter {
-                        let delta = event
-                            .amount(Axis::Horizontal)
-                            .filter(|v| v.abs() > 0.01)
-                            .or_else(|| event.amount(Axis::Vertical))
-                            .unwrap_or(0.0);
-                        if delta.abs() > 0.01 {
-                            let step = (delta * 7.0).round() as i32;
-                            self.ui.dash_scroll_x =
-                                (self.ui.dash_scroll_x + step).clamp(0, self.ui.dash_max_scroll_x);
-                            self.overlay_dirty = true;
-                            return;
-                        }
-                    } else if let Some(v) = event.amount(Axis::Vertical) {
+                    if let Some(v) = event.amount(Axis::Vertical) {
                         if v.abs() > 0.01 {
                             let step = (v * 6.0).round() as i32;
                             self.ui.dash_scroll_y =
@@ -1338,6 +1550,75 @@ impl UnityState {
         }
     }
 
+    fn apply_slider_from_x(&mut self, slider: ActiveSlider, x: f64, force_hw: bool) {
+        let rect = match slider {
+            ActiveSlider::Brightness => self.ui.cc_brightness_rect,
+            ActiveSlider::Volume => self.ui.cc_volume_rect,
+        };
+        let Some((rx, _, rw, _)) = rect else { return };
+        if rw <= 0 {
+            return;
+        }
+        let frac = ((x - rx as f64) / rw as f64).clamp(0.0, 1.0);
+        let pct = (frac * 100.0).round() as i32;
+        let should_hw = force_hw || self.last_slider_hw_apply.elapsed() >= Duration::from_millis(45);
+        match slider {
+            ActiveSlider::Brightness => {
+                let p = pct.clamp(5, 100);
+                let changed = self.assets.cc.brightness_pct != p;
+                self.assets.cc.brightness_pct = p;
+                if changed || force_hw {
+                    self.overlay_dirty = true;
+                    if should_hw {
+                        self.last_slider_hw_apply = Instant::now();
+                        set_backlight_pct(p);
+                    }
+                }
+            }
+            ActiveSlider::Volume => {
+                let p = pct.clamp(0, 100);
+                let changed = self.assets.cc.volume_pct != p || self.assets.cc.volume_muted;
+                self.assets.cc.volume_pct = p;
+                self.assets.cc.volume_muted = false;
+                if changed || force_hw {
+                    self.overlay_dirty = true;
+                    if should_hw {
+                        self.last_slider_hw_apply = Instant::now();
+                        set_volume_pct(p);
+                    }
+                }
+            }
+        }
+    }
+
+    fn snap_window(&mut self, win: &Window, side: &str) {
+        let wid = Self::window_id(win);
+        let (wax, way, waw, wah) = work_area(&self.assets.prefs, self.screen_size.w, self.screen_size.h);
+        let uses_ssd = self.window_meta.get(&wid).map(|m| m.uses_ssd).unwrap_or(false);
+        let half_w = waw / 2 - if uses_ssd { BORDER_W * 2 } else { 0 };
+        let full_h = wah - if uses_ssd { TITLEBAR_H + BORDER_W } else { 0 };
+        let nx = if side == "snap-left" {
+            wax + if uses_ssd { BORDER_W } else { 0 }
+        } else {
+            wax + waw / 2 + if uses_ssd { BORDER_W } else { 0 }
+        };
+        let ny = way + if uses_ssd { TITLEBAR_H } else { 0 };
+        if let Some(m) = self.window_meta.get_mut(&wid) {
+            m.maximized = false;
+        }
+        if let Some(top) = win.toplevel() {
+            top.with_pending_state(|s| {
+                s.size = Some((half_w, full_h).into());
+                s.states.unset(xdg_toplevel::State::Maximized);
+                s.states.set(xdg_toplevel::State::Activated);
+            });
+            top.send_configure();
+        }
+        self.space.map_element(win.clone(), (nx, ny), true);
+        self.update_active_title();
+        self.overlay_dirty = true;
+    }
+
     fn update_pointer(&mut self, x: f64, y: f64, time: u32) {
         self.pointer_pos = (x, y).into();
 
@@ -1361,6 +1642,74 @@ impl UnityState {
             return;
         }
 
+        // 1. Live smooth slider dragging in Control Center (touchpad & mouse!)
+        if let Some(sl) = self.active_slider {
+            self.apply_slider_from_x(sl, x, false);
+            return;
+        }
+
+        // 2. Smooth unconstrained window dragging (SSD titlebar or CSD xdg_toplevel.move!)
+        if let Some(ref drag) = self.active_drag {
+            let (wax, way, _, _) = work_area(&self.assets.prefs, self.screen_size.w, self.screen_size.h);
+            let wid = Self::window_id(&drag.window);
+            let uses_ssd = self.window_meta.get(&wid).map(|m| m.uses_ssd).unwrap_or(false);
+            let win_w = drag.window.geometry().size.w.max(240);
+            let dx = (x - drag.start_pointer.x).round() as i32;
+            let dy = (y - drag.start_pointer.y).round() as i32;
+            let min_x = wax - win_w + 80;
+            let max_x = self.screen_size.w - 80;
+            let min_y = way + if uses_ssd { TITLEBAR_H } else { 0 };
+            let max_y = self.screen_size.h - 40;
+            let nx = (drag.start_win_loc.x + dx).clamp(min_x, max_x);
+            let ny = (drag.start_win_loc.y + dy).clamp(min_y, max_y);
+            self.space.map_element(drag.window.clone(), (nx, ny), false);
+            return;
+        }
+
+        // 3. Smooth live edge/corner window resizing (xdg_toplevel.resize!)
+        if let Some(ref rz) = self.active_resize {
+            let dx = (x - rz.start_pointer.x).round() as i32;
+            let dy = (y - rz.start_pointer.y).round() as i32;
+            let mut nx = rz.start_win_loc.x;
+            let mut ny = rz.start_win_loc.y;
+            let mut nw = rz.start_win_size.w.max(320);
+            let mut nh = rz.start_win_size.h.max(220);
+
+            use xdg_toplevel::ResizeEdge as RE;
+            let resize_left = matches!(rz.edges, RE::Left | RE::TopLeft | RE::BottomLeft);
+            let resize_right = matches!(rz.edges, RE::Right | RE::TopRight | RE::BottomRight);
+            let resize_top = matches!(rz.edges, RE::Top | RE::TopLeft | RE::TopRight);
+            let resize_bottom = matches!(rz.edges, RE::Bottom | RE::BottomLeft | RE::BottomRight);
+
+            if resize_right {
+                nw = (rz.start_win_size.w + dx).max(320);
+            }
+            if resize_bottom {
+                nh = (rz.start_win_size.h + dy).max(220);
+            }
+            if resize_left {
+                let target_w = (rz.start_win_size.w - dx).max(320);
+                nx = rz.start_win_loc.x + (rz.start_win_size.w - target_w);
+                nw = target_w;
+            }
+            if resize_top {
+                let (_, way, _, _) = work_area(&self.assets.prefs, self.screen_size.w, self.screen_size.h);
+                let target_h = (rz.start_win_size.h - dy).max(220);
+                let cand_y = (rz.start_win_loc.y + (rz.start_win_size.h - target_h)).max(way);
+                nh = (rz.start_win_loc.y + rz.start_win_size.h - cand_y).max(220);
+                ny = cand_y;
+            }
+            if let Some(top) = rz.window.toplevel() {
+                top.with_pending_state(|s| {
+                    s.size = Some((nw, nh).into());
+                    s.states.set(xdg_toplevel::State::Resizing);
+                });
+                top.send_configure();
+            }
+            self.space.map_element(rz.window.clone(), (nx, ny), false);
+            return;
+        }
+
         // Update Launcher hover tooltip across Left/Right/Bottom/Dock hit rects
         let mut next_hov = None;
         for r in &self.ui.hit_rects {
@@ -1375,17 +1724,6 @@ impl UnityState {
         if next_hov != self.ui.hovered_launcher_idx {
             self.ui.hovered_launcher_idx = next_hov;
             self.overlay_dirty = true;
-        }
-
-        // Window dragging via Ambiance titlebar
-        if let Some(ref drag) = self.active_drag {
-            let (wax, way, _, _) = work_area(&self.assets.prefs, self.screen_size.w, self.screen_size.h);
-            let dx = (x - drag.start_pointer.x) as i32;
-            let dy = (y - drag.start_pointer.y) as i32;
-            let nx = (drag.start_win_loc.x + dx).max(wax + BORDER_W);
-            let ny = (drag.start_win_loc.y + dy).max(way + TITLEBAR_H);
-            self.space.map_element(drag.window.clone(), (nx, ny), false);
-            return;
         }
 
         // Forward pointer motion to focused Wayland client surface under cursor
@@ -1461,6 +1799,7 @@ impl UnityState {
                 self.ui.dash_open = false;
                 self.ui.hud_open = false;
                 self.ui.expo_open = false;
+                self.ui.cc_page = CcPage::Main;
                 self.ui.open_menu = if self.ui.open_menu == menu { IndicatorMenu::None } else { menu };
                 if self.ui.open_menu != IndicatorMenu::None {
                     self.assets.cc.refresh_fast();
@@ -1469,6 +1808,17 @@ impl UnityState {
             }
             UiHitAction::ClosePopups => {
                 self.ui.open_menu = IndicatorMenu::None;
+                self.ui.cc_page = CcPage::Main;
+                self.overlay_dirty = true;
+            }
+            UiHitAction::CcOpenPage(page) => {
+                self.ui.cc_page = page;
+                self.spawn_cc_scan(page);
+                self.overlay_dirty = true;
+            }
+            UiHitAction::CcRefreshSubpage => {
+                let page = self.ui.cc_page;
+                self.spawn_cc_scan(page);
                 self.overlay_dirty = true;
             }
             UiHitAction::CcToggleWifi => {
@@ -1476,13 +1826,66 @@ impl UnityState {
                 self.assets.cc.wifi_on = !self.assets.cc.wifi_on;
                 self.assets.cc.wifi_ssid = if self.assets.cc.wifi_on { "Connecting…".into() } else { "Off".into() };
                 spawn_detached(&format!("nmcli radio wifi {next}"));
+                if self.assets.cc.wifi_on && self.ui.cc_page == CcPage::Wifi {
+                    self.spawn_cc_scan(CcPage::Wifi);
+                }
                 self.overlay_dirty = true;
+            }
+            UiHitAction::CcConnectWifi(ssid, _secured) => {
+                self.assets.cc.wifi_ssid = format!("Connecting to {ssid}…");
+                self.overlay_dirty = true;
+                let dest = Arc::clone(&self.pending_cc_wifi);
+                std::thread::spawn(move || {
+                    let ok = std::process::Command::new("nmcli")
+                        .args(["dev", "wifi", "connect", &ssid])
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                    if !ok {
+                        // If network needs a brand-new password/key, open MUA Connectivity Manager
+                        spawn_detached("/opt/unity-7.8/bin/unity-connectivity");
+                    }
+                    let nets = scan_wifi_networks();
+                    if let Ok(mut g) = dest.lock() {
+                        *g = Some(nets);
+                    }
+                });
             }
             UiHitAction::CcToggleBt => {
                 let next = if self.assets.cc.bt_on { "block" } else { "unblock" };
                 self.assets.cc.bt_on = !self.assets.cc.bt_on;
                 self.assets.cc.bt_label = if self.assets.cc.bt_on { "On".into() } else { "Off".into() };
                 spawn_detached(&format!("rfkill {next} bluetooth"));
+                if self.assets.cc.bt_on && self.ui.cc_page == CcPage::Bluetooth {
+                    self.spawn_cc_scan(CcPage::Bluetooth);
+                }
+                self.overlay_dirty = true;
+            }
+            UiHitAction::CcToggleBtDevice(mac, connected) => {
+                let dest = Arc::clone(&self.pending_cc_bt);
+                std::thread::spawn(move || {
+                    let verb = if connected { "disconnect" } else { "connect" };
+                    let _ = std::process::Command::new("bluetoothctl")
+                        .args([verb, &mac])
+                        .status();
+                    let devs = scan_bt_devices();
+                    if let Ok(mut g) = dest.lock() {
+                        *g = Some(devs);
+                    }
+                });
+                self.overlay_dirty = true;
+            }
+            UiHitAction::CcSelectAudioSink(sink_name) => {
+                let dest = Arc::clone(&self.pending_cc_audio);
+                std::thread::spawn(move || {
+                    let _ = std::process::Command::new("pactl")
+                        .args(["set-default-sink", &sink_name])
+                        .status();
+                    let sinks = scan_audio_sinks();
+                    if let Ok(mut g) = dest.lock() {
+                        *g = Some(sinks);
+                    }
+                });
                 self.overlay_dirty = true;
             }
             UiHitAction::CcToggleDnd => {
@@ -1594,19 +1997,12 @@ impl UnityState {
             }
             UiHitAction::DashToggleMaximize => {
                 self.ui.dash_maximized = !self.ui.dash_maximized;
-                self.ui.dash_scroll_x = 0;
                 self.ui.dash_scroll_y = 0;
-                self.overlay_dirty = true;
-            }
-            UiHitAction::MediaCenterCat(idx) => {
-                self.ui.mc_category_idx = idx;
-                self.ui.dash_scroll_x = 0;
                 self.overlay_dirty = true;
             }
             UiHitAction::DashLens(lens) => {
                 self.ui.dash_lens = lens;
                 self.ui.dash_preview = None;
-                self.ui.dash_scroll_x = 0;
                 self.ui.dash_scroll_y = 0;
                 self.trigger_dash_search();
                 self.overlay_dirty = true;
@@ -1627,32 +2023,6 @@ impl UnityState {
                     "gdbus call --session --dest org.mpris.MediaPlayer2.UnityDashMusic --object-path /org/mpris/MediaPlayer2 --method org.mpris.MediaPlayer2.Player.OpenUri '{}'",
                     uri.replace('\'', "'\\''")
                 ));
-            }
-            UiHitAction::DashScrollBy(delta) => {
-                self.ui.dash_scroll_x =
-                    (self.ui.dash_scroll_x + delta).clamp(0, self.ui.dash_max_scroll_x);
-                self.overlay_dirty = true;
-            }
-            UiHitAction::DashScrollYBy(delta) => {
-                self.ui.dash_scroll_y =
-                    (self.ui.dash_scroll_y + delta).clamp(0, self.ui.dash_max_scroll_y);
-                self.overlay_dirty = true;
-            }
-            UiHitAction::ToggleDashLayout => {
-                self.assets.prefs.dash_layout_mode = match self.assets.prefs.dash_layout_mode {
-                    DashLayoutMode::Classic => DashLayoutMode::MediaCenter,
-                    DashLayoutMode::MediaCenter => DashLayoutMode::Classic,
-                };
-                let mode_str = match self.assets.prefs.dash_layout_mode {
-                    DashLayoutMode::Classic => "Classic",
-                    DashLayoutMode::MediaCenter => "Metro",
-                };
-                self.ui.dash_scroll_x = 0;
-                self.ui.dash_scroll_y = 0;
-                spawn_detached(&format!(
-                    "gsettings set com.canonical.Unity.Dash layout-mode '{mode_str}'"
-                ));
-                self.overlay_dirty = true;
             }
             UiHitAction::OpenCommand(cmd) => {
                 if self.ui.dash_open {
@@ -1937,19 +2307,7 @@ impl UnityState {
             }
             "snap-left" | "snap-right" => {
                 if let Some(w) = self.space.elements().last().cloned() {
-                    let (wax, way, waw, wah) = work_area(&self.assets.prefs, self.screen_size.w, self.screen_size.h);
-                    let half_w = waw / 2 - BORDER_W * 2;
-                    let full_h = wah - TITLEBAR_H - BORDER_W;
-                    let nx = if act == "snap-left" {
-                        wax + BORDER_W
-                    } else {
-                        wax + waw / 2 + BORDER_W
-                    };
-                    if let Some(top) = w.toplevel() {
-                        top.with_pending_state(|s| s.size = Some((half_w, full_h).into()));
-                        top.send_configure();
-                    }
-                    self.space.map_element(w, (nx, way + TITLEBAR_H), true);
+                    self.snap_window(&w, act);
                 }
             }
             "toggle-max" => {
@@ -2122,15 +2480,85 @@ impl XdgShellHandler for UnityState {
             .find(|w| w.toplevel().map(|t| t == &surface).unwrap_or(false))
             .cloned();
         if let Some(win) = found {
+            // Send clean pointer leave so CSD client releases its press state while Unite owns the drag!
+            if let Some(ptr) = self.seat.get_pointer() {
+                ptr.motion(
+                    self,
+                    None,
+                    &MotionEvent {
+                        location: self.pointer_pos,
+                        serial: SERIAL_COUNTER.next_serial(),
+                        time: self.start_time.elapsed().as_millis() as u32,
+                    },
+                );
+                ptr.frame(self);
+            }
+            let wid = Self::window_id(&win);
+            if self.window_meta.get(&wid).map(|m| m.maximized).unwrap_or(false) {
+                self.toggle_maximize_window(&win);
+                // Keep unmaximized window anchored cleanly under the cursor/finger!
+                let (wax, way, _, _) = work_area(&self.assets.prefs, self.screen_size.w, self.screen_size.h);
+                let restored_w = self
+                    .window_meta
+                    .get(&wid)
+                    .map(|m| m.saved_size.w)
+                    .unwrap_or(860)
+                    .max(320);
+                let nx = (self.pointer_pos.x as i32 - restored_w / 2).max(wax);
+                let ny = way;
+                self.space.map_element(win.clone(), (nx, ny), true);
+            }
+            let loc = self.space.element_location(&win).unwrap_or((100, 60).into());
+            self.active_resize = None;
+            self.active_drag = Some(ActiveDrag {
+                window: win,
+                start_pointer: self.pointer_pos,
+                start_win_loc: loc,
+            });
+        }
+    }
+
+    fn resize_request(
+        &mut self,
+        surface: ToplevelSurface,
+        _seat: WlSeat,
+        _serial: Serial,
+        edges: xdg_toplevel::ResizeEdge,
+    ) {
+        if self.host_unity_mode || self.greeter_mode {
+            return;
+        }
+        let found = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().map(|t| t == &surface).unwrap_or(false))
+            .cloned();
+        if let Some(win) = found {
+            if let Some(ptr) = self.seat.get_pointer() {
+                ptr.motion(
+                    self,
+                    None,
+                    &MotionEvent {
+                        location: self.pointer_pos,
+                        serial: SERIAL_COUNTER.next_serial(),
+                        time: self.start_time.elapsed().as_millis() as u32,
+                    },
+                );
+                ptr.frame(self);
+            }
             let wid = Self::window_id(&win);
             if self.window_meta.get(&wid).map(|m| m.maximized).unwrap_or(false) {
                 self.toggle_maximize_window(&win);
             }
             let loc = self.space.element_location(&win).unwrap_or((100, 60).into());
-            self.active_drag = Some(ActiveDrag {
+            let sz = win.geometry().size;
+            self.active_drag = None;
+            self.active_resize = Some(ActiveResize {
                 window: win,
+                edges,
                 start_pointer: self.pointer_pos,
                 start_win_loc: loc,
+                start_win_size: (sz.w.max(320), sz.h.max(220)).into(),
             });
         }
     }
