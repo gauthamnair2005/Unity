@@ -1,0 +1,12 @@
+[package]
+name = "unity-lockscreen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "unity-lockscreen"
+path = "src/main.rs"
+
+[dependencies]
+mua-sdk = { path = "../../crates/mua-sdk" }

@@ -1,0 +1,12 @@
+[package]
+name = "unity-connectivity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "unity-connectivity"
+path = "src/main.rs"
+
+[dependencies]
+mua-sdk = { path = "../../crates/mua-sdk" }

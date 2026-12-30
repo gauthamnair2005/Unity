@@ -252,9 +252,11 @@ pub struct UnityAssets {
     pub ind_bat: Option<ImageSurface>,
     pub ind_vol: Option<ImageSurface>,
 
-    // Dynamic wallpaper, chameleon color, live shell preferences, Control Center & telemetry
+    // Dynamic wallpaper, real 3-pass Gaussian blurred backdrop, chameleon color, live shell preferences
     pub wallpaper_path: String,
     pub wallpaper: Option<ImageSurface>,
+    pub blurred_wallpaper: Option<ImageSurface>,
+    pub blurred_wp_size: (i32, i32),
     pub raw_wallpaper_rgb: (f64, f64, f64),
     pub chameleon: (f64, f64, f64),
     pub prefs: ShellPrefs,
@@ -851,6 +853,8 @@ impl UnityAssets {
 
             wallpaper_path: wp_path,
             wallpaper,
+            blurred_wallpaper: None,
+            blurred_wp_size: (0, 0),
             raw_wallpaper_rgb: raw_rgb,
             chameleon,
             prefs,
@@ -883,12 +887,83 @@ impl UnityAssets {
             self.wallpaper_path = next.clone();
             let (wp, raw, cham) = Self::load_wallpaper_and_chameleon(&next);
             self.wallpaper = wp;
+            self.blurred_wallpaper = None;
+            self.blurred_wp_size = (0, 0);
             self.raw_wallpaper_rgb = raw;
             self.chameleon = cham;
             self.prefs = read_shell_prefs(self.raw_wallpaper_rgb);
             return true;
         }
         false
+    }
+
+    /// Ensures a cached real 3-pass separable Gaussian blur (σ ≈ 20px) of the scaled desktop
+    /// wallpaper exists for `(w, h)` so Dash, Control Center, Notification Center, HUD, Panel,
+    /// Launcher, Global Menus, and Context Menus get authentic frosted Gaussian backdrop blur!
+    pub fn ensure_blurred_wallpaper(&mut self, w: i32, h: i32) {
+        if self.blurred_wallpaper.is_some() && self.blurred_wp_size == (w, h) {
+            return;
+        }
+        let bw = (w / 2).max(64);
+        let bh = (h / 2).max(64);
+        let Ok(mut small) = ImageSurface::create(Format::ARgb32, bw, bh) else {
+            return;
+        };
+        {
+            let Ok(cr) = cairo::Context::new(&small) else { return };
+            let grad = cairo::LinearGradient::new(0.0, 0.0, bw as f64, bh as f64);
+            grad.add_color_stop_rgb(0.0, 0.34, 0.05, 0.24);
+            grad.add_color_stop_rgb(1.0, 0.16, 0.03, 0.14);
+            let _ = cr.set_source(&grad);
+            let _ = cr.paint();
+
+            if let Some(ref wp) = self.wallpaper {
+                let pw = wp.width() as f64;
+                let ph = wp.height() as f64;
+                if pw > 0.0 && ph > 0.0 {
+                    let scale = (bw as f64 / pw).max(bh as f64 / ph);
+                    let dw = pw * scale;
+                    let dh = ph * scale;
+                    let ox = (bw as f64 - dw) / 2.0;
+                    let oy = (bh as f64 - dh) / 2.0;
+                    let _ = cr.save();
+                    cr.translate(ox, oy);
+                    cr.scale(scale, scale);
+                    let _ = cr.set_source_surface(wp, 0.0, 0.0);
+                    let _ = cr.paint();
+                    let _ = cr.restore();
+                }
+            }
+        }
+        small.flush();
+        let stride = small.stride() as usize;
+        let Ok(data) = small.data() else { return };
+        let mut buf = data.to_vec();
+        drop(data);
+
+        // True 3-pass separable box blur (equivalent to smooth σ ≈ 20px Gaussian blur at full res)
+        gaussian_blur_bgra_3pass(&mut buf, bw as usize, bh as usize, stride, 12);
+
+        let Ok(blurred_small) = ImageSurface::create_for_data(buf, Format::ARgb32, bw, bh, stride as i32) else {
+            return;
+        };
+        let Ok(full) = ImageSurface::create(Format::ARgb32, w, h) else {
+            return;
+        };
+        if let Ok(cr) = cairo::Context::new(&full) {
+            cr.scale(w as f64 / bw as f64, h as f64 / bh as f64);
+            let _ = cr.set_source_surface(&blurred_small, 0.0, 0.0);
+            cr.source().set_filter(cairo::Filter::Bilinear);
+            let _ = cr.paint();
+        }
+        self.blurred_wallpaper = Some(full);
+        self.blurred_wp_size = (w, h);
+    }
+
+    pub fn reload_launcher_tiles(&mut self) {
+        let (tiles, trash) = load_launcher_tiles();
+        self.launcher_tiles = tiles;
+        self.trash_tile = trash;
     }
 
     pub fn reload_live_state(&mut self) {
@@ -928,6 +1003,91 @@ impl UnityAssets {
             self.get_file_image(name_or_path, size)
         } else {
             self.get_icon(name_or_path, size)
+        }
+    }
+}
+
+/// High-speed O(1)/pixel 3-pass separable Gaussian blur on ARGB32/BGRA pixel buffers.
+pub fn gaussian_blur_bgra_3pass(buf: &mut [u8], w: usize, h: usize, stride: usize, radius: usize) {
+    if w < 2 || h < 2 || radius == 0 {
+        return;
+    }
+    let mut tmp = vec![0u8; buf.len()];
+    let div = (radius * 2 + 1) as u32;
+    for _pass in 0..3 {
+        // Horizontal pass: buf -> tmp
+        for y in 0..h {
+            let row = y * stride;
+            let mut sb = 0u32;
+            let mut sg = 0u32;
+            let mut sr = 0u32;
+            let mut sa = 0u32;
+            for k in 0..=radius {
+                let x = k.min(w - 1);
+                let p = row + x * 4;
+                sb += buf[p] as u32;
+                sg += buf[p + 1] as u32;
+                sr += buf[p + 2] as u32;
+                sa += buf[p + 3] as u32;
+            }
+            sb += buf[row] as u32 * radius as u32;
+            sg += buf[row + 1] as u32 * radius as u32;
+            sr += buf[row + 2] as u32 * radius as u32;
+            sa += buf[row + 3] as u32 * radius as u32;
+
+            for x in 0..w {
+                let dst = row + x * 4;
+                tmp[dst] = (sb / div) as u8;
+                tmp[dst + 1] = (sg / div) as u8;
+                tmp[dst + 2] = (sr / div) as u8;
+                tmp[dst + 3] = (sa / div) as u8;
+
+                let x_rem = x.saturating_sub(radius);
+                let x_add = (x + radius + 1).min(w - 1);
+                let pr = row + x_rem * 4;
+                let pa = row + x_add * 4;
+                sb = sb + buf[pa] as u32 - buf[pr] as u32;
+                sg = sg + buf[pa + 1] as u32 - buf[pr + 1] as u32;
+                sr = sr + buf[pa + 2] as u32 - buf[pr + 2] as u32;
+                sa = sa + buf[pa + 3] as u32 - buf[pr + 3] as u32;
+            }
+        }
+        // Vertical pass: tmp -> buf
+        for x in 0..w {
+            let col = x * 4;
+            let mut sb = 0u32;
+            let mut sg = 0u32;
+            let mut sr = 0u32;
+            let mut sa = 0u32;
+            for k in 0..=radius {
+                let y = k.min(h - 1);
+                let p = y * stride + col;
+                sb += tmp[p] as u32;
+                sg += tmp[p + 1] as u32;
+                sr += tmp[p + 2] as u32;
+                sa += tmp[p + 3] as u32;
+            }
+            sb += tmp[col] as u32 * radius as u32;
+            sg += tmp[col + 1] as u32 * radius as u32;
+            sr += tmp[col + 2] as u32 * radius as u32;
+            sa += tmp[col + 3] as u32 * radius as u32;
+
+            for y in 0..h {
+                let dst = y * stride + col;
+                buf[dst] = (sb / div) as u8;
+                buf[dst + 1] = (sg / div) as u8;
+                buf[dst + 2] = (sr / div) as u8;
+                buf[dst + 3] = (sa / div) as u8;
+
+                let y_rem = y.saturating_sub(radius);
+                let y_add = (y + radius + 1).min(h - 1);
+                let pr = y_rem * stride + col;
+                let pa = y_add * stride + col;
+                sb = sb + tmp[pa] as u32 - tmp[pr] as u32;
+                sg = sg + tmp[pa + 1] as u32 - tmp[pr + 1] as u32;
+                sr = sr + tmp[pa + 2] as u32 - tmp[pr + 2] as u32;
+                sa = sa + tmp[pa + 3] as u32 - tmp[pr + 3] as u32;
+            }
         }
     }
 }

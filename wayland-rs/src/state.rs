@@ -15,7 +15,8 @@ use crate::assets::{
 };
 use crate::ui::{
     render_shell_overlay, render_wallpaper_buffer, render_window_frame, work_area, CcPage,
-    IndicatorMenu, UiHitAction, UiShellState, BORDER_W, TITLEBAR_H,
+    ContextMenuAction, ContextMenuItem, ContextMenuState, IndicatorMenu, UiHitAction,
+    UiShellState, BORDER_W, PANEL_H, TITLEBAR_H,
 };
 use chrono::{Datelike, Local};
 use cairo::{Context, Format, ImageSurface};
@@ -1371,12 +1372,13 @@ impl UnityState {
                                 return FilterResult::Intercept(());
                             }
 
-                            // Capture typing & arrow navigation when Dash / HUD / Expo / Global Menu / Control Center is open
+                            // Capture typing & arrow navigation when Dash / HUD / Expo / Global Menu / Control Center / Context Menu is open
                             if st.ui.dash_open
                                 || st.ui.hud_open
                                 || st.ui.expo_open
                                 || st.ui.open_menu != IndicatorMenu::None
                                 || st.ui.open_appmenu_idx.is_some()
+                                || st.ui.context_menu.is_some()
                             {
                                 if sym == Keysym::Escape {
                                     is_escape = true;
@@ -1419,6 +1421,7 @@ impl UnityState {
                             self.ui.cc_page = CcPage::Main;
                             self.ui.open_appmenu_idx = None;
                             self.ui.open_appmenu_sub_idx = None;
+                            self.ui.context_menu = None;
                         }
                         self.overlay_dirty = true;
                     } else if self.ui.open_appmenu_idx.is_some() {
@@ -1547,6 +1550,27 @@ impl UnityState {
                     self.alt_l_pressed_alone = false;
                 }
 
+                // 2. Right-Click Support (BTN_RIGHT = 0x111):
+                //    Launcher Quicklists, Top Panel Menu, Client Wayland Window Right-Click, & Desktop Menu!
+                if st == ButtonState::Pressed && btn == 0x111 && !self.host_unity_mode && !self.greeter_mode {
+                    let (px, py) = (self.pointer_pos.x, self.pointer_pos.y);
+                    self.ui.open_menu = IndicatorMenu::None;
+                    self.ui.cc_page = CcPage::Main;
+                    self.ui.open_appmenu_idx = None;
+                    self.ui.open_appmenu_sub_idx = None;
+                    self.ui.context_menu = None;
+
+                    if self.try_handle_right_click(px, py, serial) {
+                        return;
+                    }
+                    // Otherwise fall through so Wayland client window receives BTN_RIGHT cleanly!
+                }
+
+                // Middle-click (0x112) also raises/focuses window under cursor before forwarding
+                if st == ButtonState::Pressed && btn == 0x112 && !self.host_unity_mode && !self.greeter_mode {
+                    let _ = self.try_handle_window_click(serial);
+                }
+
                 if st == ButtonState::Pressed && btn == 0x110 && !self.host_unity_mode && !self.greeter_mode {
                     let (px, py) = (self.pointer_pos.x, self.pointer_pos.y);
 
@@ -1578,6 +1602,13 @@ impl UnityState {
 
                     // 1b. Check Unity Shell chrome hit regions first
                     if self.try_handle_shell_click(px, py) {
+                        return;
+                    }
+                    // Dismiss open Right-Click Context Menu if clicking outside
+                    if self.ui.context_menu.is_some() {
+                        self.ui.context_menu = None;
+                        self.overlay_dirty = true;
+                        self.update_pointer(px, py, time);
                         return;
                     }
                     // Dismiss open indicator menu if clicking outside (and consume click so windows below aren't misfired)
@@ -1640,6 +1671,7 @@ impl UnityState {
                         || self.ui.expo_open
                         || self.ui.open_menu != IndicatorMenu::None
                         || self.ui.open_appmenu_idx.is_some()
+                        || self.ui.context_menu.is_some()
                     {
                         None
                     } else {
@@ -1929,19 +1961,39 @@ impl UnityState {
             return;
         }
 
-        // Update Launcher hover tooltip across Left/Right/Bottom/Dock hit rects
+        // Update hover state across ALL interactive Unite Shell chrome (zero-overhead dirty tracking!)
+        self.ui.hover_pos = (x, y);
         let mut next_hov = None;
-        for r in &self.ui.hit_rects {
+        let mut next_hit_idx = None;
+        for (i, r) in self.ui.hit_rects.iter().enumerate().rev() {
             if r.contains(x, y) {
+                if next_hit_idx.is_none() {
+                    next_hit_idx = Some(i);
+                }
                 match r.action {
-                    UiHitAction::LauncherTile(i) => next_hov = Some(i as i32),
+                    UiHitAction::LauncherTile(idx) => next_hov = Some(idx as i32),
                     UiHitAction::LauncherTrash => next_hov = Some(-2),
                     _ => {}
                 }
             }
         }
-        if next_hov != self.ui.hovered_launcher_idx {
+        // Also detect hover over Control Center sliders (brightness / volume)
+        let mut over_slider = false;
+        if self.ui.open_menu == IndicatorMenu::ControlCenter && self.ui.cc_page == CcPage::Main {
+            for rect in [self.ui.cc_brightness_rect, self.ui.cc_volume_rect].into_iter().flatten() {
+                if x >= (rect.0 - 6) as f64
+                    && x <= (rect.0 + rect.2 + 6) as f64
+                    && y >= (rect.1 - 6) as f64
+                    && y <= (rect.1 + rect.3 + 6) as f64
+                {
+                    over_slider = true;
+                }
+            }
+        }
+        let next_hit_token = if over_slider { Some(usize::MAX) } else { next_hit_idx };
+        if next_hov != self.ui.hovered_launcher_idx || next_hit_token != self.ui.hovered_hit_idx {
             self.ui.hovered_launcher_idx = next_hov;
+            self.ui.hovered_hit_idx = next_hit_token;
             self.overlay_dirty = true;
         }
 
@@ -2017,6 +2069,7 @@ impl UnityState {
             || self.ui.expo_open
             || self.ui.open_menu != IndicatorMenu::None
             || self.ui.open_appmenu_idx.is_some()
+            || self.ui.context_menu.is_some()
         {
             None
         } else {
@@ -2340,6 +2393,19 @@ impl UnityState {
                 self.overlay_dirty = true;
                 self.execute_menu_target(target);
             }
+            UiHitAction::ContextMenuItem(idx) => {
+                let act = self
+                    .ui
+                    .context_menu
+                    .as_ref()
+                    .and_then(|m| m.items.get(idx))
+                    .map(|it| it.action.clone());
+                self.ui.context_menu = None;
+                self.overlay_dirty = true;
+                if let Some(a) = act {
+                    self.execute_context_menu_action(a);
+                }
+            }
             UiHitAction::OpenCommand(cmd) => {
                 if self.ui.dash_open {
                     self.toggle_dash();
@@ -2368,6 +2434,182 @@ impl UnityState {
             }
         }
         true
+    }
+
+    /// Handles Right-Click (`BTN_RIGHT`):
+    ///   - Launcher tiles -> Quicklist context menu (Open, New Window, Unpin, Trash)
+    ///   - Top Panel -> Unity Panel context menu
+    ///   - Client Wayland window -> Focus & forward right-click natively to client!
+    ///   - Desktop wallpaper -> Unity 7.8 Desktop context menu (New Folder, Terminal, Change Background…)
+    fn try_handle_right_click(&mut self, x: f64, y: f64, serial: Serial) -> bool {
+        let mk = |label: &str, shortcut: &str, action: ContextMenuAction| ContextMenuItem {
+            label: label.to_string(),
+            shortcut: shortcut.to_string(),
+            is_separator: false,
+            action,
+        };
+        let sep = || ContextMenuItem {
+            label: String::new(),
+            shortcut: String::new(),
+            is_separator: true,
+            action: ContextMenuAction::None,
+        };
+
+        // 1. Launcher Quicklist Right-Click
+        if let Some(hit) = self.ui.hit_rects.iter().rev().find(|r| r.contains(x, y)).map(|r| r.action.clone()) {
+            match hit {
+                UiHitAction::LauncherTile(idx) => {
+                    if let Some(tile) = self.assets.launcher_tiles.get(idx).cloned() {
+                        let items = match tile.kind {
+                            TileKind::Bfb => vec![
+                                mk("Open Dash", "Super", ContextMenuAction::WmAction("toggle-dash".into())),
+                                mk("Search Applications", "", ContextMenuAction::OpenDashLens("applications".into())),
+                                mk("Search Files", "", ContextMenuAction::OpenDashLens("files".into())),
+                                sep(),
+                                mk("System Settings…", "", ContextMenuAction::OpenCommand("/opt/unity-7.8/bin/unity-control-center".into())),
+                            ],
+                            TileKind::Expo => vec![
+                                mk("Workspace Switcher", "Super+S", ContextMenuAction::WmAction("toggle-expo".into())),
+                                mk("Show Desktop", "Super+D", ContextMenuAction::WmAction("show-desktop".into())),
+                            ],
+                            TileKind::App | TileKind::Trash => vec![
+                                mk(&format!("Open {}", tile.name), "", ContextMenuAction::OpenCommand(tile.exec_cmd.clone())),
+                                mk("New Window", "", ContextMenuAction::OpenCommand(tile.exec_cmd.clone())),
+                                sep(),
+                                mk("Unpin from Launcher", "", ContextMenuAction::UnpinLauncherApp(tile.bin_name.clone())),
+                            ],
+                        };
+                        self.ui.context_menu = Some(ContextMenuState { x: x as i32, y: y as i32, items });
+                        self.overlay_dirty = true;
+                        return true;
+                    }
+                }
+                UiHitAction::LauncherTrash => {
+                    let items = vec![
+                        mk("Open Trash", "", ContextMenuAction::OpenCommand("/opt/unity-7.8/bin/unity-files --trash".into())),
+                        sep(),
+                        mk("Empty Trash", "", ContextMenuAction::EmptyTrash),
+                    ];
+                    self.ui.context_menu = Some(ContextMenuState { x: x as i32, y: y as i32, items });
+                    self.overlay_dirty = true;
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        // 2. Top/Bottom Panel Right-Click
+        let in_panel = match self.assets.prefs.panel_pos {
+            crate::assets::PanelPos::Top => (y as i32) < PANEL_H,
+            crate::assets::PanelPos::Bottom => (y as i32) >= self.screen_size.h - PANEL_H,
+        };
+        if in_panel {
+            let items = vec![
+                mk("Control Center", "", ContextMenuAction::OpenMenu(IndicatorMenu::ControlCenter)),
+                mk("Notification Center", "", ContextMenuAction::OpenMenu(IndicatorMenu::NotificationCenter)),
+                sep(),
+                mk("Panel & Launcher Tweaks…", "", ContextMenuAction::OpenCommand("/opt/unity-7.8/bin/unity-control-center tweaks".into())),
+                mk("System Settings…", "", ContextMenuAction::OpenCommand("/opt/unity-7.8/bin/unity-control-center".into())),
+                sep(),
+                mk("Show Desktop", "Super+D", ContextMenuAction::WmAction("show-desktop".into())),
+            ];
+            self.ui.context_menu = Some(ContextMenuState { x: x as i32, y: y as i32, items });
+            self.overlay_dirty = true;
+            return true;
+        }
+
+        // 3. If pointer is over a visible Wayland Client Window -> raise/focus it & let client handle right-click!
+        if !self.ui.dash_open && !self.ui.hud_open && !self.ui.expo_open && !self.show_desktop {
+            if self.surface_under(self.pointer_pos).is_some() {
+                let _ = self.try_handle_window_click(serial);
+                return false;
+            }
+        }
+
+        // 4. Desktop Wallpaper Right-Click -> Authentic Unity 7.8 Desktop Context Menu!
+        let items = vec![
+            mk("New Folder", "", ContextMenuAction::NewDesktopFolder),
+            mk("Open Terminal Here", "Ctrl+Alt+T", ContextMenuAction::OpenCommand("/opt/unity-7.8/bin/unity-terminal".into())),
+            mk("Open Files", "", ContextMenuAction::OpenCommand("/opt/unity-7.8/bin/unity-files".into())),
+            sep(),
+            mk("Change Desktop Background…", "", ContextMenuAction::OpenCommand("/opt/unity-7.8/bin/unity-control-center appearance".into())),
+            mk("Display Settings…", "", ContextMenuAction::OpenCommand("/opt/unity-7.8/bin/unity-control-center display".into())),
+            mk("Unity Tweaks…", "", ContextMenuAction::OpenCommand("/opt/unity-7.8/bin/unity-control-center tweaks".into())),
+            sep(),
+            mk("Show Desktop", "Super+D", ContextMenuAction::WmAction("show-desktop".into())),
+            mk("Lock Screen", "Super+L", ContextMenuAction::WmAction("lock-screen".into())),
+        ];
+        self.ui.context_menu = Some(ContextMenuState { x: x as i32, y: y as i32, items });
+        self.overlay_dirty = true;
+        true
+    }
+
+    fn execute_context_menu_action(&mut self, action: ContextMenuAction) {
+        match action {
+            ContextMenuAction::None => {}
+            ContextMenuAction::OpenCommand(cmd) => spawn_detached(&cmd),
+            ContextMenuAction::WmAction(act) => self.handle_wm_action(&act),
+            ContextMenuAction::OpenMenu(menu) => {
+                self.ui.dash_open = false;
+                self.ui.hud_open = false;
+                self.ui.expo_open = false;
+                self.ui.open_menu = menu;
+                self.ui.cc_page = CcPage::Main;
+                self.assets.cc.refresh_fast();
+                self.overlay_dirty = true;
+            }
+            ContextMenuAction::OpenDashLens(lens) => {
+                self.ui.dash_lens = lens;
+                if !self.ui.dash_open {
+                    self.toggle_dash();
+                } else {
+                    self.trigger_dash_search();
+                }
+            }
+            ContextMenuAction::NewDesktopFolder => {
+                let home = std::env::var("HOME").unwrap_or_default();
+                let desk = format!("{home}/Desktop");
+                let _ = std::fs::create_dir_all(&desk);
+                for n in 1..100 {
+                    let cand = if n == 1 {
+                        format!("{desk}/Untitled Folder")
+                    } else {
+                        format!("{desk}/Untitled Folder {n}")
+                    };
+                    if !std::path::Path::new(&cand).exists() {
+                        let _ = std::fs::create_dir(&cand);
+                        break;
+                    }
+                }
+            }
+            ContextMenuAction::EmptyTrash => {
+                spawn_detached("gio trash --empty || rm -rf ~/.local/share/Trash/files/* ~/.local/share/Trash/info/*");
+            }
+            ContextMenuAction::UnpinLauncherApp(bin_name) => {
+                if !bin_name.is_empty() {
+                    if let Ok(out) = std::process::Command::new("gsettings")
+                        .args(["get", "com.canonical.Unity.Launcher", "favorites"])
+                        .output()
+                    {
+                        let raw = String::from_utf8_lossy(&out.stdout);
+                        let filtered: Vec<String> = raw
+                            .trim()
+                            .trim_matches(&['[', ']'][..])
+                            .split(',')
+                            .map(|s| s.trim().trim_matches('\'').to_string())
+                            .filter(|s| !s.is_empty() && !s.to_lowercase().contains(&bin_name.to_lowercase()))
+                            .map(|s| format!("'{s}'"))
+                            .collect();
+                        let val = format!("[{}]", filtered.join(", "));
+                        let _ = std::process::Command::new("gsettings")
+                            .args(["set", "com.canonical.Unity.Launcher", "favorites", &val])
+                            .status();
+                        self.assets.reload_launcher_tiles();
+                        self.overlay_dirty = true;
+                    }
+                }
+            }
+        }
     }
 
     fn activate_dash_item(&mut self, kind: String, item: ScopeItem) {

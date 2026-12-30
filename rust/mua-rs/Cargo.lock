@@ -431,6 +431,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "mua-sdk"
+version = "0.1.0"
+dependencies = [
+ "cairo-rs",
+ "gdk",
+ "gdk-pixbuf",
+ "gio",
+ "glib",
+ "gtk",
+ "mua-chameleon",
+ "mua-theme",
+ "mua-wayland",
+ "mua-widgets",
+ "pango",
+ "serde_json",
+]
+
+[[package]]
 name = "mua-showcase"
 version = "0.1.0"
 dependencies = [
@@ -445,6 +463,7 @@ version = "0.1.0"
 dependencies = [
  "cairo-rs",
  "gdk",
+ "gdk-pixbuf",
  "gio",
  "glib",
  "gtk",
@@ -799,6 +818,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "unity-archiver"
+version = "0.1.0"
+dependencies = [
+ "mua-sdk",
+]
+
+[[package]]
+name = "unity-calculator"
+version = "0.1.0"
+dependencies = [
+ "mua-sdk",
+]
+
+[[package]]
+name = "unity-calendar"
+version = "0.1.0"
+dependencies = [
+ "mua-sdk",
+]
+
+[[package]]
+name = "unity-camera"
+version = "0.1.0"
+dependencies = [
+ "mua-sdk",
+]
+
+[[package]]
+name = "unity-clipboard-emoji"
+version = "0.1.0"
+dependencies = [
+ "mua-sdk",
+]
+
+[[package]]
 name = "unity-clock"
 version = "0.1.0"
 dependencies = [
@@ -813,6 +867,55 @@ dependencies = [
 ]
 
 [[package]]
+name = "unity-connectivity"
+version = "0.1.0"
+dependencies = [
+ "mua-sdk",
+]
+
+[[package]]
+name = "unity-contacts"
+version = "0.1.0"
+dependencies = [
+ "mua-sdk",
+]
+
+[[package]]
+name = "unity-control-center"
+version = "0.1.0"
+dependencies = [
+ "mua-sdk",
+]
+
+[[package]]
+name = "unity-disks"
+version = "0.1.0"
+dependencies = [
+ "mua-sdk",
+]
+
+[[package]]
+name = "unity-document-viewer"
+version = "0.1.0"
+dependencies = [
+ "mua-sdk",
+]
+
+[[package]]
+name = "unity-files"
+version = "0.1.0"
+dependencies = [
+ "mua-sdk",
+]
+
+[[package]]
+name = "unity-lockscreen"
+version = "0.1.0"
+dependencies = [
+ "mua-sdk",
+]
+
+[[package]]
 name = "unity-logs"
 version = "0.1.0"
 dependencies = [
@@ -821,6 +924,69 @@ dependencies = [
  "glib",
  "gtk",
  "mua-widgets",
+]
+
+[[package]]
+name = "unity-mail"
+version = "0.1.0"
+dependencies = [
+ "mua-sdk",
+]
+
+[[package]]
+name = "unity-maps"
+version = "0.1.0"
+dependencies = [
+ "mua-sdk",
+]
+
+[[package]]
+name = "unity-media-player"
+version = "0.1.0"
+dependencies = [
+ "mua-sdk",
+]
+
+[[package]]
+name = "unity-mua-studio"
+version = "0.1.0"
+dependencies = [
+ "mua-sdk",
+]
+
+[[package]]
+name = "unity-music"
+version = "0.1.0"
+dependencies = [
+ "mua-sdk",
+]
+
+[[package]]
+name = "unity-notes"
+version = "0.1.0"
+dependencies = [
+ "mua-sdk",
+]
+
+[[package]]
+name = "unity-osk"
+version = "0.1.0"
+dependencies = [
+ "mua-sdk",
+]
+
+[[package]]
+name = "unity-passwords"
+version = "0.1.0"
+dependencies = [
+ "mua-sdk",
+]
+
+[[package]]
+name = "unity-photos"
+version = "0.1.0"
+dependencies = [
+ "mua-sdk",
 ]
 
 [[package]]
@@ -837,6 +1003,62 @@ dependencies = [
  "mua-widgets",
  "pango",
  "serde_json",
+]
+
+[[package]]
+name = "unity-screenshot"
+version = "0.1.0"
+dependencies = [
+ "mua-sdk",
+]
+
+[[package]]
+name = "unity-software"
+version = "0.1.0"
+dependencies = [
+ "mua-sdk",
+]
+
+[[package]]
+name = "unity-sound-recorder"
+version = "0.1.0"
+dependencies = [
+ "mua-sdk",
+]
+
+[[package]]
+name = "unity-sudo"
+version = "0.1.0"
+dependencies = [
+ "mua-sdk",
+]
+
+[[package]]
+name = "unity-task-manager"
+version = "0.1.0"
+dependencies = [
+ "mua-sdk",
+]
+
+[[package]]
+name = "unity-terminal"
+version = "0.1.0"
+dependencies = [
+ "mua-sdk",
+]
+
+[[package]]
+name = "unity-tweak-tool"
+version = "0.1.0"
+dependencies = [
+ "mua-sdk",
+]
+
+[[package]]
+name = "unity-weather"
+version = "0.1.0"
+dependencies = [
+ "mua-sdk",
 ]
 
 [[package]]

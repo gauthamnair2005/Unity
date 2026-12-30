@@ -115,11 +115,40 @@ pub enum UiHitAction {
     GlobalMenuTop(usize),
     GlobalMenuItem(MenuInvokeTarget),
     GlobalMenuSub(usize),
+    // Right-Click Context Menu
+    ContextMenuItem(usize),
     // General
     OpenCommand(String),
     PeekDesktop,
     HudItem(usize),
     ExpoDesktop(usize),
+}
+
+#[derive(Clone, Debug)]
+pub enum ContextMenuAction {
+    None,
+    OpenCommand(String),
+    WmAction(String),
+    OpenMenu(IndicatorMenu),
+    OpenDashLens(String),
+    NewDesktopFolder,
+    EmptyTrash,
+    UnpinLauncherApp(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct ContextMenuItem {
+    pub label: String,
+    pub shortcut: String,
+    pub is_separator: bool,
+    pub action: ContextMenuAction,
+}
+
+#[derive(Clone, Debug)]
+pub struct ContextMenuState {
+    pub x: i32,
+    pub y: i32,
+    pub items: Vec<ContextMenuItem>,
 }
 
 #[derive(Clone, Debug)]
@@ -182,6 +211,9 @@ pub struct UiShellState {
     pub current_desktop: usize,
     pub desktops_count: usize,
     pub running_bins: HashSet<String>,
+    pub hover_pos: (f64, f64),
+    pub hovered_hit_idx: Option<usize>,
+    pub context_menu: Option<ContextMenuState>,
     pub hit_rects: Vec<HitRect>,
 }
 
@@ -228,6 +260,9 @@ impl Default for UiShellState {
             current_desktop: 0,
             desktops_count: 4,
             running_bins: HashSet::new(),
+            hover_pos: (-1.0, -1.0),
+            hovered_hit_idx: None,
+            context_menu: None,
             hit_rects: Vec::new(),
         }
     }
@@ -293,7 +328,15 @@ fn draw_wrapped_text(
     pangocairo::functions::show_layout(cr, &layout);
 }
 
-/// Paints an authentic Unity 7.8 Chameleon Frosted Glass panel (`chameleon` RGB + `dash_sheen.png` + crisp rims).
+/// Helper checking whether the live pointer is hovering inside `(x, y, w, h)`.
+#[inline]
+fn is_hov(ui: &UiShellState, x: i32, y: i32, w: i32, h: i32) -> bool {
+    let (px, py) = ui.hover_pos;
+    px >= x as f64 && px <= (x + w) as f64 && py >= y as f64 && py <= (y + h) as f64
+}
+
+/// Paints an authentic Unity 7.8 Chameleon Frosted Glass panel with REAL 3-pass Gaussian
+/// backdrop blur (`assets.blurred_wallpaper`), Chameleon tint, `dash_sheen.png`, and crisp rims.
 fn paint_chameleon_glass_panel(
     cr: &Context,
     assets: &UnityAssets,
@@ -308,15 +351,22 @@ fn paint_chameleon_glass_panel(
     let (dr, dg, db) = (r * 0.90, g * 0.90, b * 0.90);
 
     // Soft drop shadow
-    draw_rounded_rect(cr, x + 2.0, y + 4.0, w, h, radius);
-    cr.set_source_rgba(0.0, 0.0, 0.0, 0.42);
+    draw_rounded_rect(cr, x + 2.0, y + 5.0, w, h, radius);
+    cr.set_source_rgba(0.0, 0.0, 0.0, 0.44);
     cr.fill()?;
 
-    // Clipped Chameleon tinted frosted base + dash_sheen.png
+    // Clipped pixel-aligned Gaussian blurred wallpaper + Chameleon tinted frosted glass + sheen
     cr.save()?;
     draw_rounded_rect(cr, x, y, w, h, radius);
     cr.clip();
-    cr.set_source_rgba(dr, dg, db, alpha);
+    if let Some(ref bwp) = assets.blurred_wallpaper {
+        cr.set_source_surface(bwp, 0.0, 0.0)?;
+        cr.paint()?;
+        // Rich translucent Chameleon tint over real Gaussian blur so blurred wallpaper shines through!
+        cr.set_source_rgba(dr, dg, db, (alpha * 0.72).clamp(0.46, 0.80));
+    } else {
+        cr.set_source_rgba(dr, dg, db, alpha);
+    }
     cr.rectangle(x, y, w, h);
     cr.fill()?;
     if let Some(ref sheen) = assets.dash_sheen {
@@ -327,12 +377,12 @@ fn paint_chameleon_glass_panel(
 
     // Crisp Unity 7.8 1px white inner hairline + outer dark rim
     draw_rounded_rect(cr, x + 1.0, y + 1.0, w - 2.0, h - 2.0, (radius - 1.0).max(0.0));
-    cr.set_source_rgba(1.0, 1.0, 1.0, 0.22);
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.24);
     cr.set_line_width(1.0);
     cr.stroke()?;
 
     draw_rounded_rect(cr, x, y, w, h, radius);
-    cr.set_source_rgba(0.0, 0.0, 0.0, 0.60);
+    cr.set_source_rgba(0.0, 0.0, 0.0, 0.62);
     cr.set_line_width(1.0);
     cr.stroke()?;
     Ok(())
@@ -571,6 +621,8 @@ pub fn render_shell_overlay(
     ui.appmenu_item_rects.clear();
     ui.appmenu_sub_rects.clear();
     ui.hud_row_rects.clear();
+    // Ensure pixel-aligned 3-pass Gaussian blurred backdrop wallpaper is ready for this screen size
+    assets.ensure_blurred_wallpaper(w, h);
     let mut surf = ImageSurface::create(Format::ARgb32, w, h)?;
     {
         let cr = Context::new(&surf)?;
@@ -587,14 +639,22 @@ pub fn render_shell_overlay(
         };
 
         // ============================================================
-        // 1. NEW UNITY 7.8 CHAMELEON GLASS PANEL (1:1 Match!)
+        // 1. NEW UNITY 7.8 CHAMELEON GAUSSIAN-BLURRED GLASS PANEL (1:1 Match!)
         // ============================================================
+        cr.save()?;
+        cr.rectangle(0.0, panel_y as f64, w as f64, PANEL_H as f64);
+        cr.clip();
+        if let Some(ref bwp) = assets.blurred_wallpaper {
+            cr.set_source_surface(bwp, 0.0, 0.0)?;
+            cr.paint()?;
+        }
         let pgrad = LinearGradient::new(0.0, panel_y as f64, 0.0, (panel_y + PANEL_H) as f64);
-        pgrad.add_color_stop_rgba(0.0, cr_r * 0.88 + 0.03, cr_g * 0.88 + 0.03, cr_b * 0.88 + 0.03, 0.88);
-        pgrad.add_color_stop_rgba(1.0, cr_r * 0.72 + 0.01, cr_g * 0.72 + 0.01, cr_b * 0.72 + 0.01, 0.92);
+        pgrad.add_color_stop_rgba(0.0, cr_r * 0.88 + 0.02, cr_g * 0.88 + 0.02, cr_b * 0.88 + 0.02, 0.68);
+        pgrad.add_color_stop_rgba(1.0, cr_r * 0.72 + 0.01, cr_g * 0.72 + 0.01, cr_b * 0.72 + 0.01, 0.76);
         cr.set_source(&pgrad)?;
         cr.rectangle(0.0, panel_y as f64, w as f64, PANEL_H as f64);
         cr.fill()?;
+        cr.restore()?;
 
         let edge_y = match assets.prefs.panel_pos {
             PanelPos::Top => (panel_y + PANEL_H - 1) as f64,
@@ -746,6 +806,10 @@ pub fn render_shell_overlay(
         rx -= 12;
         if ui.show_desktop_active {
             cr.set_source_rgba(ar, ag, ab, 0.55);
+            cr.rectangle(rx as f64, panel_y as f64, 12.0, PANEL_H as f64);
+            cr.fill()?;
+        } else if is_hov(ui, rx, panel_y, 12, PANEL_H) {
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.22);
             cr.rectangle(rx as f64, panel_y as f64, 12.0, PANEL_H as f64);
             cr.fill()?;
         }
@@ -906,13 +970,21 @@ pub fn render_shell_overlay(
                 };
 
                 if dock_mode {
-                    paint_chameleon_glass_panel(&cr, assets, lx as f64, ly as f64, lw as f64, lh as f64, 12.0, 0.82)?;
+                    paint_chameleon_glass_panel(&cr, assets, lx as f64, ly as f64, lw as f64, lh as f64, 12.0, 0.80)?;
                 } else {
-                    cr.set_source_rgba(cr_r * 0.90, cr_g * 0.90, cr_b * 0.90, 0.78);
+                    cr.save()?;
+                    cr.rectangle(lx as f64, ly as f64, lw as f64, lh as f64);
+                    cr.clip();
+                    if let Some(ref bwp) = assets.blurred_wallpaper {
+                        cr.set_source_surface(bwp, 0.0, 0.0)?;
+                        cr.paint()?;
+                    }
+                    cr.set_source_rgba(cr_r * 0.90, cr_g * 0.90, cr_b * 0.90, 0.62);
                     cr.rectangle(lx as f64, ly as f64, lw as f64, lh as f64);
                     cr.fill()?;
+                    cr.restore()?;
                     let bevel_x = if lpos == LauncherPos::Left { (lx + lw - 1) as f64 } else { lx as f64 };
-                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.20);
+                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.22);
                     cr.rectangle(bevel_x, ly as f64, 1.0, lh as f64);
                     cr.fill()?;
                 }
@@ -1068,6 +1140,13 @@ pub fn render_shell_overlay(
         // ============================================================
         if ui.expo_open {
             render_expo(&cr, assets, ui, w, h)?;
+        }
+
+        // ============================================================
+        // 7. RIGHT-CLICK FROSTED GAUSSIAN CONTEXT MENU (Desktop / Launcher / Panel)
+        // ============================================================
+        if ui.context_menu.is_some() {
+            render_context_menu(&cr, assets, ui, w, h)?;
         }
     }
     surf.flush();
@@ -1294,15 +1373,16 @@ fn render_control_center(
                         if cy + 38 > list_bottom {
                             break;
                         }
+                        let row_hov = is_hov(ui, px + pad, cy, inner_w, 36);
                         draw_rounded_rect(cr, (px + pad) as f64, cy as f64, inner_w as f64, 36.0, 7.0);
                         if net.active {
-                            cr.set_source_rgba(ar, ag, ab, 0.84);
+                            cr.set_source_rgba(ar, ag, ab, if row_hov { 0.94 } else { 0.84 });
                             cr.fill_preserve()?;
-                            cr.set_source_rgba(1.0, 1.0, 1.0, 0.32);
+                            cr.set_source_rgba(1.0, 1.0, 1.0, 0.36);
                         } else {
-                            cr.set_source_rgba(1.0, 1.0, 1.0, 0.08);
+                            cr.set_source_rgba(1.0, 1.0, 1.0, if row_hov { 0.18 } else { 0.08 });
                             cr.fill_preserve()?;
-                            cr.set_source_rgba(1.0, 1.0, 1.0, 0.14);
+                            cr.set_source_rgba(1.0, 1.0, 1.0, if row_hov { 0.30 } else { 0.14 });
                         }
                         cr.set_line_width(1.0);
                         cr.stroke()?;
@@ -1456,15 +1536,20 @@ fn render_control_center(
         let row = (idx / 2) as i32;
         let tx = px + pad + col * (tile_w + 8);
         let ty = cy + row * (tile_h + 8);
+        let left_w = if subpage.is_some() { tile_w - arrow_w } else { tile_w };
+        let hov_left = is_hov(ui, tx, ty, left_w, tile_h);
+        let hov_arrow = subpage.is_some() && is_hov(ui, tx + tile_w - arrow_w, ty, arrow_w, tile_h);
+        let hov_any = hov_left || hov_arrow;
+
         draw_rounded_rect(cr, tx as f64, ty as f64, tile_w as f64, tile_h as f64, 8.0);
         if active {
-            cr.set_source_rgba(ar, ag, ab, 0.88);
+            cr.set_source_rgba(ar, ag, ab, if hov_left { 0.96 } else { 0.86 });
             cr.fill_preserve()?;
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.30);
+            cr.set_source_rgba(1.0, 1.0, 1.0, if hov_any { 0.44 } else { 0.30 });
         } else {
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.10);
+            cr.set_source_rgba(1.0, 1.0, 1.0, if hov_left { 0.18 } else { 0.10 });
             cr.fill_preserve()?;
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.16);
+            cr.set_source_rgba(1.0, 1.0, 1.0, if hov_any { 0.34 } else { 0.16 });
         }
         cr.set_line_width(1.0);
         cr.stroke()?;
@@ -1472,15 +1557,20 @@ fn render_control_center(
         let text_max_w = if subpage.is_some() { tile_w - 42 - arrow_w } else { tile_w - 44 };
         draw_cc_glyph(cr, glyph, (tx + 20) as f64, (ty + 24) as f64, 8.5)?;
         draw_text(cr, title, "Ubuntu Bold 9", (tx + 36) as f64, (ty + 8) as f64, Some(text_max_w), (1.0, 1.0, 1.0, 0.98), false);
-        draw_text(cr, &sub, "Ubuntu 8", (tx + 36) as f64, (ty + 26) as f64, Some(text_max_w), (1.0, 1.0, 1.0, if active { 0.88 } else { 0.65 }), false);
+        draw_text(cr, &sub, "Ubuntu 8", (tx + 36) as f64, (ty + 26) as f64, Some(text_max_w), (1.0, 1.0, 1.0, if active { 0.90 } else { 0.68 }), false);
 
         if let Some(page) = subpage {
-            // Subtle vertical split hairline + crisp › arrow button
+            // Subtle vertical split hairline + crisp › arrow button with independent hover highlight!
             let ax = tx + tile_w - arrow_w;
+            if hov_arrow {
+                draw_rounded_rect(cr, (ax + 1) as f64, (ty + 2) as f64, (arrow_w - 3) as f64, (tile_h - 4) as f64, 6.0);
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.22);
+                cr.fill()?;
+            }
             cr.set_source_rgba(1.0, 1.0, 1.0, 0.24);
             cr.rectangle(ax as f64, (ty + 9) as f64, 1.0, (tile_h - 18) as f64);
             cr.fill()?;
-            draw_text(cr, "›", "Ubuntu Bold 13", ax as f64, (ty + 11) as f64, Some(arrow_w), (1.0, 1.0, 1.0, 0.95), true);
+            draw_text(cr, "›", "Ubuntu Bold 13", ax as f64, (ty + 11) as f64, Some(arrow_w), (1.0, 1.0, 1.0, if hov_arrow { 1.0 } else { 0.92 }), true);
             ui.hit_rects.push(HitRect { x: tx, y: ty, w: tile_w - arrow_w, h: tile_h, action: act });
             ui.hit_rects.push(HitRect { x: ax, y: ty, w: arrow_w, h: tile_h, action: UiHitAction::CcOpenPage(page) });
         } else {
@@ -1502,45 +1592,58 @@ fn render_control_center(
     let sw_b = inner_w - 86;
     let sw_v = inner_w - 112;
 
-    // Brightness slider (draggable 5%..100%)
+    // Brightness slider (draggable 5%..100% with smooth hover knob glow)
     let by = cy + 16;
+    let hov_b = is_hov(ui, sx - 6, by - 6, sw_b + 12, 26);
     draw_cc_glyph(cr, "sun", (px + pad + 20) as f64, (by + 7) as f64, 8.0)?;
     draw_rounded_rect(cr, sx as f64, (by + 4) as f64, sw_b as f64, 6.0, 3.0);
-    cr.set_source_rgba(1.0, 1.0, 1.0, 0.18);
+    cr.set_source_rgba(1.0, 1.0, 1.0, if hov_b { 0.26 } else { 0.18 });
     cr.fill()?;
     let bfill = ((sw_b as f64) * (assets.cc.brightness_pct as f64 / 100.0)).clamp(6.0, sw_b as f64);
     draw_rounded_rect(cr, sx as f64, (by + 4) as f64, bfill, 6.0, 3.0);
     cr.set_source_rgb(ar, ag, ab);
     cr.fill()?;
-    cr.arc(sx as f64 + bfill, (by + 7) as f64, 6.5, 0.0, 2.0 * PI);
+    if hov_b {
+        cr.arc(sx as f64 + bfill, (by + 7) as f64, 10.5, 0.0, 2.0 * PI);
+        cr.set_source_rgba(ar, ag, ab, 0.35);
+        cr.fill()?;
+    }
+    cr.arc(sx as f64 + bfill, (by + 7) as f64, if hov_b { 7.8 } else { 6.5 }, 0.0, 2.0 * PI);
     cr.set_source_rgb(1.0, 1.0, 1.0);
     cr.fill()?;
-    draw_text(cr, &format!("{}%", assets.cc.brightness_pct), "Ubuntu 8.5", (sx + sw_b + 8) as f64, by as f64, Some(38), (1.0, 1.0, 1.0, 0.80), false);
+    draw_text(cr, &format!("{}%", assets.cc.brightness_pct), "Ubuntu 8.5", (sx + sw_b + 8) as f64, by as f64, Some(38), (1.0, 1.0, 1.0, 0.84), false);
     ui.cc_brightness_rect = Some((sx, by - 6, sw_b, 26));
 
     // Volume slider (draggable 0%..100%) + Audio Output › arrow
     let vy = cy + 52;
+    let hov_v = is_hov(ui, sx - 6, vy - 6, sw_v + 12, 26);
     draw_cc_glyph(cr, if assets.cc.volume_muted { "vol_mute" } else { "vol" }, (px + pad + 20) as f64, (vy + 7) as f64, 8.0)?;
     ui.hit_rects.push(HitRect { x: px + pad + 6, y: vy - 4, w: 26, h: 22, action: UiHitAction::CcVolumeMute });
     draw_rounded_rect(cr, sx as f64, (vy + 4) as f64, sw_v as f64, 6.0, 3.0);
-    cr.set_source_rgba(1.0, 1.0, 1.0, 0.18);
+    cr.set_source_rgba(1.0, 1.0, 1.0, if hov_v { 0.26 } else { 0.18 });
     cr.fill()?;
     let vfill = ((sw_v as f64) * ((assets.cc.volume_pct.min(100)) as f64 / 100.0)).clamp(4.0, sw_v as f64);
     draw_rounded_rect(cr, sx as f64, (vy + 4) as f64, vfill, 6.0, 3.0);
     cr.set_source_rgb(ar, ag, ab);
     cr.fill()?;
-    cr.arc(sx as f64 + vfill, (vy + 7) as f64, 6.5, 0.0, 2.0 * PI);
+    if hov_v {
+        cr.arc(sx as f64 + vfill, (vy + 7) as f64, 10.5, 0.0, 2.0 * PI);
+        cr.set_source_rgba(ar, ag, ab, 0.35);
+        cr.fill()?;
+    }
+    cr.arc(sx as f64 + vfill, (vy + 7) as f64, if hov_v { 7.8 } else { 6.5 }, 0.0, 2.0 * PI);
     cr.set_source_rgb(1.0, 1.0, 1.0);
     cr.fill()?;
-    draw_text(cr, &format!("{}%", assets.cc.volume_pct), "Ubuntu 8.5", (sx + sw_v + 6) as f64, vy as f64, Some(36), (1.0, 1.0, 1.0, 0.80), false);
+    draw_text(cr, &format!("{}%", assets.cc.volume_pct), "Ubuntu 8.5", (sx + sw_v + 6) as f64, vy as f64, Some(36), (1.0, 1.0, 1.0, 0.84), false);
     ui.cc_volume_rect = Some((sx, vy - 6, sw_v, 26));
 
     // Audio Output Switcher › button
     let aox = px + pw - pad - 28;
+    let hov_ao = is_hov(ui, aox, vy - 3, 22, 20);
     draw_rounded_rect(cr, aox as f64, (vy - 3) as f64, 22.0, 20.0, 5.0);
-    cr.set_source_rgba(1.0, 1.0, 1.0, 0.10);
+    cr.set_source_rgba(1.0, 1.0, 1.0, if hov_ao { 0.24 } else { 0.10 });
     cr.fill()?;
-    draw_text(cr, "›", "Ubuntu Bold 12", aox as f64, (vy - 4) as f64, Some(22), (1.0, 1.0, 1.0, 0.92), true);
+    draw_text(cr, "›", "Ubuntu Bold 12", aox as f64, (vy - 4) as f64, Some(22), (1.0, 1.0, 1.0, 0.96), true);
     ui.hit_rects.push(HitRect { x: aox, y: vy - 3, w: 22, h: 20, action: UiHitAction::CcOpenPage(CcPage::Audio) });
     cy += sec_h + 10;
 
@@ -1606,10 +1709,17 @@ fn render_control_center(
     ];
     let mut bx = px + pw - pad - 34;
     for (glyph, act) in actions.into_iter().rev() {
+        let hov_b = is_hov(ui, bx, cy + 2, 32, 32);
         draw_rounded_rect(cr, bx as f64, (cy + 2) as f64, 32.0, 32.0, 16.0);
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.12);
-        cr.fill_preserve()?;
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.24);
+        if hov_b {
+            cr.set_source_rgba(ar, ag, ab, 0.78);
+            cr.fill_preserve()?;
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.45);
+        } else {
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.12);
+            cr.fill_preserve()?;
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.24);
+        }
         cr.set_line_width(1.0);
         cr.stroke()?;
         draw_cc_glyph(cr, glyph, (bx + 16) as f64, (cy + 18) as f64, 8.0)?;
@@ -2030,6 +2140,16 @@ fn render_dash(
                 if iy + cell_h < content_top || iy > content_bottom {
                     continue;
                 }
+                let vis_y = iy.max(content_top);
+                let vis_h = (iy + cell_h).min(content_bottom) - vis_y;
+                if vis_h > 8 && is_hov(ui, ix + 4, vis_y, cell_w - 8, vis_h) {
+                    draw_rounded_rect(cr, (ix + 4) as f64, (iy + 1) as f64, (cell_w - 8) as f64, (cell_h - 4) as f64, 8.0);
+                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.15);
+                    cr.fill_preserve()?;
+                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.34);
+                    cr.set_line_width(1.0);
+                    cr.stroke()?;
+                }
                 if let Some(ic) = assets.get_icon_or_file(&item.icon, 52) {
                     let iw = ic.width();
                     cr.set_source_surface(ic, (ix + (cell_w - iw) / 2) as f64, (iy + 4) as f64)?;
@@ -2045,8 +2165,6 @@ fn render_dash(
                     (1.0, 1.0, 1.0, 0.95),
                     true,
                 );
-                let vis_y = iy.max(content_top);
-                let vis_h = (iy + cell_h).min(content_bottom) - vis_y;
                 if vis_h > 8 {
                     ui.hit_rects.push(HitRect {
                         x: ix,
@@ -2091,6 +2209,12 @@ fn render_dash(
     for (idx, (sid, _lbl, ic_opt)) in assets.lens_icons.iter().enumerate() {
         let lx = start_x + (idx as i32) * step;
         let is_act = ui.dash_lens == *sid;
+        let is_l_hov = is_hov(ui, lx, ly, step, lens_bar_h);
+        if is_l_hov && !is_act {
+            draw_rounded_rect(cr, (lx + 6) as f64, (ly + 7) as f64, (step - 12) as f64, 30.0, 6.0);
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.14);
+            cr.fill()?;
+        }
         if is_act {
             // Classic Unity 7 downward white triangle pip at top of active Lens
             let cx = (lx + step / 2) as f64;
@@ -2103,7 +2227,7 @@ fn render_dash(
         }
         if let Some(ref ic) = ic_opt {
             cr.set_source_surface(ic, (lx + 12) as f64, (ly + 13) as f64)?;
-            cr.paint_with_alpha(if is_act { 1.0 } else { 0.50 })?;
+            cr.paint_with_alpha(if is_act { 1.0 } else if is_l_hov { 0.88 } else { 0.50 })?;
         }
         ui.hit_rects.push(HitRect { x: lx, y: ly, w: step, h: lens_bar_h, action: UiHitAction::DashLens(sid.clone()) });
     }
@@ -2403,7 +2527,13 @@ fn render_hud(
     cr.line_to(hx as f64, (hy + hh) as f64);
     cr.close_path();
     cr.clip_preserve();
-    cr.set_source_rgba(cr_r * 0.90, cr_g * 0.90, cr_b * 0.90, 0.94);
+    if let Some(ref bwp) = assets.blurred_wallpaper {
+        cr.set_source_surface(bwp, 0.0, 0.0)?;
+        cr.paint()?;
+        cr.set_source_rgba(cr_r * 0.90, cr_g * 0.90, cr_b * 0.90, 0.68);
+    } else {
+        cr.set_source_rgba(cr_r * 0.90, cr_g * 0.90, cr_b * 0.90, 0.94);
+    }
     cr.fill()?;
     if let Some(ref sheen) = assets.dash_sheen {
         cr.set_source_surface(sheen, hx as f64, hy as f64)?;
@@ -2642,6 +2772,79 @@ fn render_expo(
             false,
         );
         ui.hit_rects.push(HitRect { x: tx, y: ty, w: tw, h: th, action: UiHitAction::ExpoDesktop(i) });
+    }
+    Ok(())
+}
+
+/// Renders a Gaussian-blurred Frosted Chameleon Glass Right-Click Context Menu
+/// (Desktop, Launcher Quicklists, or Top Panel) directly inside Unite's overlay.
+fn render_context_menu(
+    cr: &Context,
+    assets: &UnityAssets,
+    ui: &mut UiShellState,
+    screen_w: i32,
+    screen_h: i32,
+) -> cairo::Result<()> {
+    let Some(menu) = ui.context_menu.clone() else { return Ok(()) };
+    if menu.items.is_empty() {
+        return Ok(());
+    }
+    let (ar, ag, ab) = assets.prefs.accent_rgb;
+    let pw = 248;
+    let mut ph = 12;
+    for it in &menu.items {
+        ph += if it.is_separator { 9 } else { 30 };
+    }
+    let px = menu.x.clamp(6, (screen_w - pw - 6).max(6));
+    let py = menu.y.clamp(PANEL_H + 4, (screen_h - ph - 6).max(6));
+
+    paint_chameleon_glass_panel(cr, assets, px as f64, py as f64, pw as f64, ph as f64, 8.0, 0.92)?;
+
+    let mut cy = py + 6;
+    for (idx, it) in menu.items.iter().enumerate() {
+        if it.is_separator {
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.14);
+            cr.rectangle((px + 10) as f64, (cy + 4) as f64, (pw - 20) as f64, 1.0);
+            cr.fill()?;
+            cy += 9;
+            continue;
+        }
+        let hov = is_hov(ui, px + 5, cy, pw - 10, 28);
+        if hov {
+            draw_rounded_rect(cr, (px + 5) as f64, cy as f64, (pw - 10) as f64, 28.0, 5.0);
+            cr.set_source_rgba(ar, ag, ab, 0.86);
+            cr.fill()?;
+        }
+        draw_text(
+            cr,
+            &it.label,
+            "Ubuntu 9.5",
+            (px + 14) as f64,
+            (cy + 5) as f64,
+            Some(pw - 76),
+            (1.0, 1.0, 1.0, if hov { 1.0 } else { 0.92 }),
+            false,
+        );
+        if !it.shortcut.is_empty() {
+            draw_text(
+                cr,
+                &it.shortcut,
+                "Ubuntu 8",
+                (px + pw - 68) as f64,
+                (cy + 7) as f64,
+                Some(56),
+                (1.0, 1.0, 1.0, if hov { 0.92 } else { 0.56 }),
+                true,
+            );
+        }
+        ui.hit_rects.push(HitRect {
+            x: px + 5,
+            y: cy,
+            w: pw - 10,
+            h: 28,
+            action: UiHitAction::ContextMenuItem(idx),
+        });
+        cy += 30;
     }
     Ok(())
 }

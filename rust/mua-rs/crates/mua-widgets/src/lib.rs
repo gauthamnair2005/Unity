@@ -515,10 +515,12 @@ impl MuaWindow {
                     act.connect_activate(move |_, _| callback());
                     app.add_action(&act);
                     let detailed = format!("app.{action_id}");
+                    let mi = gio::MenuItem::new(Some(&label), Some(&detailed));
                     if let Some(acc) = accel {
                         app.set_accels_for_action(&detailed, &[acc.as_str()]);
+                        mi.set_attribute_value("accel", Some(&acc.to_variant()));
                     }
-                    section.append(Some(&label), Some(&detailed));
+                    section.append_item(&mi);
                     has_items = true;
                 }
             }

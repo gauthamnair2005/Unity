@@ -1,0 +1,12 @@
+[package]
+name = "unity-sound-recorder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "unity-sound-recorder"
+path = "src/main.rs"
+
+[dependencies]
+mua-sdk = { path = "../../crates/mua-sdk" }

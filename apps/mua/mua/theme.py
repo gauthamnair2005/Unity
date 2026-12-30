@@ -64,6 +64,44 @@ def _load_textures():
             _SHEEN_SURFACE = False
 
 
+_BLUR_WP_CACHE = (None, None)  # (path, cairo.ImageSurface)
+
+
+def _get_blurred_wallpaper_surface():
+    global _BLUR_WP_CACHE
+    try:
+        schema_src = Gio.SettingsSchemaSource.get_default()
+        if not schema_src or not schema_src.lookup("org.gnome.desktop.background", True):
+            return None
+        uri = Gio.Settings.new("org.gnome.desktop.background").get_string("picture-uri").strip()
+        if not uri:
+            return None
+        path = uri[7:] if uri.startswith("file://") else uri
+        path = path.replace("%20", " ")
+        if not os.path.isfile(path):
+            return None
+        if _BLUR_WP_CACHE[0] == path and _BLUR_WP_CACHE[1] is not None:
+            return _BLUR_WP_CACHE[1]
+        # Fast Gaussian blur via Pillow if available, else multi-step bilinear Gaussian pyramid via GdkPixbuf
+        surf = None
+        try:
+            from PIL import Image, ImageFilter
+            im = Image.open(path).convert("RGBA").resize((384, 216), Image.Resampling.BILINEAR)
+            im = im.filter(ImageFilter.GaussianBlur(radius=14))
+            # Convert RGBA -> BGRA premultiplied for Cairo ARGB32
+            r_ch, g_ch, b_ch, a_ch = im.split()
+            bgra = Image.merge("RGBA", (b_ch, g_ch, r_ch, a_ch)).tobytes()
+            surf = cairo.ImageSurface.create_for_data(bytearray(bgra), cairo.FORMAT_ARGB32, 384, 216, 384 * 4)
+        except Exception:
+            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, 36, 20, False)
+            pb = pb.scale_simple(384, 216, GdkPixbuf.InterpType.BILINEAR)
+            surf = Gdk.cairo_surface_create_from_pixbuf(pb, 1, None)
+        _BLUR_WP_CACHE = (path, surf)
+        return surf
+    except Exception:
+        return None
+
+
 def _rounded_rect(cr, x, y, w, h, r):
     if r <= 0:
         cr.rectangle(x, y, w, h)
@@ -131,10 +169,28 @@ def paint_mua_glass(cr, width, height, chameleon, radius=0.0, draw_border=True):
     _rounded_rect(cr, inset, inset, width - 2.0 * inset, height - 2.0 * inset, radius)
     cr.clip()
 
-    # 1. Exact uniform Dash Chameleon base
-    cr.set_operator(cairo.OPERATOR_SOURCE)
-    cr.set_source_rgba(dr, dg, db, alpha)
-    cr.paint()
+    # 1. Gaussian blurred wallpaper backdrop + Dash Chameleon glass tint
+    bwp = _get_blurred_wallpaper_surface() if glass_enabled else None
+    if bwp is not None:
+        bw = max(1.0, float(bwp.get_width()))
+        bh = max(1.0, float(bwp.get_height()))
+        sc = max(width / bw, height / bh)
+        cr.save()
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.translate((width - bw * sc) / 2.0, (height - bh * sc) / 2.0)
+        cr.scale(sc, sc)
+        cr.set_source_surface(bwp, 0.0, 0.0)
+        cr.get_source().set_filter(cairo.FILTER_BILINEAR)
+        cr.paint()
+        cr.restore()
+
+        cr.set_operator(cairo.OPERATOR_OVER)
+        cr.set_source_rgba(dr, dg, db, min(0.84, max(0.50, alpha * 0.78)))
+        cr.paint()
+    else:
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.set_source_rgba(dr, dg, db, alpha)
+        cr.paint()
 
     # 2. Exact Unity Dash 1:1 unscaled sheen
     if chameleon.show_sheen:

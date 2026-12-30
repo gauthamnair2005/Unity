@@ -271,7 +271,7 @@ fn sample_wallpaper_file(path: &Path) -> Option<(f64, f64, f64)> {
     }
 }
 
-fn sample_gsettings_wallpaper() -> Option<(f64, f64, f64)> {
+pub fn current_wallpaper_path() -> Option<PathBuf> {
     let src = gio::SettingsSchemaSource::default()?;
     src.lookup("org.gnome.desktop.background", true)?;
     let settings = gio::Settings::new("org.gnome.desktop.background");
@@ -282,11 +282,12 @@ fn sample_gsettings_wallpaper() -> Option<(f64, f64, f64)> {
     }
     let path_str = raw.strip_prefix("file://").unwrap_or(raw);
     let path = PathBuf::from(path_str.replace("%20", " "));
-    if path.is_file() {
-        sample_wallpaper_file(&path)
-    } else {
-        None
-    }
+    if path.is_file() { Some(path) } else { None }
+}
+
+fn sample_gsettings_wallpaper() -> Option<(f64, f64, f64)> {
+    let path = current_wallpaper_path()?;
+    sample_wallpaper_file(&path)
 }
 
 struct Inner {

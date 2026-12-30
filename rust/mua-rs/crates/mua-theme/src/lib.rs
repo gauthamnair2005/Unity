@@ -41,6 +41,111 @@ thread_local! {
     static FILE_MONITORS: RefCell<Vec<gio::FileMonitor>> = const { RefCell::new(Vec::new()) };
     static RELOAD_SCHEDULED: RefCell<bool> = const { RefCell::new(false) };
     static SHEEN_SURFACE: RefCell<Option<Option<ImageSurface>>> = const { RefCell::new(None) };
+    static BLURRED_WP_CACHE: RefCell<Option<(PathBuf, ImageSurface)>> = const { RefCell::new(None) };
+}
+
+/// Fast O(1)/pixel 3-pass separable Gaussian blur for MUA frosted glass windows.
+pub fn gaussian_blur_bgra_3pass(buf: &mut [u8], w: usize, h: usize, stride: usize, radius: usize) {
+    if w < 2 || h < 2 || radius == 0 {
+        return;
+    }
+    let mut tmp = vec![0u8; buf.len()];
+    let div = (radius * 2 + 1) as u32;
+    for _pass in 0..3 {
+        for y in 0..h {
+            let row = y * stride;
+            let (mut sb, mut sg, mut sr, mut sa) = (0u32, 0u32, 0u32, 0u32);
+            for k in 0..=radius {
+                let p = row + k.min(w - 1) * 4;
+                sb += buf[p] as u32;
+                sg += buf[p + 1] as u32;
+                sr += buf[p + 2] as u32;
+                sa += buf[p + 3] as u32;
+            }
+            sb += buf[row] as u32 * radius as u32;
+            sg += buf[row + 1] as u32 * radius as u32;
+            sr += buf[row + 2] as u32 * radius as u32;
+            sa += buf[row + 3] as u32 * radius as u32;
+            for x in 0..w {
+                let dst = row + x * 4;
+                tmp[dst] = (sb / div) as u8;
+                tmp[dst + 1] = (sg / div) as u8;
+                tmp[dst + 2] = (sr / div) as u8;
+                tmp[dst + 3] = (sa / div) as u8;
+                let pr = row + x.saturating_sub(radius) * 4;
+                let pa = row + (x + radius + 1).min(w - 1) * 4;
+                sb = sb + buf[pa] as u32 - buf[pr] as u32;
+                sg = sg + buf[pa + 1] as u32 - buf[pr + 1] as u32;
+                sr = sr + buf[pa + 2] as u32 - buf[pr + 2] as u32;
+                sa = sa + buf[pa + 3] as u32 - buf[pr + 3] as u32;
+            }
+        }
+        for x in 0..w {
+            let col = x * 4;
+            let (mut sb, mut sg, mut sr, mut sa) = (0u32, 0u32, 0u32, 0u32);
+            for k in 0..=radius {
+                let p = k.min(h - 1) * stride + col;
+                sb += tmp[p] as u32;
+                sg += tmp[p + 1] as u32;
+                sr += tmp[p + 2] as u32;
+                sa += tmp[p + 3] as u32;
+            }
+            sb += tmp[col] as u32 * radius as u32;
+            sg += tmp[col + 1] as u32 * radius as u32;
+            sr += tmp[col + 2] as u32 * radius as u32;
+            sa += tmp[col + 3] as u32 * radius as u32;
+            for y in 0..h {
+                let dst = y * stride + col;
+                buf[dst] = (sb / div) as u8;
+                buf[dst + 1] = (sg / div) as u8;
+                buf[dst + 2] = (sr / div) as u8;
+                buf[dst + 3] = (sa / div) as u8;
+                let pr = y.saturating_sub(radius) * stride + col;
+                let pa = (y + radius + 1).min(h - 1) * stride + col;
+                sb = sb + tmp[pa] as u32 - tmp[pr] as u32;
+                sg = sg + tmp[pa + 1] as u32 - tmp[pr + 1] as u32;
+                sr = sr + tmp[pa + 2] as u32 - tmp[pr + 2] as u32;
+                sa = sa + tmp[pa + 3] as u32 - tmp[pr + 3] as u32;
+            }
+        }
+    }
+}
+
+fn load_blurred_wallpaper_surface() -> Option<ImageSurface> {
+    let wp_path = mua_chameleon::current_wallpaper_path()?;
+    BLURRED_WP_CACHE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if let Some((cached_path, surf)) = slot.as_ref() {
+            if cached_path == &wp_path {
+                return Some(surf.clone());
+            }
+        }
+        // Load downscaled wallpaper (384x216) and apply 3-pass separable Gaussian blur (r=10 -> silky σ ≈ 18px!)
+        let pb = gdk_pixbuf::Pixbuf::from_file_at_scale(&wp_path, 384, 216, false).ok()?;
+        let w = pb.width() as usize;
+        let h = pb.height() as usize;
+        let n_ch = pb.n_channels() as usize;
+        let src_stride = pb.rowstride() as usize;
+        let pixels = unsafe { pb.pixels() };
+        let stride = w * 4;
+        let mut buf = vec![255u8; h * stride];
+        for y in 0..h {
+            for x in 0..w {
+                let s = y * src_stride + x * n_ch;
+                let d = y * stride + x * 4;
+                if s + 2 < pixels.len() {
+                    buf[d] = pixels[s + 2];     // B
+                    buf[d + 1] = pixels[s + 1]; // G
+                    buf[d + 2] = pixels[s];     // R
+                    buf[d + 3] = 255;           // A
+                }
+            }
+        }
+        gaussian_blur_bgra_3pass(&mut buf, w, h, stride, 10);
+        let surf = ImageSurface::create_for_data(buf, cairo::Format::ARgb32, w as i32, h as i32, stride as i32).ok()?;
+        *slot = Some((wp_path, surf.clone()));
+        Some(surf)
+    })
 }
 
 fn load_sheen_surface() -> Option<ImageSurface> {
@@ -118,9 +223,33 @@ pub fn paint_mua_glass(
     rounded_rect_path(cr, inset, inset, width - 2.0 * inset, height - 2.0 * inset, radius);
     cr.clip();
 
-    cr.set_operator(Operator::Source);
-    cr.set_source_rgba(dr, dg, db, alpha);
-    let _ = cr.paint();
+    if glass_enabled {
+        if let Some(bwp) = load_blurred_wallpaper_surface() {
+            let bw = bwp.width().max(1) as f64;
+            let bh = bwp.height().max(1) as f64;
+            let scale = (width / bw).max(height / bh);
+            let _ = cr.save();
+            cr.set_operator(Operator::Source);
+            cr.translate((width - bw * scale) / 2.0, (height - bh * scale) / 2.0);
+            cr.scale(scale, scale);
+            let _ = cr.set_source_surface(&bwp, 0.0, 0.0);
+            cr.source().set_filter(cairo::Filter::Bilinear);
+            let _ = cr.paint();
+            let _ = cr.restore();
+
+            cr.set_operator(Operator::Over);
+            cr.set_source_rgba(dr, dg, db, (alpha * 0.78).clamp(0.50, 0.84));
+            let _ = cr.paint();
+        } else {
+            cr.set_operator(Operator::Source);
+            cr.set_source_rgba(dr, dg, db, alpha);
+            let _ = cr.paint();
+        }
+    } else {
+        cr.set_operator(Operator::Source);
+        cr.set_source_rgba(dr, dg, db, alpha);
+        let _ = cr.paint();
+    }
 
     if chameleon.show_sheen() {
         if let Some(sheen_surf) = load_sheen_surface() {
