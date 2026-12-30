@@ -82,8 +82,15 @@ pub fn paint_mua_glass(
     draw_border: bool,
 ) {
     let composited = gdk::Screen::default().map(|s| s.is_composited()).unwrap_or(false);
+    let is_wayland = std::env::var("UNITY_78_UNITE").as_deref() == Ok("1")
+        || (std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("wayland")
+            && std::env::var("UNITY_78_WAYLAND_HOSTED").is_err())
+        || gdk::Display::default()
+            .map(|d| d.type_().name().contains("Wayland"))
+            .unwrap_or(false);
     let glass_enabled = chameleon.glass_enabled() && composited;
     let use_gpu_only = glass_enabled
+        && !is_wayland
         && std::env::var("MUA_SOFTWARE_GLASS").as_deref() != Ok("1")
         && chameleon.preset() == "Live Wallpaper (Auto)"
         && (chameleon.opacity() - 0.72).abs() < 0.015

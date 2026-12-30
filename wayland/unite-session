@@ -1,9 +1,14 @@
 #!/usr/bin/env bash
 # Unity 7.8 (Unite Pure Wayland) — 100% Pure-Wayland Rust Compositor (`unite`)
-# Drives GPU/KMS + libinput + DMA-BUF natively in Rust with 100% Unity 7.8 + MUA UI
-# (Top/Bottom Panel + Weather + Peek, Left/Right/Bottom Launcher & Compact Dock,
-# Classic & Horizontal Metro Dash, Live Info Hub, HUD, Expo) — zero Xorg, zero XWayland shell!
+# 1:1 Recreation of Unity 7.8 + MUA UI: New Chameleon Panel, Control Center,
+# Notification & Calendar Center, Peek-to-Desktop, Adaptive Launcher/Dock,
+# Classic & Windows 7 Media Center Dash — zero Xorg, zero XWayland shell!
 set -euo pipefail
+
+# Ensure a live D-Bus session bus so Gtk.Application / GSettings / MPRIS2 always work
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-run-session >/dev/null 2>&1; then
+  exec dbus-run-session -- "$0" "$@"
+fi
 
 PREFIX="/opt/unity-7.8"
 
@@ -17,12 +22,14 @@ export DESKTOP_SESSION="unity-7.8-unite"
 export GDK_BACKEND="wayland,x11"
 export QT_QPA_PLATFORM="wayland;xcb"
 export MOZ_ENABLE_WAYLAND="1"
-export ELECTRON_OZONE_PLATFORM_HINT="auto"
+export ELECTRON_OZONE_PLATFORM_HINT="wayland"
 export SDL_VIDEODRIVER="wayland,x11"
+export MUA_SOFTWARE_GLASS="1"
 export UNITY_78_WAYLAND=1
 export UNITY_78_UNITE=1
 export SUDO_ASKPASS="${PREFIX}/bin/unity-askpass"
 export SSH_ASKPASS="${PREFIX}/bin/unity-askpass"
 export RUST_LOG="${RUST_LOG:-info}"
+unset DISPLAY XAUTHORITY UNITY_78_WAYLAND_HOSTED
 
 exec "${PREFIX}/bin/unite" --drm --native-shell

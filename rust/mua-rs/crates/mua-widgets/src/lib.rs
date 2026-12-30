@@ -29,15 +29,141 @@ fn find_unity_asset(filename: &str) -> Option<String> {
     None
 }
 
-fn load_dash_button_image(asset: &str, fallback_icon: &str, size: i32) -> gtk::Image {
-    if let Some(p) = find_unity_asset(asset) {
-        if let Ok(pb) = gdk_pixbuf::Pixbuf::from_file_at_scale(&p, size, size, true) {
-            return gtk::Image::from_pixbuf(Some(&pb));
+fn load_pixbuf_scaled(path: &str, size: i32) -> Option<gdk_pixbuf::Pixbuf> {
+    if !path.is_empty() && Path::new(path).is_file() {
+        gdk_pixbuf::Pixbuf::from_file_at_scale(path, size, size, true).ok()
+    } else {
+        None
+    }
+}
+
+/// Authentic Unity 7 Dash window control button rendered directly from Unity's
+/// `{close,minimize,maximize,unmaximize}_dash{,_prelight,_pressed}.svg` assets
+/// inside a borderless `EventBox` (zero GTK button padding bloat, exact 19px Dash look).
+#[derive(Clone)]
+pub struct MuaDashButton {
+    pub widget: gtk::EventBox,
+    img: gtk::Image,
+    size: i32,
+    normal: Rc<RefCell<Option<gdk_pixbuf::Pixbuf>>>,
+    prelight: Rc<RefCell<Option<gdk_pixbuf::Pixbuf>>>,
+    pressed_pb: Rc<RefCell<Option<gdk_pixbuf::Pixbuf>>>,
+    fallback_icon: Rc<RefCell<String>>,
+    hovered: Rc<Cell<bool>>,
+    pressed: Rc<Cell<bool>>,
+}
+
+impl MuaDashButton {
+    pub fn new<F: Fn() + 'static>(kind: &str, tooltip: &str, size: i32, on_click: F) -> Self {
+        let ev = gtk::EventBox::new();
+        ev.set_visible_window(false);
+        ev.set_above_child(true);
+        if !tooltip.is_empty() {
+            ev.set_tooltip_text(Some(tooltip));
+        }
+
+        let img = gtk::Image::new();
+        ev.add(&img);
+
+        let btn = Self {
+            widget: ev.clone(),
+            img,
+            size,
+            normal: Rc::new(RefCell::new(None)),
+            prelight: Rc::new(RefCell::new(None)),
+            pressed_pb: Rc::new(RefCell::new(None)),
+            fallback_icon: Rc::new(RefCell::new(String::new())),
+            hovered: Rc::new(Cell::new(false)),
+            pressed: Rc::new(Cell::new(false)),
+        };
+        btn.set_kind(kind);
+
+        ev.add_events(
+            gdk::EventMask::ENTER_NOTIFY_MASK
+                | gdk::EventMask::LEAVE_NOTIFY_MASK
+                | gdk::EventMask::BUTTON_PRESS_MASK
+                | gdk::EventMask::BUTTON_RELEASE_MASK,
+        );
+
+        {
+            let b = btn.clone();
+            ev.connect_enter_notify_event(move |_, _| {
+                b.hovered.set(true);
+                b.refresh();
+                glib::Propagation::Proceed
+            });
+        }
+        {
+            let b = btn.clone();
+            ev.connect_leave_notify_event(move |_, _| {
+                b.hovered.set(false);
+                b.pressed.set(false);
+                b.refresh();
+                glib::Propagation::Proceed
+            });
+        }
+        {
+            let b = btn.clone();
+            ev.connect_button_press_event(move |_, e| {
+                if e.button() == 1 {
+                    b.pressed.set(true);
+                    b.refresh();
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            });
+        }
+        {
+            let b = btn.clone();
+            ev.connect_button_release_event(move |_, e| {
+                if e.button() == 1 {
+                    let was_pressed = b.pressed.replace(false);
+                    b.refresh();
+                    if was_pressed && b.hovered.get() {
+                        on_click();
+                    }
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            });
+        }
+
+        btn
+    }
+
+    pub fn set_kind(&self, kind: &str) {
+        let fallback = match kind {
+            "close" => "window-close-symbolic",
+            "minimize" => "window-minimize-symbolic",
+            "unmaximize" => "window-restore-symbolic",
+            _ => "window-maximize-symbolic",
+        };
+        *self.fallback_icon.borrow_mut() = fallback.to_string();
+        *self.normal.borrow_mut() = find_unity_asset(&format!("{kind}_dash.svg"))
+            .and_then(|p| load_pixbuf_scaled(&p, self.size));
+        *self.prelight.borrow_mut() = find_unity_asset(&format!("{kind}_dash_prelight.svg"))
+            .and_then(|p| load_pixbuf_scaled(&p, self.size));
+        *self.pressed_pb.borrow_mut() = find_unity_asset(&format!("{kind}_dash_pressed.svg"))
+            .and_then(|p| load_pixbuf_scaled(&p, self.size));
+        self.refresh();
+    }
+
+    fn refresh(&self) {
+        let pb = if self.pressed.get() {
+            self.pressed_pb.borrow().clone().or_else(|| self.normal.borrow().clone())
+        } else if self.hovered.get() {
+            self.prelight.borrow().clone().or_else(|| self.normal.borrow().clone())
+        } else {
+            self.normal.borrow().clone()
+        };
+        if let Some(p) = pb {
+            self.img.set_from_pixbuf(Some(&p));
+        } else {
+            let fb = self.fallback_icon.borrow().clone();
+            self.img.set_from_icon_name(Some(&fb), gtk::IconSize::Menu);
+            self.img.set_pixel_size(self.size);
         }
     }
-    let img = gtk::Image::from_icon_name(Some(fallback_icon), gtk::IconSize::Menu);
-    img.set_pixel_size(size);
-    img
 }
 
 /// Load a crisp icon widget from a file path, GIcon string, or theme icon name.
@@ -128,9 +254,22 @@ impl MuaWindow {
         let window = gtk::ApplicationWindow::new(app);
         window.set_title(title);
         window.set_default_size(width, height);
+        window.set_position(gtk::WindowPosition::Center);
         window.set_decorated(false);
         window.set_app_paintable(true);
         window.style_context().add_class("mua-window");
+
+        let sync_contrast = |w: &gtk::ApplicationWindow, ch: &ChameleonEngine| {
+            let (r, g, b) = ch.rgb();
+            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            let sc = w.style_context();
+            if lum > 0.50 {
+                sc.add_class("mua-light");
+            } else {
+                sc.remove_class("mua-light");
+            }
+        };
+        sync_contrast(&window, &chameleon);
 
         if let Some(screen) = gtk::prelude::WidgetExt::screen(&window) {
             if let Some(visual) = screen.rgba_visual() {
@@ -143,55 +282,48 @@ impl MuaWindow {
         overlay.add(&root_vbox);
         window.add(&overlay);
 
-        // Header bar with authentic Unity Dash SVG Close/Min/Max on the left (Unity 7 layout!)
+        // Authentic Unity 7 Dash frameless glass control bar
+        // (windowed only; merges into Unity 7.8 Top Panel when maximized/fullscreen!)
         let header_ev = gtk::EventBox::new();
         header_ev.set_visible_window(false);
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         header.style_context().add_class("mua-header");
         header_ev.add(&header);
 
-        let btn_close = gtk::Button::new();
-        btn_close.style_context().add_class("mua-win-btn");
-        btn_close.set_tooltip_text(Some("Close"));
-        btn_close.set_image(Some(&load_dash_button_image("close_dash.svg", "window-close-symbolic", 18)));
-        {
-            let w = window.clone();
-            btn_close.connect_clicked(move |_| w.close());
-        }
+        // Unity 7 Dash left-side window controls (exact 3px Dash spacing, 19x19 Dash SVGs)
+        let btn_row = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+        btn_row.set_valign(gtk::Align::Center);
 
-        let btn_min = gtk::Button::new();
-        btn_min.style_context().add_class("mua-win-btn");
-        btn_min.set_tooltip_text(Some("Minimize"));
-        btn_min.set_image(Some(&load_dash_button_image("minimize_dash.svg", "window-minimize-symbolic", 18)));
-        {
+        let btn_close = {
             let w = window.clone();
-            btn_min.connect_clicked(move |_| w.iconify());
-        }
-
-        let btn_max = gtk::Button::new();
-        btn_max.style_context().add_class("mua-win-btn");
-        btn_max.set_tooltip_text(Some("Maximize"));
-        btn_max.set_image(Some(&load_dash_button_image("maximize_dash.svg", "window-maximize-symbolic", 18)));
-        {
+            MuaDashButton::new("close", "Close", 19, move || w.close())
+        };
+        let btn_min = {
             let w = window.clone();
-            btn_max.connect_clicked(move |_| {
+            MuaDashButton::new("minimize", "Minimize", 19, move || w.iconify())
+        };
+        let btn_max = {
+            let w = window.clone();
+            MuaDashButton::new("maximize", "Maximize (F11)", 19, move || {
                 if w.is_maximized() {
                     w.unmaximize();
                 } else {
                     w.maximize();
                 }
-            });
-        }
+            })
+        };
 
-        header.pack_start(&btn_close, false, false, 0);
-        header.pack_start(&btn_min, false, false, 0);
-        header.pack_start(&btn_max, false, false, 0);
+        btn_row.pack_start(&btn_close.widget, false, false, 0);
+        btn_row.pack_start(&btn_min.widget, false, false, 0);
+        btn_row.pack_start(&btn_max.widget, false, false, 0);
+        header.pack_start(&btn_row, false, false, 0);
 
         let title_lbl = gtk::Label::new(Some(title));
-        title_lbl.style_context().add_class("mua-title");
-        title_lbl.set_margin_start(8);
+        title_lbl.style_context().add_class("mua-header-title");
+        title_lbl.set_margin_start(6);
+        title_lbl.set_xalign(0.0);
         title_lbl.set_ellipsize(pango::EllipsizeMode::End);
-        header.pack_start(&title_lbl, true, true, 0);
+        header.pack_start(&title_lbl, false, false, 0);
 
         let header_right = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         header.pack_end(&header_right, false, false, 0);
@@ -213,6 +345,52 @@ impl MuaWindow {
             });
         }
 
+        // Native Unity 7 panel-merge on maximize / fullscreen:
+        // hide in-window titlebar & controls because Unity's Chameleon Glass Top Panel
+        // takes over title + Dash buttons + Global Menu!
+        let is_max_state = Rc::new(Cell::new(false));
+        {
+            let hev = header_ev.clone();
+            let bmax = btn_max.clone();
+            let ch = chameleon.clone();
+            let max_flag = is_max_state.clone();
+            window.connect_window_state_event(move |w, ev| {
+                let is_max = ev
+                    .new_window_state()
+                    .intersects(gdk::WindowState::MAXIMIZED | gdk::WindowState::FULLSCREEN);
+                if is_max != max_flag.get() {
+                    max_flag.set(is_max);
+                    if is_max {
+                        hev.hide();
+                    } else {
+                        hev.show_all();
+                    }
+                    bmax.set_kind(if is_max { "unmaximize" } else { "maximize" });
+                    if w.is_realized() {
+                        mua_wayland::apply_mua_glass_hint(
+                            w,
+                            ch.glass_enabled(),
+                            if is_max { 0 } else { radius as u32 },
+                        );
+                    }
+                    w.queue_draw();
+                }
+                glib::Propagation::Proceed
+            });
+        }
+        // F11 toggles maximize/unmaximize (matching Python MUA SDK)
+        window.connect_key_press_event(|w, ev| {
+            if ev.keyval() == gdk::keys::constants::F11 {
+                if w.is_maximized() {
+                    w.unmaximize();
+                } else {
+                    w.maximize();
+                }
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+
         root_vbox.pack_start(&header_ev, false, false, 0);
 
         let content_area = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -233,26 +411,33 @@ impl MuaWindow {
         // GPU Chameleon Glass surface draw + X11/Wayland hint registration
         {
             let ch = chameleon.clone();
+            let max_flag = is_max_state.clone();
             window.connect_realize(move |w| {
-                mua_wayland::apply_mua_glass_hint(w, ch.glass_enabled(), radius as u32);
+                let r = if max_flag.get() || w.is_maximized() { 0 } else { radius as u32 };
+                mua_wayland::apply_mua_glass_hint(w, ch.glass_enabled(), r);
             });
         }
         {
             let ch = chameleon.clone();
+            let max_flag = is_max_state.clone();
             window.connect_draw(move |w, cr| {
                 let alloc = w.allocation();
-                let r = if w.is_maximized() { 0.0 } else { radius };
-                paint_mua_glass(cr, alloc.width() as f64, alloc.height() as f64, &ch, r, !w.is_maximized());
+                let maxed = max_flag.get() || w.is_maximized();
+                let r = if maxed { 0.0 } else { radius };
+                paint_mua_glass(cr, alloc.width() as f64, alloc.height() as f64, &ch, r, !maxed);
                 glib::Propagation::Proceed
             });
         }
         // Live Chameleon & accent updates without restart
         {
             let w = window.clone();
+            let max_flag = is_max_state.clone();
             chameleon.connect_changed(move |ch| {
                 update_mua_accent_css(&ch.accent_hex());
+                sync_contrast(&w, ch);
                 if w.is_realized() {
-                    mua_wayland::apply_mua_glass_hint(&w, ch.glass_enabled(), radius as u32);
+                    let r = if max_flag.get() || w.is_maximized() { 0 } else { radius as u32 };
+                    mua_wayland::apply_mua_glass_hint(&w, ch.glass_enabled(), r);
                 }
                 w.queue_draw();
             });

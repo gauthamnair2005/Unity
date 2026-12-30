@@ -90,9 +90,16 @@ def paint_mua_glass(cr, width, height, chameleon, radius=0.0, draw_border=True):
     """
     screen = Gdk.Screen.get_default()
     composited = bool(screen is not None and screen.is_composited())
+    display = Gdk.Display.get_default()
+    is_wayland = (
+        os.environ.get("UNITY_78_UNITE") == "1"
+        or (os.environ.get("XDG_SESSION_TYPE") == "wayland" and not os.environ.get("UNITY_78_WAYLAND_HOSTED"))
+        or (display is not None and "Wayland" in type(display).__name__)
+    )
     glass_enabled = getattr(chameleon, "glass_enabled", True) and composited
     use_gpu_only = (
         glass_enabled
+        and not is_wayland
         and os.environ.get("MUA_SOFTWARE_GLASS") != "1"
         and chameleon.preset == "Live Wallpaper (Auto)"
         and abs(chameleon.opacity - 0.72) < 0.015

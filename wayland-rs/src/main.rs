@@ -24,16 +24,18 @@ use ui::{
 fn render_preview_png(
     out_path: &str,
     show_dash: bool,
-    show_menu: bool,
-    metro: bool,
+    show_cc: bool,
+    show_nc: bool,
+    media_center: bool,
+    dash_max: bool,
     dock: bool,
     right_launcher: bool,
     bottom_panel: bool,
 ) -> anyhow::Result<()> {
     let (w, h) = (1366, 768);
     let mut assets = UnityAssets::load();
-    if metro {
-        assets.prefs.dash_layout_mode = DashLayoutMode::Metro;
+    if media_center {
+        assets.prefs.dash_layout_mode = DashLayoutMode::MediaCenter;
     } else if show_dash {
         assets.prefs.dash_layout_mode = DashLayoutMode::Classic;
     }
@@ -50,8 +52,11 @@ fn render_preview_png(
     ui_state.running_bins = running_comm_set();
     ui_state.active_title = "System Settings".to_string();
     ui_state.dash_open = show_dash;
-    if show_menu {
-        ui_state.open_menu = IndicatorMenu::Power;
+    ui_state.dash_maximized = dash_max;
+    if show_cc {
+        ui_state.open_menu = IndicatorMenu::ControlCenter;
+    } else if show_nc {
+        ui_state.open_menu = IndicatorMenu::NotificationCenter;
     }
     if show_dash {
         ui_state.dash_sections = vec![assets::DashSection {
@@ -60,7 +65,7 @@ fn render_preview_png(
             items: assets
                 .apps_index
                 .iter()
-                .take(18)
+                .take(48)
                 .map(|a| ScopeItem {
                     title: a.name.clone(),
                     subtitle: a.comment.clone(),
@@ -85,23 +90,22 @@ fn render_preview_png(
     let out = ImageSurface::create(Format::ARgb32, w, h)?;
     {
         let cr = Context::new(&out)?;
-        // 1. Wallpaper
         cr.set_source_surface(&wp_surf, 0.0, 0.0)?;
         cr.paint()?;
 
-        // 2. Sample Ambiance System Settings window inside active work area
-        let wx = (wax + 225) as f64;
-        let wy = (way + 8) as f64;
-        cr.set_source_rgba(0.0, 0.0, 0.0, 0.35);
-        cr.rectangle(wx + 4.0, wy + 6.0, fw as f64, fh as f64);
-        cr.fill()?;
-        cr.set_source_rgb(0.949, 0.945, 0.941);
-        cr.rectangle(wx + BORDER_W as f64, wy + TITLEBAR_H as f64, 760.0, 560.0);
-        cr.fill()?;
-        cr.set_source_surface(&win_surf, wx, wy)?;
-        cr.paint()?;
+        if !show_dash {
+            let wx = (wax + 180) as f64;
+            let wy = (way + 24) as f64;
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.35);
+            cr.rectangle(wx + 4.0, wy + 6.0, fw as f64, fh as f64);
+            cr.fill()?;
+            cr.set_source_rgb(0.949, 0.945, 0.941);
+            cr.rectangle(wx + BORDER_W as f64, wy + TITLEBAR_H as f64, 760.0, 560.0);
+            cr.fill()?;
+            cr.set_source_surface(&win_surf, wx, wy)?;
+            cr.paint()?;
+        }
 
-        // 3. Unite Unity 7.8 Shell Overlay
         cr.set_source_surface(&ov_surf, 0.0, 0.0)?;
         cr.paint()?;
     }
@@ -128,12 +132,14 @@ fn main() -> anyhow::Result<()> {
     if let Some(pos) = args.iter().position(|a| a == "--render-preview") {
         let out = args.get(pos + 1).map(|s| s.as_str()).unwrap_or("/tmp/unite_preview.png");
         let dash = args.iter().any(|a| a == "--dash");
-        let menu = args.iter().any(|a| a == "--menu");
-        let metro = args.iter().any(|a| a == "--metro");
+        let show_cc = args.iter().any(|a| a == "--cc" || a == "--menu");
+        let show_nc = args.iter().any(|a| a == "--nc");
+        let mc = args.iter().any(|a| a == "--media-center" || a == "--metro");
+        let dash_max = args.iter().any(|a| a == "--maximized");
         let dock = args.iter().any(|a| a == "--dock");
         let right = args.iter().any(|a| a == "--right");
         let bottom_panel = args.iter().any(|a| a == "--bottom-panel");
-        return render_preview_png(out, dash, menu, metro, dock, right, bottom_panel);
+        return render_preview_png(out, dash, show_cc, show_nc, mc, dash_max, dock, right, bottom_panel);
     }
 
     let greeter_cmd = args

@@ -501,6 +501,7 @@ class SettingsWindow(MuaWindow):
         "dash": "tweaks-dash",
         "tweaks-dash": "tweaks-dash",
         "metro": "tweaks-dash",
+        "mediacenter": "tweaks-dash",
         "search": "tweaks-dash",
         "theme": "tweaks-theme",
         "themes": "tweaks-theme",
@@ -643,7 +644,7 @@ class SettingsWindow(MuaWindow):
         ])
         self.add_menu("_Tweaks", [
             ("_Launcher & Panel", lambda: self.open_panel("tweaks-launcher")),
-            ("_Dash & Metro Tiles", lambda: self.open_panel("tweaks-dash")),
+            ("_Dash & Media Center", lambda: self.open_panel("tweaks-dash")),
             ("_Themes, Icons & Cursors", lambda: self.open_panel("tweaks-theme")),
             ("_Fonts & Scaling", lambda: self.open_panel("tweaks-fonts")),
             ("_Workspaces & Effects", lambda: self.open_panel("tweaks-workspaces")),
@@ -689,7 +690,7 @@ class SettingsWindow(MuaWindow):
         self._add_panel("region", "Text Entry & Language", self._build_region())
         # Merged Tweak Tool
         self._add_panel("tweaks-launcher", "Launcher & Panel Tweaks", self._build_tweaks_launcher())
-        self._add_panel("tweaks-dash", "Dash & Metro Tiles", self._build_tweaks_dash())
+        self._add_panel("tweaks-dash", "Dash & Media Center", self._build_tweaks_dash())
         self._add_panel("tweaks-theme", "Themes, Icons & Cursors", self._build_tweaks_theme())
         self._add_panel("tweaks-fonts", "Fonts & Typography", self._build_tweaks_fonts())
         self._add_panel("tweaks-workspaces", "Workspaces & Effects", self._build_tweaks_workspaces())
@@ -736,7 +737,7 @@ class SettingsWindow(MuaWindow):
             ]),
             ("cat-tweaks", "Tweaks & Desktop", "preferences-desktop-symbolic", "Chameleon accents, Launcher, Panel, Dash, icons, fonts, and touchpad gestures", [
                 ("Launcher & Panel", "Size, dock, position", "unity-tweak-launcher", "tweaks-launcher", "dock sidebar autohide topbar clock bottom right"),
-                ("Dash & Metro", "Classic or Metro tiles", "system-search-symbolic", "tweaks-dash", "dash metro tiles horizontal scroll hub blur search"),
+                ("Dash & Media Center", "Classic or Media Center UI", "system-search-symbolic", "tweaks-dash", "dash media center metro showcase horizontal scroll blur search"),
                 ("Themes & Cursors", "Chameleon, icons, tone", "unity-tweak-theme", "tweaks-theme", "chameleon mono accent logo cursor dmz"),
                 ("Fonts", "System & monospace", "unity-tweak-fonts", "tweaks-fonts", "typeface scaling dpi"),
                 ("Workspaces & FX", "Grid & animations", "unity-tweak-workspaces", "tweaks-workspaces", "expo glide fade shadows snapping"),
@@ -1977,9 +1978,9 @@ class SettingsWindow(MuaWindow):
     def _build_tweaks_dash(self):
         vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
 
-        # ── Dash Layout Style (Classic vs Metro Tiles Horizontal Scroll) ──
+        # ── Dash Layout Style (Classic vs Windows 7 Media Center UI) ──
         c1 = MuaGlassCard(spacing=10)
-        c1.pack_start(MuaSectionHeader("Dash Layout & Tiles", "system-search-symbolic"), False, False, 0)
+        c1.pack_start(MuaSectionHeader("Dash Layout Style", "system-search-symbolic"), False, False, 0)
 
         cur_mode = "Classic"
         cur_info_tiles = True
@@ -2001,14 +2002,14 @@ class SettingsWindow(MuaWindow):
                     self.dash_s.set_string("layout-mode", mode_val)
                 except Exception:
                     pass
-            lbl = "Metro Tiles (Horizontal Scroll)" if mode_val == "Metro" else "Classic Unity Dash"
+            lbl = "Media Center Dash (Windowed)" if mode_val == "Metro" else "Classic Unity Dash"
             self.show_toast(f"Dash layout → {lbl}")
 
         c1.pack_start(
             MuaSwitchRow(
-                "Metro App & Info Tiles (Horizontal Scroll)",
-                "Switch live from Classic vertical Unity Dash to horizontal-scrolling Metro tiles while preserving the exact Dash frame",
-                cur_mode == "Metro",
+                "Windows 7 Media Center Dash UI",
+                "Switch live from Classic Unity Dash to a horizontal Media Center showcase UI (stays windowed unless maximized)",
+                cur_mode in ("Metro", "MediaCenter"),
                 lambda enabled: set_dash_mode("Metro" if enabled else "Classic"),
             ),
             False,
@@ -2026,8 +2027,8 @@ class SettingsWindow(MuaWindow):
 
         c1.pack_start(
             MuaSwitchRow(
-                "Show Live Metro Info Hub",
-                "Display live Clock, Weather, and System Telemetry (CPU/RAM) tiles on the left of Metro Dash",
+                "Show Live Info Strip in Media Center Dash",
+                "Display live Clock, Weather, and System Telemetry (CPU/RAM/Battery) in the Media Center Dash bar",
                 cur_info_tiles,
                 set_info_tiles,
             ),
@@ -2067,7 +2068,7 @@ class SettingsWindow(MuaWindow):
                     ("Automatic", "Automatic (Based on Screen Height)"),
                 ],
                 cur_ff,
-                "Fullscreen mode expands Metro Dash to 4 rows of horizontal tiles",
+                "Dash stays windowed by default; choose Fullscreen only if you want maximized Dash",
                 set_form_factor,
             ),
             False,

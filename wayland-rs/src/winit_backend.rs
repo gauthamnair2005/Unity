@@ -133,6 +133,8 @@ pub fn run_winit(host_unity: bool, greeter_cmd: Option<String>) -> anyhow::Resul
             }
         }
 
+        state.space.refresh();
+        state.popups.cleanup();
         state.tick_periodic();
 
         {

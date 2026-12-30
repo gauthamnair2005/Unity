@@ -469,10 +469,15 @@ pub fn run_drm(host_unity: bool, greeter_cmd: Option<String>) -> anyhow::Result<
         xauth_path = xp.clone();
         state.hosted_x_auth = xp;
     } else {
-        spawn_detached("/opt/unity-7.8/libexec/unity-78-scope-daemon");
-        spawn_detached("/opt/unity-7.8/libexec/unity-78-music-player");
-        spawn_detached("/opt/unity-7.8/libexec/unity-78-settings-daemon");
-        spawn_detached("/opt/unity-7.8/libexec/unity-polkit-agent");
+        std::env::set_var("MUA_SOFTWARE_GLASS", "1");
+        std::env::set_var("XDG_SESSION_TYPE", "wayland");
+        std::env::set_var("GDK_BACKEND", "wayland,x11");
+        std::env::set_var("QT_QPA_PLATFORM", "wayland;xcb");
+        std::env::set_var("MOZ_ENABLE_WAYLAND", "1");
+        std::env::set_var("ELECTRON_OZONE_PLATFORM_HINT", "wayland");
+        std::env::set_var("UNITY_78_UNITE", "1");
+        std::env::remove_var("DISPLAY");
+        std::env::remove_var("XAUTHORITY");
         let _ = Command::new("dbus-update-activation-environment")
             .args([
                 "--systemd",
@@ -483,8 +488,14 @@ pub fn run_drm(host_unity: bool, greeter_cmd: Option<String>) -> anyhow::Result<
                 "QT_QPA_PLATFORM",
                 "MOZ_ENABLE_WAYLAND",
                 "ELECTRON_OZONE_PLATFORM_HINT",
+                "MUA_SOFTWARE_GLASS",
+                "UNITY_78_UNITE",
             ])
-            .spawn();
+            .status();
+        spawn_detached("/opt/unity-7.8/libexec/unity-78-scope-daemon");
+        spawn_detached("/opt/unity-7.8/libexec/unity-78-music-player");
+        spawn_detached("/opt/unity-7.8/libexec/unity-78-settings-daemon");
+        spawn_detached("/opt/unity-7.8/libexec/unity-polkit-agent");
     }
 
     while state.running {
@@ -547,6 +558,8 @@ pub fn run_drm(host_unity: bool, greeter_cmd: Option<String>) -> anyhow::Result<
         }
 
         let _ = event_loop.dispatch(Some(Duration::from_millis(6)), &mut state);
+        state.space.refresh();
+        state.popups.cleanup();
         state.tick_periodic();
 
         // Live-apply Mouse & Touchpad Settings (reverse/natural scroll, tap, speed, left-handed)

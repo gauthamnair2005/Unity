@@ -1,5 +1,6 @@
-//! Real Unity 7.8 artwork loader, Host OS Logo resolver, GSettings favorites reader,
-//! wallpaper chameleon tint engine, and Unity 7.8 multi-threaded scopes daemon client.
+//! Unite (Unity 7.8 Pure Wayland) Assets, Full XDG/Snap/Flatpak App Index,
+//! Live Chameleon Accent & Shell Preferences, Control Center / MPRIS2 / Telemetry State,
+//! and Pure-Wayland Environment App Spawner.
 
 use cairo::{Format, ImageSurface};
 use gdk_pixbuf::Pixbuf;
@@ -9,7 +10,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 pub const PREFIX: &str = "/opt/unity-7.8";
@@ -18,15 +19,17 @@ pub const AMBIANCE_BUTTONS: &str = "/usr/share/themes/Ambiance/metacity-1";
 pub const PLACES_ICONS: &str = "/usr/share/icons/unity-icon-theme/places/svg";
 
 #[allow(dead_code)]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct AppEntry {
     pub id: String,
     pub name: String,
+    pub generic_name: String,
     pub comment: String,
     pub icon_name: String,
     pub exec_cmd: String,
     pub bin_name: String,
     pub keywords: String,
+    pub categories: String,
 }
 
 #[derive(Clone)]
@@ -84,7 +87,7 @@ pub enum PanelPos {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DashLayoutMode {
     Classic,
-    Metro,
+    MediaCenter,
 }
 
 #[derive(Clone, Debug)]
@@ -94,7 +97,7 @@ pub struct ShellPrefs {
     pub launcher_glass_tiles: bool,
     pub panel_pos: PanelPos,
     pub dash_layout_mode: DashLayoutMode,
-    pub dash_metro_info_tiles: bool,
+    pub dash_info_strip: bool,
     pub show_panel_weather: bool,
     pub accent_rgb: (f64, f64, f64),
     pub accent_mode_chameleon: bool,
@@ -108,7 +111,7 @@ impl Default for ShellPrefs {
             launcher_glass_tiles: false,
             panel_pos: PanelPos::Top,
             dash_layout_mode: DashLayoutMode::Classic,
-            dash_metro_info_tiles: true,
+            dash_info_strip: true,
             show_panel_weather: true,
             accent_rgb: (0xDD as f64 / 255.0, 0x48 as f64 / 255.0, 0x14 as f64 / 255.0),
             accent_mode_chameleon: false,
@@ -136,24 +139,76 @@ pub struct SystemTelemetry {
     pub prev_cpu_idle: u64,
 }
 
+#[derive(Clone, Debug)]
+pub struct MediaNowPlaying {
+    pub player: String,
+    pub title: String,
+    pub artist: String,
+    pub playing: bool,
+    pub art_path: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct NotifEntry {
+    pub app: String,
+    pub summary: String,
+    pub body: String,
+    pub time: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ControlCenterState {
+    pub wifi_on: bool,
+    pub wifi_ssid: String,
+    pub bt_on: bool,
+    pub bt_label: String,
+    pub dnd_on: bool,
+    pub power_profile: String,
+    pub fn_lock: bool,
+    pub volume_pct: i32,
+    pub volume_muted: bool,
+    pub brightness_pct: i32,
+    pub media: Option<MediaNowPlaying>,
+    pub notifications: Vec<NotifEntry>,
+}
+
+impl Default for ControlCenterState {
+    fn default() -> Self {
+        Self {
+            wifi_on: true,
+            wifi_ssid: "Connected".to_string(),
+            bt_on: false,
+            bt_label: "Off".to_string(),
+            dnd_on: false,
+            power_profile: "Balanced".to_string(),
+            fn_lock: false,
+            volume_pct: 65,
+            volume_muted: false,
+            brightness_pct: 80,
+            media: None,
+            notifications: Vec::new(),
+        }
+    }
+}
+
 pub struct UnityAssets {
-    // Real Unity 7.8 Launcher squircle layers
+    // Unity 7.8 Launcher squircle layers
     pub sq_shadow: Option<ImageSurface>,
     pub sq_base: Option<ImageSurface>,
     pub sq_shine: Option<ImageSurface>,
     pub sq_edge: Option<ImageSurface>,
     pub sq_glow: Option<ImageSurface>,
-    #[allow(dead_code)]
-    pub pip_running: Option<ImageSurface>,
-    #[allow(dead_code)]
-    pub arrow_active: Option<ImageSurface>,
 
-    // Real Unity 7.8 Dash layers
+    // Unity 7.8 Dash layers & authentic Dash SVG window controls
     pub dash_sheen: Option<ImageSurface>,
     pub search_magnify: Option<ImageSurface>,
+    pub dash_btn_close: Option<ImageSurface>,
+    pub dash_btn_min: Option<ImageSurface>,
+    pub dash_btn_max: Option<ImageSurface>,
+    pub dash_btn_unmax: Option<ImageSurface>,
     pub lens_icons: Vec<(String, String, Option<ImageSurface>)>,
 
-    // Real Ambiance Metacity PNG window buttons
+    // Ambiance fallback window buttons (for SSD apps)
     pub btn_close_active: Option<ImageSurface>,
     pub btn_close_hover: Option<ImageSurface>,
     pub btn_close_inactive: Option<ImageSurface>,
@@ -164,15 +219,13 @@ pub struct UnityAssets {
     pub btn_max_hover: Option<ImageSurface>,
     pub btn_max_inactive: Option<ImageSurface>,
 
-    // Real Ambiance monochrome top-panel indicator icons
-    pub ind_a11y: Option<ImageSurface>,
+    // Panel monochrome indicator icons
     pub ind_wifi: Option<ImageSurface>,
     pub ind_bt: Option<ImageSurface>,
     pub ind_bat: Option<ImageSurface>,
     pub ind_vol: Option<ImageSurface>,
-    pub ind_session: Option<ImageSurface>,
 
-    // Dynamic wallpaper, chameleon color, live shell preferences & telemetry
+    // Dynamic wallpaper, chameleon color, live shell preferences, Control Center & telemetry
     pub wallpaper_path: String,
     pub wallpaper: Option<ImageSurface>,
     pub raw_wallpaper_rgb: (f64, f64, f64),
@@ -180,9 +233,10 @@ pub struct UnityAssets {
     pub prefs: ShellPrefs,
     pub weather: Option<WeatherInfo>,
     pub telemetry: SystemTelemetry,
+    pub cc: ControlCenterState,
     pub host_os_title: String,
 
-    // Launcher favorites & app index
+    // Launcher favorites & full app index
     pub launcher_tiles: Vec<LauncherTile>,
     pub trash_tile: LauncherTile,
     pub apps_index: Vec<AppEntry>,
@@ -215,7 +269,6 @@ pub fn pixbuf_to_surface(pb: &Pixbuf) -> Option<ImageSurface> {
                 let g = src[si + 1] as u32;
                 let b = src[si + 2] as u32;
                 let a = if n_ch == 4 { src[si + 3] as u32 } else { 255 };
-                // Little-endian Cairo ARGB32 = [B, G, R, A] premultiplied
                 let pr = ((r * a + 127) / 255) as u8;
                 let pg = ((g * a + 127) / 255) as u8;
                 let pb_v = ((b * a + 127) / 255) as u8;
@@ -276,7 +329,7 @@ pub fn compute_pixbuf_avg_color(pb: &Pixbuf, fallback: (f64, f64, f64)) -> (f64,
     }
 }
 
-/// Resolves a freedesktop icon name across Humanity / ubuntu-mono-dark / Yaru / hicolor / pixmaps.
+/// Resolves a freedesktop icon name prioritizing Unity-Mono-Flat / ubuntu-mono-dark / Humanity / Yaru / hicolor.
 pub fn resolve_icon_path(name: &str, prefer_panel: bool) -> Option<String> {
     if name.is_empty() {
         return None;
@@ -293,16 +346,19 @@ pub fn resolve_icon_path(name: &str, prefer_panel: bool) -> Option<String> {
     let sizes: &[&str] = if prefer_panel {
         &["22", "24", "16", "scalable", "22x22", "24x24", "16x16"]
     } else {
-        &["48", "64", "scalable", "48x48", "64x64", "128x128", "256x256", "32x32"]
+        &["scalable", "48", "64", "48x48", "64x64", "128x128", "256x256", "32x32"]
     };
     let cats: &[&str] = &[
         "apps", "status", "places", "actions", "categories", "devices", "mimetypes", "panel",
     ];
     let exts: &[&str] = &["svg", "png"];
 
+    let home = std::env::var("HOME").unwrap_or_default();
     let roots = [
         format!("{PREFIX}/share/icons"),
+        format!("{home}/.local/share/icons"),
         "/usr/share/icons".to_string(),
+        "/var/lib/flatpak/exports/share/icons".to_string(),
     ];
 
     for root in &roots {
@@ -313,7 +369,6 @@ pub fn resolve_icon_path(name: &str, prefer_panel: bool) -> Option<String> {
             }
             for sz in sizes {
                 for cat in cats {
-                    // Both Humanity layout (<theme>/<cat>/<size>) and standard layout (<theme>/<size>/<cat>)
                     let dirs = [tbase.join(cat).join(sz), tbase.join(sz).join(cat)];
                     for dir in &dirs {
                         if !dir.is_dir() {
@@ -427,10 +482,46 @@ pub fn read_wallpaper_path() -> String {
     percent_decode(raw)
 }
 
+fn clean_desktop_exec(exec_raw: &str, terminal: bool) -> (String, String) {
+    // Remove freedesktop field codes (%u, %U, %f, %F, %i, %c, %k, %d, %D, %n, %N, %v, %m)
+    let mut out_tokens: Vec<String> = Vec::new();
+    for tok in exec_raw.split_whitespace() {
+        let stripped = tok.trim_matches('"').trim_matches('\'');
+        if stripped.starts_with('%') && stripped.len() == 2 {
+            continue;
+        }
+        out_tokens.push(tok.to_string());
+    }
+    let joined = out_tokens.join(" ");
+    let bin_name = out_tokens
+        .iter()
+        .find(|t| !t.contains('=') && *t != "env")
+        .and_then(|p| Path::new(p.trim_matches('"').trim_matches('\'')).file_name())
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let final_cmd = if terminal && !joined.is_empty() {
+        format!("{PREFIX}/bin/unity-terminal -e {joined}")
+    } else {
+        joined
+    };
+    (final_cmd, bin_name)
+}
+
 pub fn parse_desktop_file(path: &Path) -> Option<AppEntry> {
     let content = fs::read_to_string(path).ok()?;
     let mut in_main = false;
-    let (mut name, mut comment, mut icon, mut exec_raw, mut keywords, mut dtype) = (
+    let (
+        mut name,
+        mut generic_name,
+        mut comment,
+        mut icon,
+        mut exec_raw,
+        mut keywords,
+        mut categories,
+        mut dtype,
+    ) = (
+        String::new(),
+        String::new(),
         String::new(),
         String::new(),
         String::new(),
@@ -439,6 +530,8 @@ pub fn parse_desktop_file(path: &Path) -> Option<AppEntry> {
         String::new(),
     );
     let mut hidden = false;
+    let mut terminal = false;
+
     for line in content.lines() {
         let l = line.trim();
         if l.starts_with('[') {
@@ -451,11 +544,14 @@ pub fn parse_desktop_file(path: &Path) -> Option<AppEntry> {
         if let Some((k, v)) = l.split_once('=') {
             match k.trim() {
                 "Name" if name.is_empty() => name = v.trim().to_string(),
+                "GenericName" if generic_name.is_empty() => generic_name = v.trim().to_string(),
                 "Comment" if comment.is_empty() => comment = v.trim().to_string(),
                 "Icon" if icon.is_empty() => icon = v.trim().to_string(),
                 "Exec" if exec_raw.is_empty() => exec_raw = v.trim().to_string(),
                 "Keywords" if keywords.is_empty() => keywords = v.trim().to_string(),
+                "Categories" if categories.is_empty() => categories = v.trim().to_string(),
                 "Type" => dtype = v.trim().to_string(),
+                "Terminal" if v.trim().eq_ignore_ascii_case("true") => terminal = true,
                 "NoDisplay" | "Hidden" if v.trim().eq_ignore_ascii_case("true") => hidden = true,
                 _ => {}
             }
@@ -464,40 +560,42 @@ pub fn parse_desktop_file(path: &Path) -> Option<AppEntry> {
     if hidden || dtype != "Application" || name.is_empty() || exec_raw.is_empty() {
         return None;
     }
-    // Strip freedesktop field codes (%u, %U, %f, %F, etc.)
-    let clean_exec: String = exec_raw
-        .split_whitespace()
-        .filter(|tok| !(tok.starts_with('%') && tok.len() == 2))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let bin_name = clean_exec
-        .split_whitespace()
-        .next()
-        .and_then(|p| Path::new(p).file_name())
-        .map(|s| s.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
+    let (clean_exec, bin_name) = clean_desktop_exec(&exec_raw, terminal);
     let id = path.file_name()?.to_string_lossy().to_string();
-    let kw = format!("{} {} {}", name, comment, keywords).to_lowercase();
+    let kw = format!("{} {} {} {} {} {}", name, generic_name, comment, keywords, categories, bin_name)
+        .to_lowercase();
     Some(AppEntry {
         id,
         name,
+        generic_name,
         comment,
-        icon_name: if icon.is_empty() { "application-x-executable".to_string() } else { icon },
+        icon_name: if icon.is_empty() {
+            "application-x-executable".to_string()
+        } else {
+            icon
+        },
         exec_cmd: clean_exec,
         bin_name,
         keywords: kw,
+        categories,
     })
 }
 
-fn find_desktop_file(id: &str) -> Option<PathBuf> {
+fn app_search_dirs() -> Vec<PathBuf> {
     let home = std::env::var("HOME").unwrap_or_default();
-    let dirs = [
+    vec![
         PathBuf::from(format!("{PREFIX}/share/applications")),
         PathBuf::from(format!("{home}/.local/share/applications")),
+        PathBuf::from("/usr/local/share/applications"),
         PathBuf::from("/usr/share/applications"),
         PathBuf::from("/var/lib/snapd/desktop/applications"),
-    ];
-    for d in dirs {
+        PathBuf::from("/var/lib/flatpak/exports/share/applications"),
+        PathBuf::from(format!("{home}/.local/share/flatpak/exports/share/applications")),
+    ]
+}
+
+fn find_desktop_file(id: &str) -> Option<PathBuf> {
+    for d in app_search_dirs() {
         let p = d.join(id);
         if p.is_file() {
             return Some(p);
@@ -508,42 +606,43 @@ fn find_desktop_file(id: &str) -> Option<PathBuf> {
 
 pub fn load_all_apps() -> Vec<AppEntry> {
     let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    let home = std::env::var("HOME").unwrap_or_default();
-    let dirs = [
-        format!("{PREFIX}/share/applications"),
-        format!("{home}/.local/share/applications"),
-        "/usr/share/applications".to_string(),
-    ];
-    for dir in dirs {
-        if let Ok(rd) = fs::read_dir(&dir) {
-            let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-            paths.sort();
-            for p in paths {
-                if p.extension().and_then(|e| e.to_str()) != Some("desktop") {
+    let mut seen_ids = HashSet::new();
+    let mut seen_names = HashSet::new();
+    for dir in app_search_dirs() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for p in paths {
+            if p.extension().and_then(|e| e.to_str()) != Some("desktop") {
+                continue;
+            }
+            let base = match p.file_name() {
+                Some(b) => b.to_string_lossy().to_string(),
+                None => continue,
+            };
+            if seen_ids.contains(&base) {
+                continue;
+            }
+            if let Some(app) = parse_desktop_file(&p) {
+                let norm_name = app.name.to_lowercase();
+                if seen_names.contains(&norm_name) {
                     continue;
                 }
-                let base = match p.file_name() {
-                    Some(b) => b.to_string_lossy().to_string(),
-                    None => continue,
-                };
-                if seen.contains(&base) {
-                    continue;
-                }
-                if let Some(app) = parse_desktop_file(&p) {
-                    seen.insert(base);
-                    out.push(app);
-                }
+                seen_ids.insert(base);
+                seen_names.insert(norm_name);
+                out.push(app);
             }
         }
     }
+    // Sort alphabetically so browsing ALL apps is intuitive and predictable
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     out
 }
 
 pub fn load_launcher_tiles() -> (Vec<LauncherTile>, LauncherTile) {
     let mut tiles = Vec::new();
 
-    // 1. Dynamic Host OS Logo BFB tile at top (classic Unity 7 orange/chameleon squircle)
+    // 1. Dynamic Host OS Logo BFB tile at top
     let bfb_pb = resolve_host_os_logo_pixbuf(38);
     let bfb_surf = bfb_pb.as_ref().and_then(pixbuf_to_surface);
     tiles.push(LauncherTile {
@@ -555,7 +654,7 @@ pub fn load_launcher_tiles() -> (Vec<LauncherTile>, LauncherTile) {
         color: (0.86, 0.30, 0.11),
     });
 
-    // 2. Read user's ACTUAL GSettings Unity Launcher favorites!
+    // 2. Read user's ACTUAL GSettings Unity Launcher favorites
     let raw_favs = read_gsettings_string("com.canonical.Unity.Launcher", "favorites");
     let mut fav_ids: Vec<String> = Vec::new();
     for part in raw_favs.trim_matches(&['[', ']'][..]).split(',') {
@@ -570,6 +669,7 @@ pub fn load_launcher_tiles() -> (Vec<LauncherTile>, LauncherTile) {
         if let Some(raw_id) = entry.strip_prefix("application://") {
             let did = match raw_id {
                 "nemo.desktop" | "org.gnome.Nemo.desktop" | "org.gnome.Nautilus.desktop" => "unity-files.desktop",
+                "org.gnome.Terminal.desktop" | "gnome-terminal.desktop" => "unity-terminal.desktop",
                 other => other,
             };
             if !seen.insert(did.to_string()) {
@@ -611,11 +711,11 @@ pub fn load_launcher_tiles() -> (Vec<LauncherTile>, LauncherTile) {
         for did in [
             "unity-files.desktop",
             "firefox.desktop",
-            "org.gnome.Terminal.desktop",
+            "unity-terminal.desktop",
+            "unity-software.desktop",
             "unity-clock.desktop",
             "unity-calculator.desktop",
             "unity-control-center.desktop",
-            "unity-tweak-tool.desktop",
         ] {
             if let Some(fp) = find_desktop_file(did) {
                 if let Some(app) = parse_desktop_file(&fp) {
@@ -671,7 +771,7 @@ impl UnityAssets {
         ];
         let lens_icons = lens_specs
             .into_iter()
-            .map(|(id, lbl, p)| (id.to_string(), lbl.to_string(), load_file_surface(&p, 22, 22)))
+            .map(|(id, lbl, p)| (id.to_string(), lbl.to_string(), load_file_surface(&p, 20, 20)))
             .collect();
 
         let wp_path = read_wallpaper_path();
@@ -680,6 +780,8 @@ impl UnityAssets {
         let weather = read_weather_cache();
         let mut telemetry = SystemTelemetry::default();
         telemetry.refresh();
+        let mut cc = ControlCenterState::default();
+        cc.refresh_fast();
         let host_os_title = read_host_os_desktop_title();
         let (launcher_tiles, trash_tile) = load_launcher_tiles();
         let apps_index = load_all_apps();
@@ -690,11 +792,13 @@ impl UnityAssets {
             sq_shine: load_file_surface(&format!("{UNITY_ICONS}/squircle_shine_54.png"), 54, 54),
             sq_edge: load_file_surface(&format!("{UNITY_ICONS}/squircle_edge_54.png"), 54, 54),
             sq_glow: load_file_surface(&format!("{UNITY_ICONS}/squircle_glow_62.png"), 62, 62),
-            pip_running: load_file_surface(&format!("{UNITY_ICONS}/launcher_pip_ltr_19.svg"), 7, 16),
-            arrow_active: load_file_surface(&format!("{UNITY_ICONS}/launcher_arrow_ltr_19.svg"), 7, 16),
 
             dash_sheen: load_file_surface(&format!("{UNITY_ICONS}/dash_sheen.png"), 0, 0),
-            search_magnify: load_file_surface(&format!("{UNITY_ICONS}/search_magnify.svg"), 22, 22),
+            search_magnify: load_file_surface(&format!("{UNITY_ICONS}/search_magnify.svg"), 20, 20),
+            dash_btn_close: load_file_surface(&format!("{UNITY_ICONS}/close_dash.svg"), 19, 19),
+            dash_btn_min: load_file_surface(&format!("{UNITY_ICONS}/minimize_dash.svg"), 19, 19),
+            dash_btn_max: load_file_surface(&format!("{UNITY_ICONS}/maximize_dash.svg"), 19, 19),
+            dash_btn_unmax: load_file_surface(&format!("{UNITY_ICONS}/unmaximize_dash.svg"), 19, 19),
             lens_icons,
 
             btn_close_active: load_file_surface(&format!("{AMBIANCE_BUTTONS}/close_focused_normal.png"), 19, 19),
@@ -707,20 +811,14 @@ impl UnityAssets {
             btn_max_hover: load_file_surface(&format!("{AMBIANCE_BUTTONS}/maximize_focused_prelight.png"), 19, 19),
             btn_max_inactive: load_file_surface(&format!("{AMBIANCE_BUTTONS}/maximize_unfocused.png"), 19, 19),
 
-            ind_a11y: load_themed_pixbuf("preferences-desktop-accessibility-symbolic", 16, true).as_ref().and_then(pixbuf_to_surface),
-            ind_wifi: load_themed_pixbuf("network-wireless-signal-excellent-symbolic", 16, true).as_ref().and_then(pixbuf_to_surface),
-            ind_bt: load_themed_pixbuf("bluetooth-active-symbolic", 16, true).as_ref().and_then(pixbuf_to_surface),
-            ind_bat: load_themed_pixbuf("unity-battery-full-symbolic", 16, true)
-                .or_else(|| load_themed_pixbuf("unity-battery-good-symbolic", 16, true))
-                .or_else(|| load_themed_pixbuf("battery-good-symbolic", 16, true))
+            ind_wifi: load_themed_pixbuf("network-wireless-signal-excellent-symbolic", 15, true).as_ref().and_then(pixbuf_to_surface),
+            ind_bt: load_themed_pixbuf("bluetooth-active-symbolic", 15, true).as_ref().and_then(pixbuf_to_surface),
+            ind_bat: load_themed_pixbuf("unity-battery-full-symbolic", 15, true)
+                .or_else(|| load_themed_pixbuf("battery-good-symbolic", 15, true))
                 .as_ref()
                 .and_then(pixbuf_to_surface),
-            ind_vol: load_themed_pixbuf("audio-volume-high-panel", 16, true)
-                .or_else(|| load_themed_pixbuf("audio-volume-high-symbolic", 16, true))
-                .as_ref()
-                .and_then(pixbuf_to_surface),
-            ind_session: load_themed_pixbuf("system-devices-panel", 16, true)
-                .or_else(|| load_themed_pixbuf("system-shutdown-symbolic", 16, true))
+            ind_vol: load_themed_pixbuf("audio-volume-high-symbolic", 15, true)
+                .or_else(|| load_themed_pixbuf("audio-volume-high-panel", 15, true))
                 .as_ref()
                 .and_then(pixbuf_to_surface),
 
@@ -731,6 +829,7 @@ impl UnityAssets {
             prefs,
             weather,
             telemetry,
+            cc,
             host_os_title,
             launcher_tiles,
             trash_tile,
@@ -743,12 +842,12 @@ impl UnityAssets {
         if !path.is_empty() && Path::new(path).is_file() {
             if let Ok(pb) = Pixbuf::from_file(path) {
                 let raw = compute_pixbuf_avg_color(&pb, (0.38, 0.08, 0.34));
-                let cham = (raw.0 * 0.50 + 0.04, raw.1 * 0.44 + 0.02, raw.2 * 0.52 + 0.05);
+                let cham = bghash_match_color(raw.0, raw.1, raw.2);
                 return (pixbuf_to_surface(&pb), raw, cham);
             }
         }
         let raw = (0.38, 0.08, 0.34);
-        (None, raw, (0.38, 0.06, 0.33))
+        (None, raw, (0x2C as f64 / 255.0, 0.0, 0x1E as f64 / 255.0))
     }
 
     pub fn reload_wallpaper_if_changed(&mut self) -> bool {
@@ -769,6 +868,7 @@ impl UnityAssets {
         self.prefs = read_shell_prefs(self.raw_wallpaper_rgb);
         self.weather = read_weather_cache();
         self.telemetry.refresh();
+        self.cc.refresh_fast();
     }
 
     pub fn get_icon(&mut self, name: &str, size: i32) -> Option<&ImageSurface> {
@@ -778,6 +878,19 @@ impl UnityAssets {
                 if let Some(s) = pixbuf_to_surface(&pb) {
                     self.icon_cache.insert(key.clone(), s);
                 }
+            }
+        }
+        self.icon_cache.get(&key)
+    }
+
+    pub fn get_file_image(&mut self, path: &str, size: i32) -> Option<&ImageSurface> {
+        if path.is_empty() || !Path::new(path).is_file() {
+            return None;
+        }
+        let key = (format!("file:{path}"), size);
+        if !self.icon_cache.contains_key(&key) {
+            if let Some(s) = load_file_surface(path, size, size) {
+                self.icon_cache.insert(key.clone(), s);
             }
         }
         self.icon_cache.get(&key)
@@ -807,9 +920,6 @@ pub fn query_scope_daemon(payload: &serde_json::Value) -> serde_json::Value {
 
 pub fn search_local_files(query: &str, limit: usize) -> Vec<ScopeItem> {
     let q = query.trim().to_lowercase();
-    if q.is_empty() {
-        return Vec::new();
-    }
     let home = std::env::var("HOME").unwrap_or_default();
     let mut hits = Vec::new();
     for sub in ["Desktop", "Documents", "Downloads", "Pictures", "Music", "Videos"] {
@@ -820,14 +930,18 @@ pub fn search_local_files(query: &str, limit: usize) -> Vec<ScopeItem> {
             if name.starts_with('.') {
                 continue;
             }
-            if name.to_lowercase().contains(&q) {
+            if q.is_empty() || name.to_lowercase().contains(&q) {
                 let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
                 hits.push(ScopeItem {
                     title: name,
-                    subtitle: root.to_string_lossy().to_string(),
-                    comment: String::new(),
+                    subtitle: sub.to_string(),
+                    comment: root.to_string_lossy().to_string(),
                     uri: format!("file://{}", entry.path().to_string_lossy()),
-                    icon: if is_dir { "folder".to_string() } else { "text-x-generic".to_string() },
+                    icon: if is_dir {
+                        "folder".to_string()
+                    } else {
+                        "text-x-generic".to_string()
+                    },
                 });
                 if hits.len() >= limit {
                     return hits;
@@ -838,11 +952,40 @@ pub fn search_local_files(query: &str, limit: usize) -> Vec<ScopeItem> {
     hits
 }
 
+/// Spawns a desktop application detached inside Unite's pure-Wayland environment.
 pub fn spawn_detached(cmd: &str) {
-    if cmd.trim().is_empty() {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
         return;
     }
-    let _ = Command::new("sh").arg("-c").arg(cmd).spawn();
+    let mut c = Command::new("/bin/sh");
+    c.arg("-c")
+        .arg(trimmed)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    // Guarantee pure-Wayland + MUA glass environment for every launched app
+    if let Ok(wd) = std::env::var("WAYLAND_DISPLAY") {
+        c.env("WAYLAND_DISPLAY", wd);
+    }
+    c.env("XDG_SESSION_TYPE", "wayland")
+        .env("GDK_BACKEND", "wayland,x11")
+        .env("QT_QPA_PLATFORM", "wayland;xcb")
+        .env("MOZ_ENABLE_WAYLAND", "1")
+        .env("ELECTRON_OZONE_PLATFORM_HINT", "wayland")
+        .env("MUA_SOFTWARE_GLASS", "1")
+        .env("UNITY_78_WAYLAND", "1")
+        .env("UNITY_78_UNITE", "1");
+
+    let cur_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
+    if !cur_path.contains("/opt/unity-7.8/bin") {
+        c.env("PATH", format!("{PREFIX}/bin:{cur_path}"));
+    }
+    if std::env::var("UNITY_78_WAYLAND_HOSTED").is_err() {
+        c.env_remove("DISPLAY").env_remove("XAUTHORITY");
+    }
+    let _ = c.spawn();
 }
 
 pub fn running_comm_set() -> HashSet<String> {
@@ -898,26 +1041,175 @@ pub fn read_battery() -> Option<(i32, String)> {
     None
 }
 
-pub fn read_volume_pct() -> i32 {
-    Command::new("pactl")
+pub fn read_volume_state() -> (i32, bool) {
+    if let Ok(out) = Command::new("wpctl")
+        .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
+        .output()
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout);
+            let muted = s.contains("[MUTED]");
+            if let Some(rest) = s.split("Volume:").nth(1) {
+                if let Some(tok) = rest.split_whitespace().next() {
+                    if let Ok(v) = tok.parse::<f64>() {
+                        return ((v * 100.0).round().clamp(0.0, 120.0) as i32, muted);
+                    }
+                }
+            }
+        }
+    }
+    let pct = Command::new("pactl")
         .args(["get-sink-volume", "@DEFAULT_SINK@"])
         .output()
         .ok()
         .and_then(|o| String::from_utf8(o.stdout).ok())
-        .and_then(|s| {
-            s.split('%').next().and_then(|pre| {
-                pre.split_whitespace().last()?.parse::<i32>().ok()
-            })
-        })
-        .unwrap_or(70)
-        .clamp(0, 120)
+        .and_then(|s| s.split('%').next()?.split_whitespace().last()?.parse::<i32>().ok())
+        .unwrap_or(65)
+        .clamp(0, 120);
+    (pct, false)
 }
 
 pub fn set_volume_pct(pct: i32) {
-    let _ = Command::new("pactl")
-        .args(["set-sink-volume", "@DEFAULT_SINK@", &format!("{}%", pct.clamp(0, 120))])
-        .spawn();
+    let p = pct.clamp(0, 100);
+    if Command::new("wpctl")
+        .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &format!("{p}%")])
+        .spawn()
+        .is_err()
+    {
+        let _ = Command::new("pactl")
+            .args(["set-sink-volume", "@DEFAULT_SINK@", &format!("{p}%")])
+            .spawn();
+    }
 }
+
+pub fn toggle_volume_mute() {
+    if Command::new("wpctl")
+        .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
+        .spawn()
+        .is_err()
+    {
+        let _ = Command::new("pactl")
+            .args(["set-sink-mute", "@DEFAULT_SINK@", "toggle"])
+            .spawn();
+    }
+}
+
+impl ControlCenterState {
+    pub fn refresh_fast(&mut self) {
+        let home = std::env::var("HOME").unwrap_or_default();
+        self.dnd_on = fs::read_to_string(format!("{home}/.config/unity-7.8/dnd"))
+            .map(|s| s.trim() == "1" || s.trim().eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        self.fn_lock = fs::read_to_string(format!("{home}/.config/unity-7.8/fn-lock"))
+            .map(|s| s.trim() == "1" || s.trim().eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+
+        let (vp, vm) = read_volume_state();
+        self.volume_pct = vp;
+        self.volume_muted = vm;
+        if let Some((_, bp, _)) = read_backlight() {
+            self.brightness_pct = bp;
+        }
+
+        // Fast Wi-Fi check via nmcli
+        if let Ok(out) = Command::new("nmcli")
+            .args(["-t", "-f", "ACTIVE,SSID", "dev", "wifi"])
+            .output()
+        {
+            if out.status.success() {
+                let txt = String::from_utf8_lossy(&out.stdout);
+                let active_ssid = txt
+                    .lines()
+                    .find_map(|l| l.strip_prefix("yes:"))
+                    .map(|s| s.trim().to_string());
+                if let Some(ssid) = active_ssid {
+                    self.wifi_on = true;
+                    self.wifi_ssid = if ssid.is_empty() { "Connected".to_string() } else { ssid };
+                } else if let Ok(r) = Command::new("nmcli").args(["radio", "wifi"]).output() {
+                    let s = String::from_utf8_lossy(&r.stdout);
+                    self.wifi_on = s.trim().eq_ignore_ascii_case("enabled");
+                    self.wifi_ssid = if self.wifi_on { "Not connected".into() } else { "Off".into() };
+                }
+            }
+        }
+
+        // Fast Bluetooth rfkill check
+        if let Ok(rd) = fs::read_dir("/sys/class/rfkill") {
+            for e in rd.flatten() {
+                if fs::read_to_string(e.path().join("type")).map(|s| s.trim() == "bluetooth").unwrap_or(false) {
+                    let soft = fs::read_to_string(e.path().join("soft")).unwrap_or_default();
+                    self.bt_on = soft.trim() == "0";
+                    self.bt_label = if self.bt_on { "On".into() } else { "Off".into() };
+                    break;
+                }
+            }
+        }
+
+        // Power profile
+        if let Ok(out) = Command::new("powerprofilesctl").arg("get").output() {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                self.power_profile = match s.as_str() {
+                    "performance" => "Performance".into(),
+                    "power-saver" => "Power Saver".into(),
+                    _ => "Balanced".into(),
+                };
+            }
+        }
+
+        // Live MPRIS2 Now Playing via playerctl (if active)
+        self.media = read_mpris_now_playing();
+    }
+}
+
+fn read_mpris_now_playing() -> Option<MediaNowPlaying> {
+    let out = Command::new("playerctl")
+        .args(["metadata", "--format", "{{playerName}}\t{{status}}\t{{title}}\t{{artist}}\t{{mpris:artUrl}}"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if line.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = line.split('\t').collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    let title = parts[2].trim();
+    if title.is_empty() {
+        return None;
+    }
+    let art_raw = parts.get(4).copied().unwrap_or("").trim();
+    let art_path = art_raw
+        .strip_prefix("file://")
+        .map(percent_decode)
+        .unwrap_or_default();
+    Some(MediaNowPlaying {
+        player: parts[0].trim().to_string(),
+        playing: parts[1].trim().eq_ignore_ascii_case("playing"),
+        title: title.to_string(),
+        artist: parts[3].trim().to_string(),
+        art_path,
+    })
+}
+
+const UNITY_BGHASH_PALETTE: [(f64, f64, f64); 12] = [
+    (0x54 as f64 / 255.0, 0x0E as f64 / 255.0, 0x44 as f64 / 255.0),
+    (0x6E as f64 / 255.0, 0x0B as f64 / 255.0, 0x2A as f64 / 255.0),
+    (0x84 as f64 / 255.0, 0x16 as f64 / 255.0, 0x17 as f64 / 255.0),
+    (0x84 as f64 / 255.0, 0x37 as f64 / 255.0, 0x1B as f64 / 255.0),
+    (0x86 as f64 / 255.0, 0x4D as f64 / 255.0, 0x20 as f64 / 255.0),
+    (0x85 as f64 / 255.0, 0x7F as f64 / 255.0, 0x31 as f64 / 255.0),
+    (0x1D as f64 / 255.0, 0x63 as f64 / 255.0, 0x31 as f64 / 255.0),
+    (0x11 as f64 / 255.0, 0x58 as f64 / 255.0, 0x2E as f64 / 255.0),
+    (0x0E as f64 / 255.0, 0x59 as f64 / 255.0, 0x55 as f64 / 255.0),
+    (0x19 as f64 / 255.0, 0x2B as f64 / 255.0, 0x59 as f64 / 255.0),
+    (0x1B as f64 / 255.0, 0x13 as f64 / 255.0, 0x4C as f64 / 255.0),
+    (0x2C as f64 / 255.0, 0x0D as f64 / 255.0, 0x46 as f64 / 255.0),
+];
 
 fn rgb_to_hsv(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
     let maxc = r.max(g).max(b);
@@ -959,6 +1251,29 @@ fn hsv_to_rgb(h: f64, s: f64, v: f64) -> (f64, f64, f64) {
         4 => (t, p, v),
         _ => (v, p, q),
     }
+}
+
+/// Exact 1:1 port of Unity 7 `BGHash::MatchColor` so Unite matches C++ Unity 7.8 Chameleon colors!
+pub fn bghash_match_color(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    let (base_h, base_s, base_v) = rgb_to_hsv(r, g, b);
+    if base_s < 0.08 {
+        return (46.0 / 255.0, 52.0 / 255.0, 54.0 / 255.0);
+    }
+    let mut chosen = UNITY_BGHASH_PALETTE[0];
+    let mut closest_diff = 200.0;
+    for pal in UNITY_BGHASH_PALETTE {
+        let (pal_h, _, _) = rgb_to_hsv(pal.0, pal.1, pal.2);
+        let diff = (base_h - pal_h).abs();
+        if diff < closest_diff {
+            chosen = pal;
+            closest_diff = diff;
+        }
+    }
+    let (ch_h, ch_s, ch_v) = rgb_to_hsv(chosen.0, chosen.1, chosen.2);
+    let mut s = base_s.min(ch_s);
+    s *= 2.0 - s;
+    let v = base_v.min(ch_v).min(0.26);
+    hsv_to_rgb(ch_h, s, v)
 }
 
 fn parse_hex_rgb(hex: &str) -> Option<(f64, f64, f64)> {
@@ -1004,7 +1319,6 @@ pub fn read_host_os_desktop_title() -> String {
 pub fn read_shell_prefs(raw_wp_rgb: (f64, f64, f64)) -> ShellPrefs {
     let mut p = ShellPrefs::default();
 
-    // 1. Read ~/.config/unity-7.8/tweak.json (shared with Unity Control Center & MUA apps)
     let home = std::env::var("HOME").unwrap_or_default();
     let cfg_path = format!("{home}/.config/unity-7.8/tweak.json");
     if let Ok(raw) = fs::read_to_string(&cfg_path) {
@@ -1045,18 +1359,18 @@ pub fn read_shell_prefs(raw_wp_rgb: (f64, f64, f64)) -> ShellPrefs {
                     }
                 }
                 if let Some(v) = obj.get("dash_layout_mode").and_then(|v| v.as_str()) {
-                    if v.eq_ignore_ascii_case("metro") {
-                        p.dash_layout_mode = DashLayoutMode::Metro;
+                    let vl = v.to_lowercase();
+                    if vl == "mediacenter" || vl == "media-center" || vl == "metro" {
+                        p.dash_layout_mode = DashLayoutMode::MediaCenter;
                     }
                 }
                 if let Some(v) = obj.get("dash_metro_info_tiles").and_then(|v| v.as_bool()) {
-                    p.dash_metro_info_tiles = v;
+                    p.dash_info_strip = v;
                 }
             }
         }
     }
 
-    // 2. Live GSettings overrides (matches Unity 7.8 C++ schemas)
     let lpos = read_gsettings_string("com.canonical.Unity.Launcher", "launcher-position");
     match lpos.to_lowercase().as_str() {
         "bottom" => p.launcher_pos = LauncherPos::Bottom,
@@ -1077,16 +1391,17 @@ pub fn read_shell_prefs(raw_wp_rgb: (f64, f64, f64)) -> ShellPrefs {
         p.panel_pos = PanelPos::Top;
     }
     let dmode = read_gsettings_string("com.canonical.Unity.Dash", "layout-mode");
-    if dmode.eq_ignore_ascii_case("metro") {
-        p.dash_layout_mode = DashLayoutMode::Metro;
-    } else if dmode.eq_ignore_ascii_case("classic") {
+    let dl = dmode.to_lowercase();
+    if dl == "mediacenter" || dl == "media-center" || dl == "metro" {
+        p.dash_layout_mode = DashLayoutMode::MediaCenter;
+    } else if dl == "classic" {
         p.dash_layout_mode = DashLayoutMode::Classic;
     }
     let minfo = read_gsettings_string("com.canonical.Unity.Dash", "metro-live-info-tiles");
     if minfo == "true" {
-        p.dash_metro_info_tiles = true;
+        p.dash_info_strip = true;
     } else if minfo == "false" {
-        p.dash_metro_info_tiles = false;
+        p.dash_info_strip = false;
     }
 
     p
@@ -1140,7 +1455,6 @@ pub fn read_weather_cache() -> Option<WeatherInfo> {
 
 impl SystemTelemetry {
     pub fn refresh(&mut self) {
-        // CPU usage from /proc/stat
         if let Ok(stat) = fs::read_to_string("/proc/stat") {
             if let Some(first) = stat.lines().next() {
                 let nums: Vec<u64> = first
@@ -1161,7 +1475,6 @@ impl SystemTelemetry {
                 }
             }
         }
-        // Memory usage from /proc/meminfo
         if let Ok(mem) = fs::read_to_string("/proc/meminfo") {
             let (mut total_kb, mut avail_kb) = (0u64, 0u64);
             for line in mem.lines() {
@@ -1178,7 +1491,6 @@ impl SystemTelemetry {
                 self.ram_total_gb = total_kb as f64 / (1024.0 * 1024.0);
             }
         }
-        // Battery
         if let Some((cap, st)) = read_battery() {
             self.bat_pct = Some(cap);
             self.bat_status = st;
