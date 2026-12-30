@@ -28,6 +28,7 @@ extern "C" {
     fn setgid(gid: u32) -> c_int;
     fn setuid(uid: u32) -> c_int;
     fn setsid() -> c_int;
+    fn chown(path: *const c_char, owner: u32, group: u32) -> c_int;
 }
 
 struct PendingLogin {
@@ -134,19 +135,45 @@ fn handle_ipc_client(mut stream: UnixStream, state: Arc<Mutex<SharedDmState>>) {
 
 fn spawn_user_session(mut login: PendingLogin, vt: u32) {
     eprintln!(
-        "[union-dm] Opening PAM session for '{}' -> {} ({})",
+        "[union-dm] Opening PAM/logind session for '{}' -> {} ({})",
         login.user.username, login.session.name, login.session.session_type
     );
+
+    // Populate PAM environment BEFORE pam_open_session so pam_systemd.so registers
+    // a real graphical logind session on seat0 / VT with DRM master & XDG_RUNTIME_DIR!
+    let xdg_cur = if login.session.desktop_names.is_empty() {
+        "Unity:Unity78:ubuntu".to_string()
+    } else {
+        login.session.desktop_names.replace(';', ":").trim_end_matches(':').to_string()
+    };
+    login.pam.put_env("XDG_SEAT", "seat0");
+    login.pam.put_env("XDG_VTNR", &vt.to_string());
+    login.pam.put_env("XDG_SESSION_TYPE", &login.session.session_type);
+    login.pam.put_env("XDG_SESSION_CLASS", "user");
+    login.pam.put_env("XDG_SESSION_DESKTOP", &login.session.id);
+    login.pam.put_env("XDG_CURRENT_DESKTOP", &xdg_cur);
+
     if let Err(e) = login.pam.open_session() {
         eprintln!("[union-dm] PAM open_session failed: {e}");
         return;
     }
 
     let pam_env = login.pam.env_vars();
-    let runtime_dir = format!("/run/user/{}", login.user.uid);
+    let runtime_dir = pam_env
+        .iter()
+        .find(|(k, _)| k == "XDG_RUNTIME_DIR")
+        .map(|(_, v)| v.clone())
+        .unwrap_or_else(|| format!("/run/user/{}", login.user.uid));
+
+    // Ensure XDG_RUNTIME_DIR exists and is strictly owned by the logging-in user (NEVER root!)
     if !Path::new(&runtime_dir).exists() {
         let _ = fs::create_dir_all(&runtime_dir);
-        let _ = fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700));
+    }
+    let _ = fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700));
+    if let Ok(c_rt) = CString::new(runtime_dir.as_str()) {
+        unsafe {
+            let _ = chown(c_rt.as_ptr(), login.user.uid, login.user.gid);
+        }
     }
 
     let c_user = CString::new(login.user.username.as_str()).unwrap_or_else(|_| CString::new("root").unwrap());
@@ -159,10 +186,18 @@ fn spawn_user_session(mut login: PendingLogin, vt: u32) {
         login.user.shell.clone()
     };
 
+    // Give DRM/KMS a brief moment to release cleanly after Unite greeter exits
+    thread::sleep(std::time::Duration::from_millis(180));
+
     let exec_cmd = if login.session.session_type == "x11" {
-        format!("xinit {} -- :0 vt{vt} -keeptty", login.session.exec_cmd)
+        let escaped = login.session.exec_cmd.replace('\'', "'\\''");
+        format!("/usr/bin/xinit /bin/sh -c '{escaped}' -- /usr/bin/Xorg :0 vt{vt} -keeptty -novtswitch")
     } else {
-        login.session.exec_cmd.clone()
+        // Ensure a live D-Bus session bus if pam_systemd didn't pre-start one
+        let escaped = login.session.exec_cmd.replace('\'', "'\\''");
+        format!(
+            "if [ -z \"${{DBUS_SESSION_BUS_ADDRESS:-}}\" ] && command -v dbus-run-session >/dev/null 2>&1; then exec dbus-run-session -- /bin/sh -c '{escaped}'; else exec /bin/sh -c '{escaped}'; fi"
+        )
     };
 
     let mut cmd = Command::new(&shell);
@@ -180,11 +215,14 @@ fn spawn_user_session(mut login: PendingLogin, vt: u32) {
         .env("XDG_VTNR", vt.to_string())
         .env("XDG_RUNTIME_DIR", &runtime_dir)
         .env("DESKTOP_SESSION", &login.session.id)
-        .env("GDMSESSION", &login.session.id);
+        .env("GDMSESSION", &login.session.id)
+        .env("XDG_SESSION_DESKTOP", &login.session.id)
+        .env("XDG_CURRENT_DESKTOP", &xdg_cur);
 
-    if !login.session.desktop_names.is_empty() {
-        let xdg_cur = login.session.desktop_names.replace(';', ":").trim_end_matches(':').to_string();
-        cmd.env("XDG_CURRENT_DESKTOP", xdg_cur);
+    // Preserve DBUS_SESSION_BUS_ADDRESS if systemd user bus exists
+    let systemd_bus = format!("{runtime_dir}/bus");
+    if Path::new(&systemd_bus).exists() {
+        cmd.env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={systemd_bus}"));
     }
     for (k, v) in pam_env {
         cmd.env(k, v);

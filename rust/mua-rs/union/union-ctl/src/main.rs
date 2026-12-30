@@ -22,6 +22,7 @@ fn print_help() {
     println!("  union-ctl users          List discovered login-eligible users");
     println!("  union-ctl sessions       List Wayland & X11 desktop sessions (Unite prioritized)");
     println!("  union-ctl test-greeter   Launch Union MUA Greeter safely in --preview mode");
+    println!("  union-ctl test-unite     Launch Unite Pure-Wayland compositor in a nested Smithay window");
     println!("  union-ctl enable         Enable Union as system display manager (requires root)");
     println!("  union-ctl disable        Disable Union systemd service (requires root)");
 }
@@ -96,6 +97,14 @@ fn main() {
             let status = Command::new(&greeter).arg("--preview").status();
             if let Err(e) = status {
                 eprintln!("Failed to launch {greeter}: {e}");
+                std::process::exit(1);
+            }
+        }
+        "test-unite" => {
+            let unite = format!("{PREFIX}/bin/unite");
+            let status = Command::new(&unite).args(["--nested", "--native-shell"]).status();
+            if let Err(e) = status {
+                eprintln!("Failed to launch {unite}: {e}");
                 std::process::exit(1);
             }
         }

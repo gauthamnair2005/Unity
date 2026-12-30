@@ -59,7 +59,15 @@ pub fn run_winit(host_unity: bool, greeter_cmd: Option<String>) -> anyhow::Resul
         .unwrap_or_else(|| "wayland-1".to_string());
     state.socket_name = sock_name.clone();
     std::env::set_var("WAYLAND_DISPLAY", &sock_name);
-    tracing::info!("Unity 7.8.1 Rust Wayland Compositor (nested, host_unity={host_unity}) on WAYLAND_DISPLAY={sock_name}");
+    if !host_unity && greeter_cmd.is_none() {
+        std::env::set_var("MUA_SOFTWARE_GLASS", "1");
+        std::env::set_var("UNITY_78_UNITE", "1");
+        std::env::set_var("GDK_BACKEND", "wayland,x11");
+        std::env::set_var("QT_QPA_PLATFORM", "wayland;xcb");
+        std::env::set_var("MOZ_ENABLE_WAYLAND", "1");
+        std::env::set_var("ELECTRON_OZONE_PLATFORM_HINT", "wayland");
+    }
+    tracing::info!("Unite Pure-Wayland Compositor (Smithay nested, host_unity={host_unity}) on WAYLAND_DISPLAY={sock_name}");
 
     let mode = Mode {
         size: init_size,

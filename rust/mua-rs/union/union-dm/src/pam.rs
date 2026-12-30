@@ -98,6 +98,7 @@ extern "C" fn union_pam_conv(
 
 type PamStartFn = unsafe extern "C" fn(*const c_char, *const c_char, *const PamConv, *mut *mut c_void) -> c_int;
 type PamBasicFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+type PamPutEnvFn = unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int;
 type PamStrErrorFn = unsafe extern "C" fn(*mut c_void, c_int) -> *const c_char;
 type PamGetEnvListFn = unsafe extern "C" fn(*mut c_void) -> *mut *mut c_char;
 
@@ -207,6 +208,19 @@ impl PamSession {
             session_opened: false,
             creds_set: false,
         })
+    }
+
+    pub fn put_env(&mut self, key: &str, val: &str) {
+        if self.handle.is_null() {
+            return;
+        }
+        if let Ok(entry) = CString::new(format!("{key}={val}")) {
+            unsafe {
+                if let Ok(f) = self.lib.get::<Symbol<PamPutEnvFn>>(b"pam_putenv\0") {
+                    let _ = f(self.handle, entry.as_ptr());
+                }
+            }
+        }
     }
 
     pub fn open_session(&mut self) -> Result<(), String> {

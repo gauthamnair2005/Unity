@@ -38,7 +38,7 @@ use smithay::delegate_shm;
 use smithay::delegate_viewporter;
 use smithay::delegate_xdg_decoration;
 use smithay::delegate_xdg_shell;
-use smithay::desktop::{PopupManager, Space, Window, WindowSurfaceType};
+use smithay::desktop::{PopupKind, PopupManager, Space, Window, WindowSurfaceType};
 use smithay::input::keyboard::{FilterResult, Keycode, Keysym, XkbConfig};
 use smithay::input::pointer::{
     AxisFrame, ButtonEvent, CursorImageStatus, CursorImageSurfaceData, MotionEvent,
@@ -461,10 +461,27 @@ impl UnityState {
                 }
             }
 
-            // 2. Fullscreen hardware GLAMOR Xwayland surface (real Compiz + Nux + Unity 7.8!)
+            // 2. Fullscreen surface + any client xdg_popups (Union Greeter / Xwayland!)
             let windows: Vec<Window> = self.space.elements().rev().cloned().collect();
             for win in windows {
                 let loc = self.space.element_location(&win).unwrap_or((0, 0).into());
+                if let Some(top) = win.toplevel() {
+                    for (popup, popup_offset) in PopupManager::popups_for_surface(top.wl_surface()) {
+                        let ploc = loc + popup_offset - popup.geometry().loc;
+                        let pe: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
+                            render_elements_from_surface_tree(
+                                renderer,
+                                popup.wl_surface(),
+                                ploc.to_physical(1),
+                                1.0,
+                                1.0,
+                                Kind::Unspecified,
+                            );
+                        for e in pe {
+                            elems.push(UnityRenderElement::Surface(e));
+                        }
+                    }
+                }
                 let surf_elems: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
                     win.render_elements(renderer, loc.to_physical(1), 1.0.into(), 1.0);
                 for se in surf_elems {
@@ -580,6 +597,25 @@ impl UnityState {
                     .as_ref()
                     .and_then(|fs| win.toplevel().map(|t| t.wl_surface() == fs))
                     .unwrap_or(false);
+
+                // Client xdg_popup menus / dropdowns above window surface
+                if let Some(top) = win.toplevel() {
+                    for (popup, popup_offset) in PopupManager::popups_for_surface(top.wl_surface()) {
+                        let ploc = loc + popup_offset - popup.geometry().loc;
+                        let pe: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
+                            render_elements_from_surface_tree(
+                                renderer,
+                                popup.wl_surface(),
+                                ploc.to_physical(1),
+                                1.0,
+                                1.0,
+                                Kind::Unspecified,
+                            );
+                        for e in pe {
+                            elems.push(UnityRenderElement::Surface(e));
+                        }
+                    }
+                }
 
                 // Client Wayland surface elements (including subsurfaces / popups)
                 let surf_elems: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
@@ -2165,7 +2201,8 @@ impl XdgShellHandler for UnityState {
     }
 
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
-        let _ = self.popups.track_popup(smithay::desktop::PopupKind::Xdg(surface));
+        let _ = surface.send_configure();
+        let _ = self.popups.track_popup(PopupKind::Xdg(surface));
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
